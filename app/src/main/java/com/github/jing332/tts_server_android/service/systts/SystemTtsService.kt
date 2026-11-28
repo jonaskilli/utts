@@ -342,6 +342,35 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         logger.debug { "service destroy" }
         super.onDestroy()
 
+        // ===== 11-29 04:5x（真机 14 条 `预合成失败：IllegalStateException: decoder not init`）=====
+        //
+        // ## 现象
+        // 03:48:24 服务 destroy → 03:48:33/37/40 仍有三笔旧管线在收尾
+        // → 03:48:42 起连续 `decoder not init`（一次 5 条），03:54:43 又一次 9 条，
+        // 这些段最终走「使用兜底发音人」（音色被换掉）。
+        //
+        // ## 根因
+        // 下面那行 `mTtsManager?.destroy()` 会 `streamProcessor.destroy()`，
+        // 把 `DefaultResultProcessor._decoder` 置 null（并底层 release ExoPlayer）。
+        // 但**在飞的合成 Job 没有被取消**：预热笔刻意不占 synthesizerJob 槽位
+        // （见 preloadJob 注释），`super.onDestroy()` 也不会取消它们 ⇒
+        // 旧 Job 继续跑到 `decode()`，读到 `_decoder == null` ⇒ 抛 decoder not init。
+        // 更糟：`decode()` 是 `mDecoder` 的 getter 直接抛，此时 stream 已到手、
+        // 音频白下载一遍，还占着插件通道。
+        //
+        // ## 修法
+        // 先把所有在飞 Job 掐掉（播放笔 + 全部预热笔），再 destroy。
+        // 取消是协作式的：`cancel()` 后 Job 在下一个挂起点退出，
+        // 随后的 destroy 与它互不重叠（协程里对已释放解码器的访问已不可能发生）。
+        //
+        // ⚠️ 顺序不能反：先 destroy 再 cancel，中间那段窗口里旧 Job 仍会去碰已释放的解码器。
+        runCatching { synthesizerJob?.cancel() }
+        synthesizerJob = null
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadActiveJobs.forEach { job -> runCatching { job.cancel() } }
+        preloadActiveJobs.clear()
+
         mScope.launch(Dispatchers.Main) {
             mTtsManager?.destroy()
             mTtsManager = null
