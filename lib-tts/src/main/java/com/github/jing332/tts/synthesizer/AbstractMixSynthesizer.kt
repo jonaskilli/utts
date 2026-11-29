@@ -65,10 +65,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 只有 1 个引擎实例 ⇒ 同插件只有一把 `TtsPluginEngineV2.mMutex` ⇒
          * 预热两路并发会在插件锁上排成一条线，本次改造全部空转。
          *
-         * 取 2：与 [preloadLane] 的 2 路、U阅 `preloadSlots` 的 2 槽三处对齐。
-         * 三处必须是同一个数——任一处更小，并发就在那里被掐回 1。
+         * ===== 11-30 03:0x：2 → 3（三处终于对齐了）=====
+         * 上一批把 U阅 `PRELOAD_LANE_COUNT`/`preloadSlots` 提到 3、批内
+         * `preloadSegments` concurrency 提到 3，**唯独漏了这里和 [preloadLane]**，
+         * 于是「三处必须是同一个数」的铁律被自己破了：实测（11-30 01:39–01:43 场）
+         * UTTS 批级并发**最大值恒为 2**，188.7 秒全压在两路，第三路在门口干等 55s。
+         *
+         * 三处对齐后：U阅 投 3 路 = 批内并发 3 = 引擎池 3 实例。
          */
-        private const val DEFAULT_POOL_FLOOR: Int = 2
+        private const val DEFAULT_POOL_FLOOR: Int = 3
 
         /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
@@ -1272,8 +1277,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     // 换个角度说：以前那个"串行"，本质是预热在**自己堵自己**。
     private val ruleGate = Mutex()
 
-    /** 预热车道并发度。2 = 两笔预热可同时在飞（播放仍为 1，且优先级最高）。 */
-    private val preloadLane = Semaphore(2)
+    /**
+     * 预热车道并发度。3 = 三笔预热可同时在飞（播放仍为 1，且优先级最高）。
+     *
+     * ===== 11-30 03:0x：2 → 3 =====
+     * 与 U阅 `PRELOAD_LANE_COUNT=3` / `preloadSlots=3` / 本文件 `preloadSegments`
+     * 的 `concurrency=3` / [DEFAULT_POOL_FLOOR]=3 **五处同数**。
+     * 上一批只改了其中三处，本条与池下限留在 2 ⇒ 实测批级并发恒 2，
+     * 第三路排队 55s（U阅 那边的 45s 批预算因此在「还没起跑」时就烧完了）。
+     */
+    private val preloadLane = Semaphore(3)
 
     /**
      * ===== 11-29 19:1x：已退役（方案 A 改「原地等待」）=====
