@@ -1993,29 +1993,32 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             currentReqBook = e.request.bookName
                             currentReqChapter = e.request.chapterTitle
                         }
-                        // ===== 11-30 00:5x（用户令「让路这种卡没必要显示在主日志」）=====
+                        // ===== 11-30 02:5x（用户纠偏：备货卡回主日志，只藏让路）=====
                         //
-                        // ## 口径：预热（备货）事件一律不进主日志，只进工程 DEBUG 日志
-                        // 推出来的原因（两条要求合起来只有一个自洽解）：
-                        //   ① 用户要「让路」不显示。让路行是**收口行**，它不显示，
-                        //      卡片就永远停在「请求中」——这正是用户 11-15 起投诉过的形态；
-                        //   ② 要同时满足①且不挂卡，只能让预热**整卡不留痕**：
-                        //      请求行（开卡）与成功行（收口）都不落主日志。
+                        // ## 上一版（11-30 00:5x）错在哪
+                        // 当时用户的指令只有一句：「**让路**写太长，这卡没必要显示在主日志」。
+                        // 执行时把「预热请求行 + 预热成功行」也一并塞进了 DEBUG，
+                        // **超出了指令范围**。00:5x 的借口是「让路行不显示卡会挂在请求中」——
+                        // 但卡片挂在请求中是因为收口行被藏了，正确做法是让让路仍然收口
+                        //（它现在只进 DEBUG，主日志里的那种卡本来也不存在）。
                         //
-                        // 沿革：11-21 22:5x 用户已定过「预热事件一律不落页」（原话
-                        // 「他又不发声音」「一段一张卡，重复的我不要」）；11-23 19:5x
-                        // 因「想看各段按顺序合成」放回——现在顺序已由 build 排序修好，
-                        // 而主日志的乱源正是这些备货卡（失败/成功/让路混在一张卡上）。
-                        // 备货进度仍有两条可见路径：通知栏「预加载 第N章 x/y 段」、
-                        // DEBUG 工程日志 `preloadSegments: concurrency=N, segments=M`。
+                        // ## 实测后果（11-30 01:39–01:43 场，用户实报「日志中间缺段数」）
+                        // 主日志只剩「播放现场合成」一类卡：
+                        //   · 预热（真合成）→ 不出卡
+                        //   · 播放命中缓存（没合成）→ 不出卡（11-22 定案，这条是对的）
+                        //   · 播放现场合成 → 出卡
+                        // 于是备货过程全隐身，段号连不上，看着正好像「丢段」：
+                        // 该场播放 33 段里 17 段命中缓存，日志就缺了 17 张卡。
+                        //
+                        // ## 现行口径（三类事件分开）
+                        //   · 预热请求行/成功行 = 真发生了合成 ⇒ **进主日志**（本条）
+                        //   · 让路线（`预合成让路（播放优先…）`）= 什么都没发生 ⇒ 只进 DEBUG
+                        //   · 命中缓存 = 没合成 ⇒ 静默（它连这一行都不会走到，见
+                        //     AbstractMixSynthesizer 的 cachedPcm 提前 return）
                         //
                         // ⚠️ **预热失败照旧可见**（走 errorEvent 的红/黄行）——
                         // 那是用户 11-16 明确要求保留的（「失败了得看得见」）。
-                        if (e.request.isPreload) {
-                            logger.debug { "预合成请求：${e.request.text().take(40)}" }
-                        } else {
-                            logI("请求音频：" + e.request.text())
-                        }
+                        logI("请求音频：" + e.request.text())
                         // 11-15 晚二改：缓存命中**不额外加行**（用户令「卡片第一行已经很挤了」）。
                         // 来路改由「获取成功（预合成）：…」这一行承担 —— 它本来就渲染在卡片首行，
                         // 只把「成功」丸换成「缓存」丸，零额外高度。
@@ -2207,26 +2210,22 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     //（预"是相对播放进度，不是相对当天），命中即取成品，秒回零流量。
                     // 与「现场合成」成对：预合成=之前做好的，成功=现在现做的。
                     val cacheMark = if (e.request.fromCache) "（预合成）" else ""
-                    // ===== 11-30 00:5x：预热成功行同样不落主日志 =====
-                    // 与请求行同口径（见 Request 分支的长注释）：预热整卡不留痕，
-                    // 否则「请求行已隐藏、成功行还在」会变成挂不上卡的孤儿行。
-                    if (e.request.isPreload) {
-                        logger.debug { "预合成完成：${e.request.text.take(20)} $detail" }
-                    } else {
-                        logS(
-                            "<font color=\"" + META_INFO_COLOR + "\">获取成功" +
-                                cacheMark + "：</font>" +
-                                detail,
-                            indent = 1,
-                            // 书章取自事件自带的 request（MDC 此时已被 finally 清掉，取不到）
-                            bookName = e.request.bookName,
-                            chapterTitle = e.request.chapterTitle,
-                            // 11-13：同一请求实例 id → 并发交错时子行仍能挂回自己的卡
-                            reqId = e.request.reqId,
-                            // 11-22 14:1x：与主行同标记（取事件自带 request，MDC 已清）
-                            isPreload = e.request.isPreload,
-                        )
-                    }
+                    // ===== 11-30 02:5x：预热成功行恢复进主日志（用户纠偏）=====
+                    // 与请求行成对（见 Request 分支的长注释）。两处必须同时恢复：
+                    // 只恢复请求行会留下「请求中」的永久卡，只恢复成功行会变成孤儿行。
+                    logS(
+                        "<font color=\"" + META_INFO_COLOR + "\">获取成功" +
+                            cacheMark + "：</font>" +
+                            detail,
+                        indent = 1,
+                        // 书章取自事件自带的 request（MDC 此时已被 finally 清掉，取不到）
+                        bookName = e.request.bookName,
+                        chapterTitle = e.request.chapterTitle,
+                        // 11-13：同一请求实例 id → 并发交错时子行仍能挂回自己的卡
+                        reqId = e.request.reqId,
+                        // 11-22 14:1x：与主行同标记（取事件自带 request，MDC 已清）
+                        isPreload = e.request.isPreload,
+                    )
                     // 11-13：成功收尾即清在途标记，否则下一笔请求破窗时会把这条
                     // 已经成功的请求误标成「已取消」（灰丸错挂）
                     if (e.request.reqId.isNotEmpty() && e.request.reqId == currentReqId) {
