@@ -412,6 +412,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 播放笔在跑 ⇒ 段原地 delay 等播放锁空；不再失败、不再被掐、不再重提。
         // 历史沿革（按段掐及其废弃原因）见段内注释与服务层播放到达分支。
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // 11-30：登记本批作用域——服务销毁时要能掐掉（见 [preloadScopes] / [destroy]）。
+        preloadScopes.add(scope)
         val segJobs = segments.map { seg ->
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             scope.async {
@@ -446,6 +448,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             runCatching { if (j.await()) ok++ }
                 .onFailure { if (it !is CancellationException) logger.warn { "preload seg error: ${it.message}" } }
         }
+        // 11-30：正常收尾即摘登记（防表只涨不落）。destroy 时若已 cancel，这里照旧摘。
+        preloadScopes.remove(scope)
         return ok
     }
 
@@ -797,7 +801,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
         if (retries > maxRetries) {
             // 11-18：带上 isPreload——服务层据此分叉文案（预热=实时合成兜底，播放=跳过照旧）
-            event(NormalEvent.RequestCountEnded(isPreload = isPreload))
+            // 11-30：连带 request（书章/reqId/段号）——否则服务层落盘成无主裸行。
+            event(NormalEvent.RequestCountEnded(isPreload = isPreload, request = request))
             // 兜底发音人(duihua/duihuaA/duihuaB)或音效(localSound)失败时记录错误日志
             // 括号1-4、narration 不在此列；记录日志后仍按用户配置的 restartOnMaxRetryMode 处理
             val curTag = config.speechInfo.tag
@@ -1541,12 +1546,36 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
     @MainThread
     override suspend fun destroy() = mutex.withLock {
+        // ===== 11-30 00:5x（真机实锤：destroy 后仍刷 `decoder not init`）=====
+        // 先掐预热段协程。它们挂在**独立 SupervisorJob 根**上（见 preloadSegments 里
+        // 那处 11-29 16:5x 的改动），不是任何服务层 Job 的子协程 ⇒
+        // 服务 onDestroy 的 `preloadActiveJobs.forEach { cancel() }` 取消不到它们。
+        // 于是销毁后它们继续跑到 decode()，而 streamProcessor 已被 destroy()
+        // 释放解码器 ⇒ 每段一个 IllegalStateException，一张卡上「获取成功」与
+        // 「预合成失败」并存（用户实报的乱象）。
+        // 顺序与 SystemTtsService.onDestroy 同款：先掐在飞工作，再释放资源。
+        preloadScopes.toList().forEach { runCatching { it.cancel() } }
+        preloadScopes.clear()
         isInitialized = false
         repo.destroy()
         ttsRequester.destroy()
         streamProcessor.destroy()
         bgmPlayer.destroy()
     }
+
+    /**
+     * 预热段协程作用域登记表（11-30）。
+     *
+     * 为什么必须登记：`preloadSegments` 用 `CoroutineScope(SupervisorJob() + Dispatchers.IO)`
+     * 起每段任务（11-29 16:5x 为「段与段互不传染」而改的独立根），这个作用域
+     * **不受服务层 Job 取消影响**，服务销毁时若不显式取消，它们会继续跑到
+     * 已释放的解码器上（见 [destroy] 注释）。
+     *
+     * 生命周期：preloadSegments 进入时 add、退出时 finally remove，
+     * 正常路径不留残留；destroy 时全清。
+     */
+    private val preloadScopes =
+        java.util.Collections.synchronizedList(mutableListOf<CoroutineScope>())
 
     sealed interface ChannelPayload {
         data class Bytes(val data: ByteArray) : ChannelPayload

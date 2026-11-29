@@ -31,7 +31,16 @@ sealed interface NormalEvent : Event {
     ) : NormalEvent
     // 11-18：带 isPreload——预热与播放的重试上限文案分叉（用户令）：
     // 预热=「由实时合成兜底」，播放=「跳过」照旧。
-    data class RequestCountEnded(val isPreload: Boolean = false) : NormalEvent
+    //
+    // 11-30 00:5x（用户实报「日志一堆乱行」）：补**请求上下文**（bookName/
+    // chapterTitle/reqId/paraIndex）。此前这条事件不带 request，服务层走 logW
+    // 时 MDC 早已清空 ⇒ 落盘成 `| § |  |  |` 的无主裸行，只能沉在页面底部，
+    // 既挂不回卡片也看不出是哪章哪段（真机 23:17:2x 有 10 条这样的行）。
+    // 传 request 后服务层用 putRequestMdc 补齐，与「预合成失败」行同口径。
+    data class RequestCountEnded(
+        val isPreload: Boolean = false,
+        val request: RequestPayload? = null,
+    ) : NormalEvent
 
     data class BgmCurrentPlaying(val source: BgmSource) : NormalEvent
 }

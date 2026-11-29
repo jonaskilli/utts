@@ -340,6 +340,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
     override fun onDestroy() {
         logger.debug { "service destroy" }
+        // ===== 11-30 00:3x：先立旗，再取消在飞工作（顺序不能反）=====
+        // 置旗最早：之后到达的请求（框架残队列）在 onSynthesizeText 开头就返回，
+        // 不会再碰已释放的解码器。真机 23:17:20 起那批 `decoder not init` 就是
+        // 「destroy 后仍有请求进来」造成的（详见 [destroyed] 注释）。
+        destroyed = true
+        // 在飞的**播放笔**补「已取消」收口：否则那张卡永远挂「请求中」
+        //（用户 11-15 起反复投诉过这个形态）。此时 currentReqId 就是它的 id。
+        runCatching { logCanceled() }
         super.onDestroy()
 
         // ===== 11-29 04:5x（真机 14 条 `预合成失败：IllegalStateException: decoder not init`）=====
@@ -519,6 +527,26 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private val preloadActiveJobs: MutableSet<Job> =
         java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    /**
+     * ===== 11-30 00:3x（用户实报停止朗读后满屏失败卡）=====
+     *
+     * 服务已销毁。销毁后**框架残队列里的请求一律不再合成**，直接回 -8 收口。
+     *
+     * ## 为什么必须有这道闸（真机 23:17:20 场实锤）
+     * 用户停止朗读 → `onDestroy` 释放解码器 → 之后仍有十几笔预热/播放请求
+     * 被框架派发到**同一个已销毁的实例**：解码器已 null ⇒
+     * 全线 `IllegalStateException：decoder not init`，一张卡上先出
+     * 「获取成功」再出「预合成失败」，用户看到的就是「都显示失败了，上面还能挂成功」。
+     *
+     * ## 为什么是 -8（ERROR_INVALID_REQUEST）
+     * U阅 的 onError 已把 -8 识别为「让路，不计失败」（preloadYieldIds），
+     * 不会触发重试；用 -3 会被记成失败并重提，正好又造一批噪声。
+     *
+     * ⚠️ 只置位不清零：服务重建会走新实例（destroyed 默认 false）。
+     */
+    @Volatile
+    private var destroyed = false
+
     // 🛠️ 记住上一个 callback，解决系统队列死锁
     private var lastTtsCallback: android.speech.tts.SynthesisCallback? = null
 
@@ -585,6 +613,21 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         if (text.isBlank()) {
             logger.debug { "Skip empty text request" }
             callback.start(16000, AudioFormat.ENCODING_PCM_16BIT, 1)
+            callback.done()
+            return
+        }
+
+        // ===== 11-30 00:3x：服务已销毁 ⇒ 一律不再合成 =====
+        //
+        // 框架残队列会在 onDestroy 之后继续把请求派发到同一个实例，此时
+        // ResultProcessor 的解码器已被释放 ⇒ 每笔都抛 `decoder not init`，
+        // 一张卡上「获取成功 / 预合成失败」并存（用户实报的乱象根源）。
+        // 这里最早返回（早于任何日志与 MDC），不留卡、不留行、不碰解码器。
+        // 用 -8：U阅 识别为「让路、不计失败」，不会重试再刷一轮。
+        // 详见 [destroyed] 注释。
+        if (destroyed) {
+            logger.debug { "service destroyed, drop request (preload=${request.params.getBoolean(PARAM_PRELOAD_ONLY, false)})" }
+            callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
             callback.done()
             return
         }
@@ -733,21 +776,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 挂不回任何卡片的孤立裸行，收口等于没做。
                     // logS 的书章/reqId 由调用方显式传入（事件自带 request），才是可靠来源。
                     runCatching {
-                        // ===== 11-30 00:3x（用户截图实问「让路卡有必要显示吗」）=====
-                        // 让路不是「获取成功」——该段根本没备上、播到时要现场合成。
-                        // 旧文案绿标「获取成功（预合成）」让用户误以为备好了，
-                        // 每停止一次朗读就刷出一排假成功卡。
-                        // 改「〖已取消〗」语义：日志页按 marker 渲染成灰字子行（卡有结局、
-                        // 不再永远挂「请求中」），且一眼看出这是取消不是成功。
-                        // 用 logS 而非 logW 的原因不变：此时 MDC 已在 finally 里清掉，
-                        // 只有显式传书章/reqId 才挂得回卡片。
-                        logS(
-                            "$CANCEL_CHILD_MARKER让路——播放优先，该段播放时现场合成",
-                            indent = 1,
-                            reqId = currentReqId,
-                            bookName = currentReqBook,
-                            chapterTitle = currentReqChapter,
-                        )
+                        // ===== 11-30 00:4x（用户：「让路写的太长，这卡没必要显示在主日志」）=====
+                        // 让路 = 该段根本没备上，是「什么都没发生」，不该在主日志留痕。
+                        // 而且这里用的是**共享的 currentReqId**，它已被后一笔请求覆盖
+                        // ⇒ 收口行挂到别人的卡上（真机 23:17:20 场：5 条让路假成功
+                        // 挂在一张**播放卡**上，用户看到「上面还能挂成功」）。
+                        // 改为只进工程 DEBUG 日志：可排查，不干扰主日志。
+                        // 卡片侧不会因此挂「请求中」——预热事件整体不落主日志（见 normalEvent）。
+                        logger.debug { "预合成让路（播放优先，该段留给播放现场合成）" }
                     }
                 }
                 callback.done()
@@ -958,17 +994,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
                         // 11-22 14:4x：预热卡放出后的收口行（同上面那个取消分支，
                         // 两处必须成对补齐，否则从任一处漏过来都会留下「请求中」的卡）。
-                        // 用 logS 而不是 logW：MDC 已清，只有显式传入书章/reqId
-                        // 才能把这行挂回它自己那张卡（详见上一个分支的注释）。
+                        // ===== 11-30 00:4x：改只进 DEBUG（与上一个取消分支同款）=====
+                        // 让路是「什么都没发生」，不该在主日志留痕；且这里的
+                        // currentReqId 是共享值、可能已被后一笔请求覆盖 ⇒ 会挂错卡。
+                        // 预热事件整体不落主日志（见 normalEvent），故不存在挂「请求中」。
                         runCatching {
-                            logS(
-                                "获取成功（预合成）：让路——播放优先，该段播放时现场合成",
-                                indent = 1,
-                                reqId = currentReqId,
-                                bookName = currentReqBook,
-                                chapterTitle = currentReqChapter,
-                                isPreload = true,
-                            )
+                            logger.debug { "预合成让路（播放优先，该段留给播放现场合成）" }
                         }
                     }
                 } finally {
@@ -1951,7 +1982,29 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             currentReqBook = e.request.bookName
                             currentReqChapter = e.request.chapterTitle
                         }
-                        logI("请求音频：" + e.request.text())
+                        // ===== 11-30 00:5x（用户令「让路这种卡没必要显示在主日志」）=====
+                        //
+                        // ## 口径：预热（备货）事件一律不进主日志，只进工程 DEBUG 日志
+                        // 推出来的原因（两条要求合起来只有一个自洽解）：
+                        //   ① 用户要「让路」不显示。让路行是**收口行**，它不显示，
+                        //      卡片就永远停在「请求中」——这正是用户 11-15 起投诉过的形态；
+                        //   ② 要同时满足①且不挂卡，只能让预热**整卡不留痕**：
+                        //      请求行（开卡）与成功行（收口）都不落主日志。
+                        //
+                        // 沿革：11-21 22:5x 用户已定过「预热事件一律不落页」（原话
+                        // 「他又不发声音」「一段一张卡，重复的我不要」）；11-23 19:5x
+                        // 因「想看各段按顺序合成」放回——现在顺序已由 build 排序修好，
+                        // 而主日志的乱源正是这些备货卡（失败/成功/让路混在一张卡上）。
+                        // 备货进度仍有两条可见路径：通知栏「预加载 第N章 x/y 段」、
+                        // DEBUG 工程日志 `preloadSegments: concurrency=N, segments=M`。
+                        //
+                        // ⚠️ **预热失败照旧可见**（走 errorEvent 的红/黄行）——
+                        // 那是用户 11-16 明确要求保留的（「失败了得看得见」）。
+                        if (e.request.isPreload) {
+                            logger.debug { "预合成请求：${e.request.text().take(40)}" }
+                        } else {
+                            logI("请求音频：" + e.request.text())
+                        }
                         // 11-15 晚二改：缓存命中**不额外加行**（用户令「卡片第一行已经很挤了」）。
                         // 来路改由「获取成功（预合成）：…」这一行承担 —— 它本来就渲染在卡片首行，
                         // 只把「成功」丸换成「缓存」丸，零额外高度。
@@ -2143,19 +2196,26 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     //（预"是相对播放进度，不是相对当天），命中即取成品，秒回零流量。
                     // 与「现场合成」成对：预合成=之前做好的，成功=现在现做的。
                     val cacheMark = if (e.request.fromCache) "（预合成）" else ""
-                    logS(
-                        "<font color=\"" + META_INFO_COLOR + "\">获取成功" +
-                            cacheMark + "：</font>" +
-                            detail,
-                        indent = 1,
-                        // 书章取自事件自带的 request（MDC 此时已被 finally 清掉，取不到）
-                        bookName = e.request.bookName,
-                        chapterTitle = e.request.chapterTitle,
-                        // 11-13：同一请求实例 id → 并发交错时子行仍能挂回自己的卡
-                        reqId = e.request.reqId,
-                        // 11-22 14:1x：与主行同标记（取事件自带 request，MDC 已清）
-                        isPreload = e.request.isPreload,
-                    )
+                    // ===== 11-30 00:5x：预热成功行同样不落主日志 =====
+                    // 与请求行同口径（见 Request 分支的长注释）：预热整卡不留痕，
+                    // 否则「请求行已隐藏、成功行还在」会变成挂不上卡的孤儿行。
+                    if (e.request.isPreload) {
+                        logger.debug { "预合成完成：${e.request.text.take(20)} $detail" }
+                    } else {
+                        logS(
+                            "<font color=\"" + META_INFO_COLOR + "\">获取成功" +
+                                cacheMark + "：</font>" +
+                                detail,
+                            indent = 1,
+                            // 书章取自事件自带的 request（MDC 此时已被 finally 清掉，取不到）
+                            bookName = e.request.bookName,
+                            chapterTitle = e.request.chapterTitle,
+                            // 11-13：同一请求实例 id → 并发交错时子行仍能挂回自己的卡
+                            reqId = e.request.reqId,
+                            // 11-22 14:1x：与主行同标记（取事件自带 request，MDC 已清）
+                            isPreload = e.request.isPreload,
+                        )
+                    }
                     // 11-13：成功收尾即清在途标记，否则下一笔请求破窗时会把这条
                     // 已经成功的请求误标成「已取消」（灰丸错挂）
                     if (e.request.reqId.isNotEmpty() && e.request.reqId == currentReqId) {
@@ -2209,9 +2269,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 预热=「由实时合成兜底」（前一行「预合成失败…该段播放时会现场合成，不影响朗读」
             // 只说了失败与保底，这句把「结局」说全，不再是突兀的「跳过！」）；
             // 播放=照旧「跳过」（本行是实时合成的终点标记，用户明确要求不动）。
-            is NormalEvent.RequestCountEnded ->
-                if (e.isPreload) logW(getString(R.string.reach_retry_limit_preload))
-                else logW(getString(R.string.reach_retry_limit))
+            is NormalEvent.RequestCountEnded -> {
+                // 11-30 00:5x：带上下文落盘（书章/reqId/段号）——此前是 `| § |  |` 的
+                // 无主裸行，只能沉在页面底部（真机 23:17:2x 有 10 条）。
+                // 与「预合成失败」行同一套 MDC 口径（putRequestMdc），用完即清防串值。
+                try {
+                    putRequestMdc(e.request)
+                    if (e.isPreload) logW(getString(R.string.reach_retry_limit_preload))
+                    else logW(getString(R.string.reach_retry_limit))
+                } finally {
+                    org.slf4j.MDC.clear()
+                }
+            }
             is NormalEvent.BgmCurrentPlaying -> {
                 val name = e.source.path.split("/").lastOrNull() ?: e.source.path
                 logI(getString(R.string.current_playing_bgm, "${e.source.volume}, ${name}"))
