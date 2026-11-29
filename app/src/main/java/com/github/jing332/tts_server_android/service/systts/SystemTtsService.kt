@@ -641,34 +641,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             //
             // ===== 11-29 16:5x：全掐改「按段掐」（真机 15:31–15:41 实测后改版）=====
             //
-            // ## 数据
-            // 播放每 ~4.5s 来一笔、批 5 段要 25~34s ⇒ 播放笔到达时几乎总有一批在跑，
-            // 整批 cancel 后**已跑一半的段也死掉**：32 笔预热只完成 30 段（0.9 段/批），
-            // U阅 侧缓冲全程 0~6 段，73 次段间衔接 0 次吃缓存（P50 衔接 3.7s）。
-            // 碎片化判据（041 §五.3）<2 段/批 ⇒ 按技术文档 §13.5 改「按段掐」。
-            //
-            // ## 新机制（与 AbstractMixSynthesizer.preloadSegments 同批配套）
-            //   · 写 `mTtsManager.lastPlaybackArrivalMs`（播放到达时刻，信号灯）；
-            //   · 预热批里**还没开跑的段**开跑前查信号灯，非 0 即放弃；
-            //   · **已经开跑的段不再取消**——放它跑完（P50 2.8s / P95 7.9s），
-            //     播放笔等它释放插件门，比旧「整批 25~34s」好一个量级；
-            //     旧整批 cancel 只保留在 onStop/destroy（那是要真停）。
-            //
-            // preloadJob 单句柄保留：破窗语义（onStop 取消当前播放）不受影响。
-            //
-            // ⚠️ 18:0x 实测修正（用户报「没有并发了」）：初版用「自增代次、非 0 即掐」，
-            // 但代次**永远不会归零**——第一笔播放笔到达后灯就常亮，此后到达的每一批
-            // 预热段在开跑前全部被判「播放已到」掐死（真机 ok=0/9、ok=0/7，
-            // 全场 57 笔请求 0 笔预热笔，缓冲归零）。改为**时刻戳**语义：
-            // 这里记「最近一次播放到达时刻」，预热批提交时记自己的起点，
-            // 只掐「播放来得比批晚」的段（见 AbstractMixSynthesizer.preloadSegments）。
-            mTtsManager?.let { mgr ->
-                if (mgr is com.github.jing332.tts.synthesizer.AbstractMixSynthesizer) {
-                    mgr.lastPlaybackArrivalMs = android.os.SystemClock.elapsedRealtime()
-                }
-            }
-            preloadJob?.cancel()
-            preloadJob = null
+            // ===== 11-29 19:1x（方案 A）：掐批信号灯整组退役 =====
+            // 曾写 lastPlaybackArrivalMs 供预热段避让；方案 A 改为预热段对播放锁
+            // 原地等待（AbstractMixSynthesizer.preloadSegments），本处不再写信号灯。
+            // ⚠️ 同时**删掉 preloadJob?.cancel()**：它是漏改的最后一只手——按段掐
+            // 时代只取消「最近登记的那一笔」预热批（单段预热必中），播放笔一到达
+            // 就把正在排队的单段预热整笔取消（18:50 场 17 条 -8 让路收口的来源）。
+            // 等待语义下不需要取消；真正的全停仍走 onStop/destroy 的
+            // preloadActiveJobs 清理。
         } else {
             // 预热不打断播放，但仍要保证服务处于前台可运行状态
             reNewWakeLock()
@@ -789,8 +769,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // ## 为什么现在可以撤（前提三条全部成立）
             //   1. 预热笔（单段与批）走 AbstractMixSynthesizer 的 preloadLane，
             //      **不碰播放 mutex**——它根本不会挡播放（这是 11-29 分车道定案）；
-            //   2. 播放优先已由「按段掐」保证：播放笔到达 → lastPlaybackArrivalMs
-            //      置位 → 预热批里未开跑的段让路（见本文件播放到达分支 + preloadSegments）；
+            //   2. 播放优先已由「方案 A 等待」保证：预热段对播放锁原地等待
+            //      （见本文件播放到达分支 + AbstractMixSynthesizer.preloadSegments）；
             //   3. 破窗只取消 synthesizerJob（播放槽），预热不占。
             // 本判据是「预热占 mutex」时代的产物，如今只剩杀供给的副作用。
             //
@@ -1002,7 +982,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 11-16：两类请求各归各位——
             //   · 播放请求：照旧登记进 synthesizerJob，下一笔请求的破窗才取消得到它；
             //   · 预热请求：记 preloadJob + preloadActiveJobs（11-29 16:5x 起播放到达
-            //     只按段掐〔lastPlaybackArrivalMs〕，本集合仅在 onStop/destroy 全停时取消）。
+            //     19:1x 起播放到达不再取消预热（方案 A 等待语义），本集合仅在
+            //     onStop/destroy 全停时取消）。
             if (isPreloadRequest) {
                 preloadJob = newJob
                 preloadActiveJobs.add(newJob)

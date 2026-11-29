@@ -407,38 +407,36 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val gate = Semaphore(concurrency)
         // ===== 11-29 16:5x（真机 15:31–15:41 实测）：协程作用域改 SupervisorJob 独立根 =====
         //
-        // ## 为什么要换（「按段掐」的地基）
+        // ## 为什么改挂 **SupervisorJob 独立根**（保留的基建，方案 A 继续用）
         // 旧写法 `coroutineScope { segments.map { async {...} } }`：每个 async 子协程
-        // 都挂在本批的 coroutineScope Job 上。服务层掐批（播放笔进 `onSynthesizeText`
-        // 就 `preloadActiveJobs.forEach { cancel() }`）取消的是**整个批 Job**
-        // ⇒ 已在插件里跑了一半的段也被掐死，重头再来。真机数据：播放每 ~4.5s 来一笔、
-        // 批 5 段要 25~34s ⇒ 32 笔预热请求只完成 30 段（0.9 段/批），播放期缓冲恒
-        // 0~6 段、73 次段间衔接 0 次吃缓存——碎片化实锤。
+        // 都挂在本批的 coroutineScope Job 上，服务层任何一处 cancel 批 Job 都会
+        // 连坐所有段。独立根后段与段互不传染，也允许段内 delay 等待而不拖死整批。
         //
-        // ## 改法（配合 SystemTtsService 侧的「按段掐」）
-        //   1. 本批改挂 **SupervisorJob 独立根**：批内一段失败/被掐不传染其他段；
-        //   2. 每段开跑前查 `lastPlaybackArrivalMs > batchStart`（服务层在播放笔到达时写时刻戳），
-        //      「还没开跑的段」当场放弃（CancellationException）——这就是按段掐的
-        //      「取消未开始的部分」；
-        //   3. **已经开跑的段不再中途取消**（服务层不再 cancel 批 Job），
-        //      最多让它跑完一段（真机 P50 2.8s / P95 7.9s）——播放笔等它释放插件门，
-        //      比旧「整批 25~34s」好一个量级。
-        //
-        // ⚠️ 服务层配套改动：SystemTtsService 的播放笔到达分支改为
-        // `preloadCancelGeneration++`（不再 forEach cancel），两处必须同批生效。
+        // ## 现行等待语义（方案 A，见下方段内注释）
+        // 播放笔在跑 ⇒ 段原地 delay 等播放锁空；不再失败、不再被掐、不再重提。
+        // 历史沿革（按段掐及其废弃原因）见段内注释与服务层播放到达分支。
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        // 批起点：只有「比这更晚到达的播放笔」才掐本批未开跑的段
-        val batchStart = android.os.SystemClock.elapsedRealtime()
         val segJobs = segments.map { seg ->
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
-            // 段被掐（CancellationException）⇒ async 变 cancelled ⇒ 统计不计成功。
             scope.async {
-                // 按段掐①：领到许可后、真正发请求前，若「播放笔比本批晚到」⇒ 本段放弃。
-                // 播放平息后的新批（batchStart ≥ lastPlaybackArrivalMs）不受影响。
                 gate.withPermit {
-                    if (lastPlaybackArrivalMs > batchStart) {
-                        logger.info { "preload seg-cancelled (播放晚于批到达，未开跑段跳过): ${seg.text.take(12)}" }
-                        throw CancellationException("播放到达，未开跑预热段跳过")
+                    // ===== 方案 A（11-29 19:1x）：播放笔在跑 ⇒ 本段原地等待，不再失败 =====
+                    //
+                    // ## 为什么改（18:50 场实测推翻了「按段掐」）
+                    // 讯飞下载流 1.26× 实时（合成比播完还慢）⇒ 单路产能 ≈ 消耗，
+                    // 预加载物理上不可能领先。而按段掐让每批只跑出 2~6 段，供给续不上；
+                    // 不掐则预热与播放抢带宽：18:50 场播放合成 P50 2.8→4.5s（+60%）。
+                    // 两难是带宽物理限制，不是调度 bug。
+                    //
+                    // ## 方案 A：播放独占带宽，预热只在空隙跑
+                    // 播放笔合成期间（持播放锁）预热段原地 delay 等待；锁一空立刻跑。
+                    // 等待不失败、不重提、不记账——供给与消耗都在，只是错峰。
+                    // 上限 20s：播放锁长时间不空（超长段连续流）时照常跑，
+                    // 宁可轻微抢带宽也不能无限饿死（U阅 侧还有单段超时兜底）。
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 20_000L
+                    while (mutex.isLocked && android.os.SystemClock.elapsedRealtime() < deadline) {
+                        ensureActive()
+                        delay(300)
                     }
                     preloadOne(seg, params)
                 }
@@ -1239,19 +1237,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     private val preloadLane = Semaphore(2)
 
     /**
-     * ===== 11-29 16:5x：播放到达时刻（「按段掐」的信号灯）=====
-     *
-     * 服务层（SystemTtsService）的播放笔到达时写 `SystemClock.elapsedRealtime()`。
-     * 预热批在**提交时**记下自己的起点 `batchStart`，段**开跑前**查
-     * `lastPlaybackArrivalMs > batchStart` 才放弃——即「这段排队期间播放又来了」。
-     *
-     * ⚠️ 不能用「自增代次、非 0 即掐」：代次永不归零，第一笔播放到达后灯常亮，
-     * 之后所有预热段全部被掐（18:0x 真机实锤：ok=0/9、ok=0/7，预热瘫痪、
-     * 缓冲归零，用户报「没有并发了」）。时刻戳语义下，播放平息后的新批
-     * （batchStart > lastPlaybackArrivalMs）照常合成；已开跑的段照旧放完。
+     * ===== 11-29 19:1x：已退役（方案 A 改「原地等待」）=====
+     * 曾是「按段掐」的信号灯：播放笔到达写时刻戳，预热段开跑前对比。
+     * 实测两版都有致命伤：自增代次永不归零（预热全灭）；时刻戳版虽不误杀，
+     * 但按段掐本身被带宽账推翻——预热与播放抢同一条下载带宽，抢的代价是
+     * 播放合成 P50 2.8→4.5s。方案 A 改为预热段对播放锁原地等待（见
+     * preloadSegments），信号灯不再需要。
      */
-    @Volatile
-    var lastPlaybackArrivalMs: Long = 0L
     // ===== 11-24 00:5x（用户实报「跳段时有时候不能立马出声」）=====
     // 记「上一笔真正拿到合成锁的是谁」：synthesize() 整段持锁，播放请求若排在后面会干等
     //（真机 23:40:39 那笔等了 42s——前一笔卡在插件 30s 超时里）。以前日志里只有时间戳，
