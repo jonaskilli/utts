@@ -1402,7 +1402,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 播放笔（isPreload=false && batchSegments==null）：路径**逐字不变**，
         //   照旧独占 mutex——破窗、让路、BGM、lastLockHolderDesc 全靠它，
         //   11-21「播放即掐」的定案一个字符都不许动。
-        // 预热笔（isPreload 或批量）：走 [preloadLane]，最多 2 笔同时在飞，
+        // 预热笔（isPreload 或批量）：走 [preloadLane]，最多 3 笔同时在飞（11-30 03:0x 车道 2→3），
         //   不再占播放锁 ⇒ 播放永远不用等预热（这正是用户要的「插件慢也别等」）。
         //
         // 判据用 batchSegments != null || isPreload：与 SystemTtsService 里
@@ -1547,7 +1547,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         //
         // 所以池大小取 max(用户设置, 预热车道数)：
         //   · 用户调大（如 4）→ 照用户的，池更大更快；
-        //   · 用户没调（默认 1）→ 抬到 2，与 preloadLane / U阅 preloadSlots 对齐。
+        //   · 用户没调（默认 1）→ 抬到 [DEFAULT_POOL_FLOOR]=3，与 preloadLane / U阅 preloadSlots 对齐。
         // 只在 allowParallel=true 的插件上分池（CachedEngineManager 内部判），
         // 未判定插件仍走单实例老路径，不会因为这条改动而串音。
         CachedEngineManager.poolSizeProvider = {

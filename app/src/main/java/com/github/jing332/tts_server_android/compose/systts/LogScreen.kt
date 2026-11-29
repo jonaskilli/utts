@@ -514,15 +514,6 @@ internal class LogGroups(
              */
             markPending: Boolean = true,
             chapterOrder: Map<String, List<String>>? = null,
-            /**
-             * 11-22（用户令「可以折叠」）：**已手动展开**的备货章名集合。
-             * 折叠判据本身只看「该章有没有真播放请求」；本集合是用户在摘要行点了
-             * 「展开」之后的覆盖——展开过的章不再折叠，原始卡片照常铺出。
-             *
-             * 为什么是参数而不是 build 内部状态：折叠/展开要能触发列表重建
-             *（卡片要真出现），所以由上层把状态传下来；build 保持纯函数，
-             * 同样的入参永远得到同样的分组结果，便于测试与排查。
-             */
         ): LogGroups {
             // ===== 11-22 11:0x（用户定稿：**日志一律按时间顺序**）=====
             //
@@ -1286,9 +1277,12 @@ internal class LogGroups(
             // 几乎所有卡都 isPreload=true，全部跳过的结果是 itemBookArr 恒停在
             // 「排序位置在 245 之前」的 244——用户视口里明明全是 245 的卡。
             // 现在吸顶跟随重新覆盖全部带书章的卡（含预加载卡）。
-            // 23:2x 补注：**跨章**预加载卡已不落日志页（dispatch 按「章名 ≠ 正在播放章」
-            // 拦掉），**同章滚动补货卡仍会落盘**——所以下面这句「含预加载卡」仍然有效：
-            // 同章货卡的章名就是播放章，吸顶跟着它走不会串章。
+            // 11-30 03:0x 复核订正：dispatch 自 11-23 19:5x 起**不再整卡丢弃跨章预加载卡**
+            //（SystemTtsService 的 preloadFilterDisabled=false 分支只算出 crossChapter、
+            // 留作失败行归类，并不 return）——旧说法「跨章卡不落日志页」已作废。
+            // 不串位的真正保证是 build 的「书→章→段」排序：跨章备货卡会排到它自己那一章
+            // 的段下面，吸顶跟随可见卡片。⚠️ 但 latestWithBook 取的是排序后最后一章的卡，
+            // 跨章卡在场时仍要点装截图核吸顶章名（检验清单 R9）。
             val itemBookArr = Array(finalItems.size) { "" }
             val itemChapterArr = Array(finalItems.size) { "" }
             run {
@@ -1496,9 +1490,12 @@ internal fun LogScreen(
                 //
                 // ## 为什么现在能放开（11-21 那条 `!e.isPreload` 排除已过时）
                 // 当初排除预加载卡的理由是「跨章备货卡同段号/同章名会在备货时提前点亮、
-                // 抢滚动锚点」。而 23:2x 起**跨章预加载卡已整卡不进日志页**（dispatch 按
-                // 「章名 ≠ 正在播放章」拦掉），日志里剩下的 isPreload 卡**全是同章货**——
-                // 章名就等于播放章，不存在跨章串位的前提。
+                // 抢滚动锚点」。
+                // 11-30 03:0x 复核订正：dispatch 自 11-23 19:5x 起已**不再整卡丢弃跨章卡**
+                //（见 SystemTtsService 的 preloadFilterDisabled 分支：只算 crossChapter，
+                // 不 return），所以「日志里剩下的 isPreload 全是同章货」这个前提**不再成立**。
+                // 放开的安全性改由**判据本身**保证：下面 matchesSeg 除 paraIndex 相等外还要求
+                // `chapterTitle == snap.chapterTitle`，跨章备货卡的章名不同 ⇒ 不会被当成锚。
                 //
                 // ## 为什么必须放开：命中缓存时压根没有播放卡
                 // 18:5x 定案「命中缓存不出卡」+ 22:5x 起同章货卡保留，于是：
