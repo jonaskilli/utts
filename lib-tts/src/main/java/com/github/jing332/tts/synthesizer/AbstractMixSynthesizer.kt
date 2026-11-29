@@ -128,7 +128,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     @Volatile
     var destroyedFlag: Boolean = false
         private set
-        private set
 
     private var maxSampleRate: Int = 16000
 
