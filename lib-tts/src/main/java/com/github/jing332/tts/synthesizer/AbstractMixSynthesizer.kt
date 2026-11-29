@@ -117,6 +117,17 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     abstract val bgmPlayer: IBgmPlayer
 
     var isInitialized: Boolean = false
+
+    /**
+     * 11-30：**已销毁**标志（预热静默终结的专用判据，见 requestAndProcess 入口）。
+     *
+     * 为什么不用 [isInitialized]：它要等 init() 全部成功（含 bgm 初始化）才置 true，
+     * 拿它判「是否终结」会把**正常启动期**的预热一起误杀。本标志只表达
+     * 「destroy() 调用过」，语义精确；init() 时复位（服务实例可能被复用）。
+     */
+    @Volatile
+    var destroyedFlag: Boolean = false
+        private set
         private set
 
     private var maxSampleRate: Int = 16000
@@ -684,11 +695,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // ⇒ 第二次再失败 ⇒ 打「到达重试上限」。三行噪声全是终局后的余波。
         //
         // ## 修法：销毁后预热**静默终结**
-        // `isInitialized` 在 destroy() 里最先处置为 false，正是「本合成器已终结」的
-        // 权威判据。预热是纯优化——终结后既不该重试，也不该再落任何日志
+        // 用**专用标志** [destroyedFlag]（11-30 01:0x 复核修正），不用 isInitialized：
+        // isInitialized 要等 init() 全部成功（含 bgm 初始化）才置 true，
+        // 若拿它做判据，**init 期间到达的预热也会被误杀**——那是正常启动期，不该丢货。
+        // destroyedFlag 只表达「本合成器已 destroy()」，语义精确，且 init() 时复位。
+        // 预热是纯优化——终结后既不该重试，也不该再落任何日志
         //（入口处直接 return，连 RequestCountEnded 都不会发）。
         // ⚠️ 只对预热生效：播放笔的失败必须照旧可见（用户在听的那段）。
-        if (isPreload && !isInitialized) {
+        if (isPreload && destroyedFlag) {
             logger.debug { "preload dropped: synthesizer destroyed（静默终结，不重试不落页）" }
             return
         }
@@ -1488,6 +1502,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     }
 
     override suspend fun init() = mutex.withLock {
+        // 11-30：复位「已销毁」标志（服务/合成器实例可能被复用；init 即重新可用）。
+        // 必须在入口置，而不是等 init 末尾——否则 init 期间的预热会被误判成终局余波。
+        destroyedFlag = false
         try {
             repo.init()
         } catch (e: Exception) {
@@ -1576,6 +1593,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 释放解码器 ⇒ 每段一个 IllegalStateException，一张卡上「获取成功」与
         // 「预合成失败」并存（用户实报的乱象）。
         // 顺序与 SystemTtsService.onDestroy 同款：先掐在飞工作，再释放资源。
+        // 11-30 01:0x：**最先**置 destroyedFlag——此后到达的预热在 requestAndProcess
+        // 入口即静默返回（不重试、不落任何行），这是「干净利落终结」的判据。
+        destroyedFlag = true
         preloadScopes.toList().forEach { runCatching { it.cancel() } }
         preloadScopes.clear()
         isInitialized = false

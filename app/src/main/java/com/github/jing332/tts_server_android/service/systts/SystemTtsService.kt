@@ -216,6 +216,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
     override fun onCreate() {
         super.onCreate()
+        // 11-30 01:0x：复位「已销毁」旗。虽然 onDestroy 之后一般是新实例（默认 false），
+        // 但服务实例复用是允许的（stopService 后再 startService 可能走同一个对象），
+        // 不复位会让复用的实例永久拒合成——那是比多几行日志严重得多的故障。
+        destroyed = false
         updateNotification(getString(R.string.systts_service), "")
         mScope = CoroutineScope(Dispatchers.IO)
 
