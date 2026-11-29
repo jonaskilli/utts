@@ -131,7 +131,10 @@ internal fun ColumnScope.SysttsSettingsScreen(
 
     var prefetchConcurrency by remember { SystemTtsConfig.prefetchConcurrency }
     val prefetchLabel = "${prefetchConcurrency}路"
-    SettingItem(search, "预取", "并发", "concurrency", "prefetch") {
+    // 11-30：设置项改名「播放并发数」（原名「预取并发数」易被误当成预热并发，
+    // 实际控制的是播放请求内分段并发 + 引擎实例池，预热并发另有独立实现）。
+    // 搜索词同时保留新旧两套关键词，别让记得旧名的用户搜不到。
+    SettingItem(search, "预取", "并发", "concurrency", "prefetch", "播放", "池") {
         SliderPreference(
             title = { Text(stringResource(id = R.string.prefetch_concurrency)) },
             subTitle = { Text(stringResource(id = R.string.prefetch_concurrency_summary)) },

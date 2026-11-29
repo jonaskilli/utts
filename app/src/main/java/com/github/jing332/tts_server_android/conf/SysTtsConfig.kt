@@ -122,7 +122,17 @@ object SysTtsConfig {
             SystemTtsConfig.segmentPauseMs.value = value
         }
 
-    /** 预取并发数：请求内同时向语音服务请求/解码的句子数，1=串行（默认），上限8 */
+    /**
+     * 播放并发数（原名「预取并发数」，11-30 改名）。
+     *
+     * 管两件事：①**播放请求**内拆出的多段同时向语音服务请求/解码的路数；
+     * ②引擎实例池大小（`poolSizeProvider` 取 max(本值, 2)）。
+     *
+     * ⚠️ **不管后台预热**：预热的 3 路并发走独立实现
+     * （`AbstractMixSynthesizer.preloadSegments` 的 concurrency + U阅 `PRELOAD_LANE_COUNT`），
+     * 与本设置无关。旧名「预取」容易让人误以为它就是预热并发，故改名。
+     * 范围 1-8，过高可能触发服务端限流。
+     */
     var prefetchConcurrency: Int
         get() = SystemTtsConfig.prefetchConcurrency.value
         set(value) {

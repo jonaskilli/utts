@@ -159,7 +159,13 @@ object SystemTtsConfig {
         initialValue = 0
     )
 
-    /** 预取并发数：请求内同时请求/解码的句子数。1=串行（默认保守值），范围1-8，过高可能触发服务端限流 */
+    /**
+     * 播放并发数（原名「预取并发数」，11-30 改名，见 SysTtsConfig 同名字段注释）。
+     *
+     * ①播放请求内同时请求/解码的句子数；②引擎实例池大小（取 max(本值, 2)）。
+     * ⚠️ 不管后台预热——预热并发另有独立实现，与本设置无关。
+     * 默认 1（保守值），范围 1-8，过高可能触发服务端限流。
+     */
     val prefetchConcurrency = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "prefetchConcurrency",

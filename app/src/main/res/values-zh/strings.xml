@@ -523,8 +523,8 @@
     <string name="silent_audio_summary">去除音频中的静音、停顿部分</string>
     <string name="segment_pause">段间停顿</string>
     <string name="segment_pause_summary">段间插入固定静音，不受语速影响</string>
-    <string name="prefetch_concurrency">预取并发数</string>
-    <string name="prefetch_concurrency_summary">同时向语音服务请求/解码的句子数量。数值越大，长文本朗读的吞吐量越高、越不容易因网络抖动而断流。过高可能触发服务端限流。</string>
+    <string name="prefetch_concurrency">播放并发数</string>
+    <string name="prefetch_concurrency_summary">一次播放请求拆分出的多段同时向语音服务请求/解码的路数，同时决定引擎实例池大小。默认取 2 已够用；调大可提升长段播放的吞吐、降低网络抖动导致的断流，过高可能触发服务端限流。⚠️ 不影响后台预热：预热的 3 路并发是独立实现，与本设置无关。</string>
     <string name="loading_audio_stream">加载流：%1$s</string>
     <string name="audio_decoding_error">解码错误：%1$s</string>
     <string name="audio_source_error">源错误：%1$s</string>
