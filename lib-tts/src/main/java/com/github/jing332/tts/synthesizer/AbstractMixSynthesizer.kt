@@ -389,18 +389,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         params: SystemParams,
     ): Int {
         if (segments.isEmpty()) return 0
-        // 11-16（跨批插件门上线后回填）：预热并行度 = **2**。
+        // 11-29 晚（无尽备货模型，见《技术文档/无尽备货模型-20261129.md》）：并行度 2→**3**。
         //
-        // 沿革：起初恒串行 1 路，理由是「预热路径不走批内串行门，2 路必然撞门」——
-        // 那时 preloadSegments 是 map+async 直接并发，同插件两段会真发两个请求。
-        //
-        // 现在有了 [pluginGates] 跨批全局锁：同 pluginId 的请求在任何批次间都串行，
-        // 不同插件照常并行。于是 2 路并发的实际效果是：
-        //   · 两段同属豆包 → 全局锁排队，**撞不上门**（与 1 路等价，只是多一个等待位）；
-        //   · 一段豆包一段讯飞 → 真正并行，这正是 11-13 起就有的「不同插件并发」收益。
-        // 取 2 而非更高：预热是后台备货，2 路已够追上播放节奏（每段约 1.3 秒），
-        // 再高只会让瞬时占用的插件种类变多，收益趋零而排队面变大。
-        val concurrency = 2
+        // 沿革：起初恒串行 1 路（怕撞门）→（[pluginGates] 跨批全局锁上线）2 路——
+        // 同插件自动串行、不同插件真并行。3 的依据：allowParallel 白名单主力
+        // （讯飞/火山 V1 无状态）可真并行；不可并行插件（豆包类 WS）由 pluginGates
+        // 自动排队，多开无害。空闲期 3 路吃满「备货本事」；播放期由下方
+        // [playbackPeriodGate] 限 1 路跟随供给，两者各管一层别合并。
+        val concurrency = 3
         logger.info {
             "preloadSegments: concurrency=$concurrency, segments=${segments.size}"
         }
@@ -420,25 +416,28 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             scope.async {
                 gate.withPermit {
-                    // ===== 方案 A（11-29 19:1x）：播放笔在跑 ⇒ 本段原地等待，不再失败 =====
+                    // ===== 无尽备货（11-29 晚，替代方案 A 的「播放即全停」）=====
                     //
-                    // ## 为什么改（18:50 场实测推翻了「按段掐」）
-                    // 讯飞下载流 1.26× 实时（合成比播完还慢）⇒ 单路产能 ≈ 消耗，
-                    // 预加载物理上不可能领先。而按段掐让每批只跑出 2~6 段，供给续不上；
-                    // 不掐则预热与播放抢带宽：18:50 场播放合成 P50 2.8→4.5s（+60%）。
-                    // 两难是带宽物理限制，不是调度 bug。
+                    // ## 为什么再改（方案 A 与无尽备货目标冲突）
+                    // 方案 A 播放期预热全停 ⇒ 连续朗读时缓冲只出不进，长会话必见底
+                    // ⇒「暂停缓存→朗读磕绊」循环的结构根因。但 18:50 场的带宽账
+                    // （2 路并发 ⇒ 播放 P50 2.8→4.5s）同样真实，全抢也不行。
                     //
-                    // ## 方案 A：播放独占带宽，预热只在空隙跑
-                    // 播放笔合成期间（持播放锁）预热段原地 delay 等待；锁一空立刻跑。
-                    // 等待不失败、不重提、不记账——供给与消耗都在，只是错峰。
-                    // 上限 20s：播放锁长时间不空（超长段连续流）时照常跑，
-                    // 宁可轻微抢带宽也不能无限饿死（U阅 侧还有单段超时兜底）。
-                    val deadline = android.os.SystemClock.elapsedRealtime() + 20_000L
-                    while (mutex.isLocked && android.os.SystemClock.elapsedRealtime() < deadline) {
-                        ensureActive()
-                        delay(300)
+                    // ## 新语义：分层限流，不是开关
+                    //   · 空闲期（无播放）：上面 [concurrency] 路全量并发（快速备货）；
+                    //   · 播放期（mutex 被播放笔持有）：只放行 [playbackPeriodGate]
+                    //     的 1 路跟随供给（≈1.26× 消耗，缓冲缓慢正向积累，
+                    //     带宽占用压到最小），其余段在本门口排队等播放窗口结束。
+                    // 段开跑时检查一次播放锁；已在跑的段不掐（瞬态重叠 ≤ 并发度，
+                    // 暴露窗口=单段时长）。方案 A 的 20s deadline 等待退役——
+                    // 本语义下没有无限等：播放期门口的段随锁空逐段放行。
+                    // 回退：还原本块为 11-29 19:1x 版本（git 历史），见
+                    // [playbackPeriodGate] 注释。
+                    if (mutex.isLocked) {
+                        playbackPeriodGate.withPermit { preloadOne(seg, params) }
+                    } else {
+                        preloadOne(seg, params)
                     }
-                    preloadOne(seg, params)
                 }
             }
         }
@@ -1285,6 +1284,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         return pluginGates.getOrPut(src.pluginId) { Mutex() }
     }
 
+
+    /**
+     * 播放期预热保底路数（无尽备货模型，11-29 晚）。
+     *
+     * 方案 A 的「播放即全停」与无尽备货目标冲突：连续朗读时缓冲只出不进，
+     * 长会话必见底——这正是「暂停缓存、朗读磕绊」循环的结构根因。但 18:50 场
+     * 的带宽账（2 路并发 ⇒ 播放 P50 2.8→4.5s）同样真实，全抢也不行。
+     * 新语义分层限流：空闲期全量并发（[preloadSegments] 的 concurrency）；
+     * 播放期只放行本信号灯许可数的预热跟随供给（1 路 ≈ 1.26× 消耗，
+     * 缓冲缓慢正向积累，带宽占用压到最小）。
+     *
+     * 回退：装机若播放 P50 劣化，把本值改 0 不可行（Semaphore(0) 会死锁）——
+     * 回退方式是还原 [preloadSegments] 的等待块（git 历史 11-29 19:1x 版本）。
+     */
+    private val playbackPeriodGate = Semaphore(1)
 
     /**
      * 「当前有没有合成在跑」。
