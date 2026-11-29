@@ -417,7 +417,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         //
         // ## 改法（配合 SystemTtsService 侧的「按段掐」）
         //   1. 本批改挂 **SupervisorJob 独立根**：批内一段失败/被掐不传染其他段；
-        //   2. 每段开跑前查 `playbackCancelGeneration`（服务层在播放笔到达时自增），
+        //   2. 每段开跑前查 `lastPlaybackArrivalMs > batchStart`（服务层在播放笔到达时写时刻戳），
         //      「还没开跑的段」当场放弃（CancellationException）——这就是按段掐的
         //      「取消未开始的部分」；
         //   3. **已经开跑的段不再中途取消**（服务层不再 cancel 批 Job），
@@ -427,14 +427,17 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // ⚠️ 服务层配套改动：SystemTtsService 的播放笔到达分支改为
         // `preloadCancelGeneration++`（不再 forEach cancel），两处必须同批生效。
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // 批起点：只有「比这更晚到达的播放笔」才掐本批未开跑的段
+        val batchStart = android.os.SystemClock.elapsedRealtime()
         val segJobs = segments.map { seg ->
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             // 段被掐（CancellationException）⇒ async 变 cancelled ⇒ 统计不计成功。
             scope.async {
-                // 按段掐①：领到许可后、真正发请求前，发现播放已来 ⇒ 本段放弃
+                // 按段掐①：领到许可后、真正发请求前，若「播放笔比本批晚到」⇒ 本段放弃。
+                // 播放平息后的新批（batchStart ≥ lastPlaybackArrivalMs）不受影响。
                 gate.withPermit {
-                    if (playbackCancelGeneration != 0L) {
-                        logger.info { "preload seg-cancelled (播放已到，未开跑段跳过): ${seg.text.take(12)}" }
+                    if (lastPlaybackArrivalMs > batchStart) {
+                        logger.info { "preload seg-cancelled (播放晚于批到达，未开跑段跳过): ${seg.text.take(12)}" }
                         throw CancellationException("播放到达，未开跑预热段跳过")
                     }
                     preloadOne(seg, params)
@@ -1236,14 +1239,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     private val preloadLane = Semaphore(2)
 
     /**
-     * ===== 11-29 16:5x：播放取消代次（「按段掐」的信号灯）=====
+     * ===== 11-29 16:5x：播放到达时刻（「按段掐」的信号灯）=====
      *
-     * 服务层（SystemTtsService）的播放笔到达时自增；预热段在**开跑前**查它，
-     * 非 0 即放弃——已开跑的段不查（放它跑完，≤3s）。这是「按段掐」取代
-     * 「整批 cancel」的唯一通道；两处必须同批生效，见 preloadSegments 注释。
+     * 服务层（SystemTtsService）的播放笔到达时写 `SystemClock.elapsedRealtime()`。
+     * 预热批在**提交时**记下自己的起点 `batchStart`，段**开跑前**查
+     * `lastPlaybackArrivalMs > batchStart` 才放弃——即「这段排队期间播放又来了」。
+     *
+     * ⚠️ 不能用「自增代次、非 0 即掐」：代次永不归零，第一笔播放到达后灯常亮，
+     * 之后所有预热段全部被掐（18:0x 真机实锤：ok=0/9、ok=0/7，预热瘫痪、
+     * 缓冲归零，用户报「没有并发了」）。时刻戳语义下，播放平息后的新批
+     * （batchStart > lastPlaybackArrivalMs）照常合成；已开跑的段照旧放完。
      */
     @Volatile
-    var playbackCancelGeneration: Long = 0L
+    var lastPlaybackArrivalMs: Long = 0L
     // ===== 11-24 00:5x（用户实报「跳段时有时候不能立马出声」）=====
     // 记「上一笔真正拿到合成锁的是谁」：synthesize() 整段持锁，播放请求若排在后面会干等
     //（真机 23:40:39 那笔等了 42s——前一笔卡在插件 30s 超时里）。以前日志里只有时间戳，

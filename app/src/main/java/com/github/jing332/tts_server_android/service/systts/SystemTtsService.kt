@@ -648,16 +648,23 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 碎片化判据（041 §五.3）<2 段/批 ⇒ 按技术文档 §13.5 改「按段掐」。
             //
             // ## 新机制（与 AbstractMixSynthesizer.preloadSegments 同批配套）
-            //   · 自增 `mTtsManager.playbackCancelGeneration`（信号灯）；
+            //   · 写 `mTtsManager.lastPlaybackArrivalMs`（播放到达时刻，信号灯）；
             //   · 预热批里**还没开跑的段**开跑前查信号灯，非 0 即放弃；
             //   · **已经开跑的段不再取消**——放它跑完（P50 2.8s / P95 7.9s），
             //     播放笔等它释放插件门，比旧「整批 25~34s」好一个量级；
             //     旧整批 cancel 只保留在 onStop/destroy（那是要真停）。
             //
             // preloadJob 单句柄保留：破窗语义（onStop 取消当前播放）不受影响。
+            //
+            // ⚠️ 18:0x 实测修正（用户报「没有并发了」）：初版用「自增代次、非 0 即掐」，
+            // 但代次**永远不会归零**——第一笔播放笔到达后灯就常亮，此后到达的每一批
+            // 预热段在开跑前全部被判「播放已到」掐死（真机 ok=0/9、ok=0/7，
+            // 全场 57 笔请求 0 笔预热笔，缓冲归零）。改为**时刻戳**语义：
+            // 这里记「最近一次播放到达时刻」，预热批提交时记自己的起点，
+            // 只掐「播放来得比批晚」的段（见 AbstractMixSynthesizer.preloadSegments）。
             mTtsManager?.let { mgr ->
                 if (mgr is com.github.jing332.tts.synthesizer.AbstractMixSynthesizer) {
-                    mgr.playbackCancelGeneration++
+                    mgr.lastPlaybackArrivalMs = android.os.SystemClock.elapsedRealtime()
                 }
             }
             preloadJob?.cancel()
@@ -1022,7 +1029,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 11-16：两类请求各归各位——
             //   · 播放请求：照旧登记进 synthesizerJob，下一笔请求的破窗才取消得到它；
             //   · 预热请求：记 preloadJob + preloadActiveJobs（11-29 16:5x 起播放到达
-            //     只按段掐〔playbackCancelGeneration〕，本集合仅在 onStop/destroy 全停时取消）。
+            //     只按段掐〔lastPlaybackArrivalMs〕，本集合仅在 onStop/destroy 全停时取消）。
             if (isPreloadRequest) {
                 preloadJob = newJob
                 preloadActiveJobs.add(newJob)
