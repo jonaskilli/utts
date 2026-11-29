@@ -733,13 +733,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 挂不回任何卡片的孤立裸行，收口等于没做。
                     // logS 的书章/reqId 由调用方显式传入（事件自带 request），才是可靠来源。
                     runCatching {
+                        // ===== 11-30 00:3x（用户截图实问「让路卡有必要显示吗」）=====
+                        // 让路不是「获取成功」——该段根本没备上、播到时要现场合成。
+                        // 旧文案绿标「获取成功（预合成）」让用户误以为备好了，
+                        // 每停止一次朗读就刷出一排假成功卡。
+                        // 改「〖已取消〗」语义：日志页按 marker 渲染成灰字子行（卡有结局、
+                        // 不再永远挂「请求中」），且一眼看出这是取消不是成功。
+                        // 用 logS 而非 logW 的原因不变：此时 MDC 已在 finally 里清掉，
+                        // 只有显式传书章/reqId 才挂得回卡片。
                         logS(
-                            "获取成功（预合成）：让路——播放优先，该段播放时现场合成",
+                            "$CANCEL_CHILD_MARKER让路——播放优先，该段播放时现场合成",
                             indent = 1,
                             reqId = currentReqId,
                             bookName = currentReqBook,
                             chapterTitle = currentReqChapter,
-                            isPreload = true,
                         )
                     }
                 }
