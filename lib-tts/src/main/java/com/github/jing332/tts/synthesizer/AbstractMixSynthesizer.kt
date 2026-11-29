@@ -428,7 +428,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // `preloadCancelGeneration++`（不再 forEach cancel），两处必须同批生效。
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val segJobs = segments.map { seg ->
-            scope.launch {
+            // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
+            // 段被掐（CancellationException）⇒ async 变 cancelled ⇒ 统计不计成功。
+            scope.async {
                 // 按段掐①：领到许可后、真正发请求前，发现播放已来 ⇒ 本段放弃
                 gate.withPermit {
                     if (playbackCancelGeneration != 0L) {
