@@ -671,6 +671,28 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             segmentKey = segmentKey,
         )
 
+        // ===== 11-30 00:5x（用户：「我都停止朗读了，为啥还达到重试上限？直接干净利落地终结」）=====
+        //
+        // ## 现象
+        // 停止朗读后日志仍在刷「预合成失败（第 N 段）：decoder not init」
+        // 与「到达重试上限，由实时合成兜底」——服务已经 destroy，预热还在跑重试链。
+        //
+        // ## 根因
+        // 预热笔不占 synthesizerJob，服务 onStop（U阅 翻页/停止都会调）只掐播放笔；
+        // 而 destroy 是异步的（`mScope.launch(Dispatchers.Main) { destroy() }`），
+        // 在飞的预热笔先撞上已释放的解码器 ⇒ 失败 ⇒（maxRetries=0 仍会再试一次）
+        // ⇒ 第二次再失败 ⇒ 打「到达重试上限」。三行噪声全是终局后的余波。
+        //
+        // ## 修法：销毁后预热**静默终结**
+        // `isInitialized` 在 destroy() 里最先处置为 false，正是「本合成器已终结」的
+        // 权威判据。预热是纯优化——终结后既不该重试，也不该再落任何日志
+        //（入口处直接 return，连 RequestCountEnded 都不会发）。
+        // ⚠️ 只对预热生效：播放笔的失败必须照旧可见（用户在听的那段）。
+        if (isPreload && !isInitialized) {
+            logger.debug { "preload dropped: synthesizer destroyed（静默终结，不重试不落页）" }
+            return
+        }
+
         // 11-15（路 C）：合成结果缓存命中即直接产出，不再走插件请求。
         // 只在本笔的**首次**尝试查（retries==0）：重试时不查，否则缓存里的旧音频
         // 会盖住真实的失败，让重试链永远「成功」。

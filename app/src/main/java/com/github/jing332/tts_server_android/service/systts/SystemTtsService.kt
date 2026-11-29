@@ -970,6 +970,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                     "预热回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
                                         "seg=${reqSnapshot.paraIndex}"
                                 )
+                            } else if (destroyed && reqSnapshot.isPreload) {
+                                // 11-30 00:5x：销毁后的预热收尾异常（decoder not init 一族）
+                                // 是终局余波，不是失败——只进工程 DEBUG，主日志干净终结。
+                                logger.debug {
+                                    "销毁后预热收尾异常（只进 DEBUG）：" +
+                                        "${e.javaClass.simpleName}: ${e.message}"
+                                }
                             } else {
                                 logE(
                                     "Synthesize Interrupted: ${e.javaClass.simpleName}: ${e.message}",
@@ -2313,6 +2320,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     private fun errorEvent(e: ErrorEvent) {
+        // ===== 11-30 00:5x：销毁后的错误事件一律不落主日志 =====
+        // 用户口径：「我都停止朗读了，为啥还达到重试上限？直接干净利落地终结不行吗」。
+        // 服务销毁是异步的（`mScope.launch(Main) { destroy() }`），在飞的预热笔会先撞上
+        // 已释放的解码器，于是终局之后还刷「预合成失败 / 到达重试上限」。
+        // 这些是**终局余波**不是失败：置旗时点最早（onDestroy 第一行），此后一律只进
+        // 工程 DEBUG 日志。真正的失败发生在运行期，不受影响。
+        if (destroyed) {
+            logger.debug { "销毁后的错误事件（只进 DEBUG）：${e.javaClass.simpleName}" }
+            return
+        }
         // 11-16 用户令（「预热是辅助提速、不能拖后腿，失败了得看得见」）：
         // 预热失败**必须落一行**，但要与「正在听的这段失败」明确区分——
         // 用「预合成失败」前缀 + 段号，用户一眼知道是后台备货没成功、
