@@ -499,6 +499,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      * 所以播放请求冒头时，除了常规破窗，还要在这里把预热掐掉：**播放优先，预热让路**。
      * 被掐掉的批次只是没备上货，那些段后续仍由播放请求现场合成，功能上无损失。
      */
+    // 11-29 15:2x：加 @Volatile —— 预热笔不再 join，句柄的「写」在 onSynthesizeText 线程、
+    // 「清」在 Job 完成回调线程、「读/取消」在播放笔线程，三处跨线程。
+    // 不加的话播放笔可能读到旧引用（掐不到刚登记的那一笔），或清空时读到 null 又覆盖回来。
+    @Volatile
     private var preloadJob: Job? = null
 
     /**
@@ -1001,19 +1005,59 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             if (isPreloadRequest) {
                 preloadJob = newJob
                 preloadActiveJobs.add(newJob)
-            } else synthesizerJob = newJob
+
+                // ===== 11-29 15:2x：预热笔**不阻塞 onSynthesizeText**（入口解堵）=====
+                //
+                // ## 为什么必须摘掉 join（真机 14:41–14:44 实测）
+                // 系统 TextToSpeechService 的 SynthHandler 是**单线程串行派发**：
+                // 上一笔 `onSynthesizeText` 不返回，下一笔连函数都进不来。
+                // 而跨章预热批一笔就是 25~34 秒（5 段 × 2 路），旧写法 join 到底
+                // ⇒ 这 25~34 秒里播放笔**根本进不了本函数**，只能排在框架队列里干等。
+                // 实测五个播放段的「提交→出声」= 25.9/34.8/26.5/23.1/33.3 秒，
+                // 逐一等于同期五笔批的耗时；批一跑完，播放段 13ms 就命中缓存出声。
+                //
+                // 更要命的是**掐批代码被自己堵在门外**：上面（本函数开头）
+                // `preloadActiveJobs.forEach { it.cancel() }` 的「播放优先全掐」
+                // 只有播放笔进入本函数才执行 —— 可它进不来。所以 efa6d8f1 那套
+                // 全掐逻辑在实际时序里从未生效过。
+                //
+                // ## 摘掉 join 之后
+                // 预热笔登记完立刻返回 ⇒ 框架马上把队列里的播放笔送进来 ⇒ 播放笔在
+                // 函数开头就把在飞预热批全掐掉（释放插件门）⇒ 播放等待降到
+                // 「取消延迟 + 本段合成」。预热批本身继续在 mScope 里跑，不受影响。
+                //
+                // ## 摘牌必须改到完成回调
+                // 旧代码靠 join 返回后的顺序代码摘牌；现在函数已经返回了，
+                // 摘牌只能放 invokeOnCompletion —— 而且异常/取消也一并摘干净，
+                // 否则集合只涨不落，播放每次冒头都去 cancel 一堆已结束的 Job。
+                newJob.invokeOnCompletion {
+                    preloadActiveJobs.remove(newJob)
+                    if (preloadJob === newJob) preloadJob = null
+                    // ===== 前台保活改到 Job 完成后倒计时 =====
+                    // 原来那行 `mNotificationJob` 是 join 之后才执行的（= 批跑完才
+                    // 开始 5 秒倒计时），现在函数提前返回，若照旧按 5 秒 stopForeground，
+                    // 一批要跑 25 秒的后台备货会在第 5 秒被撤前台、随时被系统回收。
+                    mNotificationJob = mScope.launch {
+                        delay(5000)
+                        stopForeground(true)
+                        mNotificationDisplayed = false
+                    }
+                }
+                return@runBlocking
+            }
+
+            synthesizerJob = newJob
             newJob.join()
-            // 批次自己收尾后清掉句柄，免得播放请求以后去 cancel 一个已结束的 Job
-            // （cancel 已完成的 Job 无害，但留着旧引用会让「有没有在跑预热」判断失真）
-            if (isPreloadRequest) preloadActiveJobs.remove(newJob)
-            if (isPreloadRequest && preloadJob === newJob) preloadJob = null
         }
 
-
-        mNotificationJob = mScope.launch {
-            delay(5000)
-            stopForeground(true)
-            mNotificationDisplayed = false
+        // 播放笔走到这里说明它已经收尾（join 返回）；预热笔在上面提前 return@runBlocking，
+        // 它的前台倒计时挂在 Job 的完成回调里，不能再在这里重复挂一次。
+        if (!isPreloadRequest) {
+            mNotificationJob = mScope.launch {
+                delay(5000)
+                stopForeground(true)
+                mNotificationDisplayed = false
+            }
         }
     }
 
