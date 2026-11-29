@@ -674,6 +674,31 @@ internal class LogGroups(
                     val cur = firstSegOfChapter[key]
                     if (cur == null || e.paraIndex < cur) firstSegOfChapter[key] = e.paraIndex
                 }
+                // ===== 11-30 00:1x（用户截图实锤「段9夹在段5和段6之间」）：同 reqId 的行必须同段号 =====
+                //
+                // ## 现象
+                // 日志页卡片顺序出现 0,1,2,3,4,**8**,5,6,**8**,7,9…（真机 23:15 场 012 章）：
+                // 段 8 的卡插到段 4 与段 5 之间；段 20 插到段 18 前、段 29 插进段 20 堆里。
+                //
+                // ## 根因链（已用真实日志复现）
+                // ① 排序在前、regroupByReqId 在后（build 内 sortedInput → regroup）；
+                // ② 一次请求的多行里只有请求行带段号，成功行/重试行 paraIndex=-1，
+                //    走下面 segCarry 兜底——而 segCarry 按**落盘顺序**累积（落盘本身乱：
+                //    0,4,1,1,2,3…），于是这些行被继承成错误段号；
+                // ③ 排序把它们排到错误位置 ⇒ 同 reqId 的行被拆散；
+                // ④ regroupByReqId 再把整组挪到「首条出现位置」⇒ **整张卡被拽离段位**。
+                //
+                // ## 修法
+                // 排序键优先用「同一 reqId 的段号」：先扫一遍建 reqId→paraIndex，
+                // 无段号行先查本表，查不到才退回 segCarry。同 reqId 的全部行排序键一致
+                // ⇒ 排序后必然相邻 ⇒ regroup 恒等，卡片再也不会被拽走。
+                // 取「首见」而非 min：请求行先落盘且段号最权威；同 reqId 不应出现两个段号。
+                val reqSegOf = HashMap<String, Int>()
+                for (i in 0 until n) {
+                    val e = input[i]
+                    if (e.reqId.isEmpty() || e.paraIndex < 0) continue
+                    if (!reqSegOf.containsKey(e.reqId)) reqSegOf[e.reqId] = e.paraIndex
+                }
                 val keys = ArrayList<IntArray>(n)
                 for (i in 0 until n) {
                     val e = input[i]
@@ -704,7 +729,11 @@ internal class LogGroups(
                         // 若此前尚未出现过带段号的行（章首的规则日志就是这种），
                         // 落到「本章第一个段号 - 1」——紧跟章首之前，符合产出顺序。
                         // 只有整章都没有任何段号行时才退到 0（而不是 MAX）。
-                        else -> segCarry[sc]
+                        // 11-30 00:1x：先查「同 reqId 的段号」（上方 reqSegOf）——同组行
+                        // 必须同键，否则 regroupByReqId 会把整张卡拽到错误位置（见上方注释）。
+                        // 查不到（旧行无段号 / 无 reqId 的规则行）才退回同章就近继承。
+                        else -> reqSegOf[e.reqId]
+                            ?: segCarry[sc]
                             ?: ((firstSegOfChapter[sc] ?: 0) - 1)
                     }
                     keys.add(intArrayOf(bk, ck, seg, i))
