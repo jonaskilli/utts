@@ -971,7 +971,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         if (retries > maxRetries) {
             // 11-18：带上 isPreload——服务层据此分叉文案（预热=实时合成兜底，播放=跳过照旧）
             // 11-30：连带 request（书章/reqId/段号）——否则服务层落盘成无主裸行。
-            event(NormalEvent.RequestCountEnded(isPreload = isPreload, request = request))
+            // 11-30 23:2x：先判「音频是不是其实已经在缓存里」——假失败（报错但已写缓存）
+            // 必须与真失败分开，否则日志写「由实时合成兜底」而实际是缓存命中（21:34 场 98 段）。
+            // 边界：仅当本层 params.text 与该段写缓存时用的文本一致才准。预热恒 maxRetries=0、
+            // 不追加重试字符 ⇒ 此处 key 精确；播放侧若开了「重试追加字符」，末轮文本已带尾缀，
+            // 可能判成 false（落到原来的「由实时合成兜底」文案）——**保守方向，不会说假话**。
+            val _endKey = runCatching { cacheKeyOf(params.text, config) }.getOrNull()
+            val _cachedOk = _endKey != null &&
+                runCatching { SynthesizedAudioCache.get(_endKey) != null }.getOrDefault(false)
+            event(
+                NormalEvent.RequestCountEnded(
+                    isPreload = isPreload,
+                    request = request,
+                    cachedOk = _cachedOk,
+                )
+            )
             // 兜底发音人(duihua/duihuaA/duihuaB)或音效(localSound)失败时记录错误日志
             // 括号1-4、narration 不在此列；记录日志后仍按用户配置的 restartOnMaxRetryMode 处理
             val curTag = config.speechInfo.tag

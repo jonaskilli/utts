@@ -2454,8 +2454,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 与「预合成失败」行同一套 MDC 口径（putRequestMdc），用完即清防串值。
                 try {
                     putRequestMdc(e.request)
-                    if (e.isPreload) logW(getString(R.string.reach_retry_limit_preload))
-                    else logW(getString(R.string.reach_retry_limit))
+                    // 11-30 23:2x（21:34 场 98 段实锤）：预热这条文案原先一律写
+                    // 「由实时合成兜底」，可实机是「报错 → 音频其实已写缓存 → 播放 cache hit」，
+                    // 既没重试、没切备用、也没现场合成 ⇒ 假信息。
+                    // 现在按 e.cachedOk 分叉：已缓存就说已缓存，真没缓存才说兜底。
+                    if (e.isPreload) {
+                        logW(
+                            getString(
+                                if (e.cachedOk) R.string.reach_retry_limit_preload_cached
+                                else R.string.reach_retry_limit_preload
+                            )
+                        )
+                    } else {
+                        logW(getString(R.string.reach_retry_limit))
+                    }
                 } finally {
                     org.slf4j.MDC.clear()
                 }

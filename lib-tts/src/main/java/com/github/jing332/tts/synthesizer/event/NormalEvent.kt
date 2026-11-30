@@ -40,6 +40,13 @@ sealed interface NormalEvent : Event {
     data class RequestCountEnded(
         val isPreload: Boolean = false,
         val request: RequestPayload? = null,
+        /**
+         * 11-30 23:2x（21:34 场实锤「98 段假失败」）：本笔虽已判「到达重试上限」，
+         * 但该段音频**其实已在缓存**里（qianwen 票据失效报错后，音频仍写进了缓存，
+         * 21:41:29 播放时 `cache hit` 命中）。此时再说「由实时合成兜底」是假信息——
+         * 既没重试、没切备用、也没现场合成。由合成器在发事件时算好，服务层据此分叉文案。
+         */
+        val cachedOk: Boolean = false,
     ) : NormalEvent
 
     data class BgmCurrentPlaying(val source: BgmSource) : NormalEvent
