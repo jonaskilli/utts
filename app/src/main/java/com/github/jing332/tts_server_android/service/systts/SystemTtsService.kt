@@ -115,6 +115,27 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          * 服务端在合成被打断时下发这条子行，日志页据此画灰丸「已取消」。
          */
         internal const val CANCEL_CHILD_MARKER = "〖已取消〗"
+        /**
+         * ===== 11-30 17:5x（16:34 场实核：109 批真合成、U阅 只记账 15 批）=====
+         * 「批量预热**已经全部合成完成**、音频已写进 synth-cache，只是收尾时回调
+         * 已被调用方关闭」的专用错误码。
+         *
+         * ## 为什么必须与 -8(ERROR_INVALID_REQUEST) 分开
+         * 此前两种语义混用 -8：
+         *   · 起跑前/合成途中被播放掐掉 ⇒ 确实什么都没生成（真让路）；
+         *   · 全部合成完成、只是回调被关 ⇒ **货其实备好了**。
+         * U阅 收到 -8 一律「不计失败、不记账」⇒ 后一种的结果被整批丢弃。
+         * 真机 16:34 场：`preload done: ok=3/3` 紧接 `预合成让路` → -8，
+         * 100 批让路、101 次失败重提，只 15 批记账；吸顶缓冲 16:42 起假 0，
+         * 而播放 87% 命中缓存。修法：完成的那一种回本码，U阅 据此按「已备」记账。
+         *
+         * ## 为什么用 -100
+         * Android 的 `SynthesisCallback.error(int)` 不校验取值、只透传；-100 避开
+         * 全部标准常量（-3/-4/-5/-6/-7/-8/-9），不会被别的错误路径误认。
+         * ⚠️ 跨仓常量：U阅 `TTSReadAloudService.kt` 的 `TTS_ERROR_PRELOAD_COMPLETED`
+         * 必须与本值逐字相同（改一处必须同时改另一处）。
+         */
+        internal const val TTS_ERROR_PRELOAD_COMPLETED = -100
         // 日志消息中次级信息(声音配置/语速音量/备用)的哨兵色；渲染时在 LogScreen 按主题重映射为次级色
         private const val META_INFO_COLOR = "#FF00FF"
         // 发音人信息专用哨兵色；渲染时在 LogScreen 按主题重映射为雾紫
@@ -841,6 +862,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 2~3 次（用户截图 11:15:01/08/16 三张 330KB 同段卡）。这里单独立旗，
                 // 让收口改走 -8（让路语义，U阅 不计失败）。
                 var benignPreloadEnd = false
+                // ===== 11-30 17:5x（16:34 场：109 批真合成只记账 15 批）=====
+                // 「本笔是批量预热，且**整批合成已完成**，只是收尾回调被关」。
+                // 批量路径里 onSynthesizeAvailable 只会在 preloadSegments **全部跑完之后**
+                // 写那 50ms 静音占位 ⇒ 此处抛 CallbackClosedException 时缓存里一定有货，
+                // 必须回 TTS_ERROR_PRELOAD_COMPLETED 让 U阅 记账，不能混进 -8 让路。
+                var preloadBatchCompleted = false
                 // 11-28：本笔协程自己的 Job。写音频的存活判据必须看它，不能看
                 // synthesizerJob——预热笔刻意不占那个槽位（见 writeToCallBack 头注释）。
                 // 用 currentCoroutineContext() 而不是 newJob：lambda 内引用不到正在定义的变量。
@@ -975,11 +1002,15 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 reqSnapshot.isPreload && e is CallbackClosedException
                             if (isCallbackClosedNoise) {
                                 benignPreloadEnd = true
+                                // 11-30 17:5x：批量路径走到这里 = **整批已合成完**（静音占位
+                                // 是 preloadSegments 之后才写的）⇒ 记下来，收口改回
+                                // TTS_ERROR_PRELOAD_COMPLETED，U阅 据此按「已备」记账。
+                                preloadBatchCompleted = reqSnapshot.batchSegments != null
                                 // 只进 logcat：落盘会变成一条无信息的红字，用户无从处理
                                 Log.d(
                                     TAG,
                                     "预热回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
-                                        "seg=${reqSnapshot.paraIndex}"
+                                        "seg=${reqSnapshot.paraIndex} batch=${reqSnapshot.batchSegments != null}"
                                 )
                             } else if (destroyed && reqSnapshot.isPreload) {
                                 benignPreloadEnd = true
@@ -1006,6 +1037,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 真正的失败（网络/插件错）仍走下面那一行照常上报。
                     if (!(isCancel && isPreloadRequest) && !benignPreloadEnd) {
                         callback.error(TextToSpeech.ERROR_SYNTHESIS)
+                    } else if (preloadBatchCompleted) {
+                        // ===== 11-30 17:5x：**完成的那一半**不再冒充让路 =====
+                        // 已合成完、音频在 synth-cache 里，只是回调被关 ⇒ 回 -100。
+                        // U阅 收到后按「已备」记账（不再重提、吸顶缓冲不再假 0）。
+                        // 与下面的 -8（起跑前/途中被掐，确实什么都没生成）严格分开。
+                        callback.error(TTS_ERROR_PRELOAD_COMPLETED)
+                        runCatching {
+                            logger.debug {
+                                "预热批已完成（回调已关闭）：回报「已合成」码 " +
+                                    "$TTS_ERROR_PRELOAD_COMPLETED，不算让路"
+                            }
+                        }
                     } else {
                         // ===== 11-29 18:3x：同上——被掐预热改回 -8（U阅识别为让路不计失败）=====
                         // （与上面第一个取消分支同款修正：旧「只 done 不 error」会让框架
