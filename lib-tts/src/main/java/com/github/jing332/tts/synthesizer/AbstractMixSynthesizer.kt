@@ -50,6 +50,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
 
 abstract class AbstractMixSynthesizer() : Synthesizer {
@@ -74,6 +75,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 三处对齐后：U阅 投 3 路 = 批内并发 3 = 引擎池 3 实例。
          */
         private const val DEFAULT_POOL_FLOOR: Int = 3
+
+        /**
+         * 11-30 13:0x（用户实报「同一段生成三张成功卡」/「103 请求中而 105 已成功」）：
+         * 播放笔撞上「同 key 预热正在写」时，最多等这么久再复查缓存。
+         *
+         * 依据：本场预热批完整合成 12~35s，但**单段写盘**完成时刻就是缓存可用的时刻；
+         * 播放笔哪怕等到写盘完成，也只需 0~3s，换来省掉一次 2~4s 的重复合成 + 一份带宽。
+         * 等不到（预热还早）就直接自己合，不拖慢播放。
+         */
+        private const val PRELOAD_REUSE_WAIT_MS = 3_000L
 
         /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
@@ -351,54 +362,52 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         logCacheKey("preWrite", key, segment.text, segment.tts)
         if (SynthesizedAudioCache.get(key) != null) return true
 
-        val sink = CollectSink()
-        try {
-            requestAndProcess(
-                sink, params.copy(text = segment.text), segment.tts,
-                roleName = segment.roleName,
-                bookName = segment.bookName,
-                chapterTitle = segment.chapterTitle,
-                paraIndex = segment.paraIndex,
-                paraTotal = segment.paraTotal,
-                // ⚠️ 11-16 用户令（「预热是辅助提速，不能拖后腿」）：**预热不重试、不切备用**。
-                //
-                // 为什么必须掐死重试链（真机实证 06:40:18–06:46:07）：
-                // 预热撞上同插件串行门（「请等待当前请求完成」）后照常走
-                //   retry → 等引擎超时 2 分钟 → 切备用 → 再等 2 分钟 → ...
-                // 整整 6 分钟，日志页一行不显示（预热事件本就不落页），
-                // 用户看到的就是「点了没声音、等了很久」。
-                //
-                // 预热是纯优化：这一笔失败，最坏结果只是该段播放时现场合成（约 1.3 秒）。
-                // 为一个可省 1.3 秒的动作去等 6 分钟，方向完全反了。
-                // maxRetries=0 ⇒ 首轮失败即收手，最多花一次 requestTimeout。
-                maxRetries = 0,
-                // 预热不出日志卡片（见 requestAndProcess 的 emitHitLog）
-                emitHitLog = false,
-                // 11-16：关键是这一个 —— 只关 emitHitLog 拦不住「未命中」那条路，
-                // 它照样发 Request/ReadAllFromStream，于是预热段在日志页冒充播放卡
-                //（真机 02:12:10–21 实证：5 张预热卡挤在用户正听的卡前面）。
-                isPreload = true,
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.warn(e) { "preload failed: ${segment.text.take(20)}" }
-            return false
+        // 11-30 13:0x：同 key 已在写 ⇒ 不再合成第二份，等它写完直接算成功。
+        val mine = CompletableDeferred<Unit>()
+        val running = inflightCacheWrites.putIfAbsent(key, mine)
+        if (running != null) {
+            runCatching { withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { running.await() } }
+            return SynthesizedAudioCache.get(key) != null
         }
 
-        val pcm = sink.toByteArrayOrNull() ?: return false
-        SynthesizedAudioCache.put(key, pcm)
-        return true
+        val sink = CollectSink()
+        return try {
+            try {
+                requestAndProcess(
+                    sink, params.copy(text = segment.text), segment.tts,
+                    roleName = segment.roleName,
+                    bookName = segment.bookName,
+                    chapterTitle = segment.chapterTitle,
+                    paraIndex = segment.paraIndex,
+                    paraTotal = segment.paraTotal,
+                    // ⚠️ 11-16 用户令（「预热是辅助提速，不能拖后腿」）：**预热不重试、不切备用**。
+                    // 预热撞上同插件串行门后若照常走 retry，会等引擎超时 2 分钟 → 切备用 → 再等，
+                    // 用户看到的是「没声音等很久」。预热失败最坏只是该段播放时现场合成（约 1.3s）。
+                    maxRetries = 0,
+                    // 预热不出日志卡片（见 requestAndProcess 的 emitHitLog）
+                    emitHitLog = false,
+                    // 11-16：只关 emitHitLog 拦不住「未命中」那条路，必须显式标预加载，
+                    // 否则预热段会在日志页冒充播放卡。
+                    isPreload = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn(e) { "preload failed: ${segment.text.take(20)}" }
+                return false
+            }
+
+            val pcm = sink.toByteArrayOrNull() ?: return false
+            SynthesizedAudioCache.put(key, pcm)
+            true
+        } finally {
+            // 11-30 13:0x：摘登记必须无条件执行（成功/失败/取消/提前 return 都要走），
+            // 否则播放笔会白等满 PRELOAD_REUSE_WAIT_MS。
+            inflightCacheWrites.remove(key, mine)
+            if (!mine.isCompleted) mine.complete(Unit)
+        }
     }
 
-    /**
-     * 批量预热（2026-11-15，任务书-U阅批量提交多段 · 路 C）：并发合成 N 段并写入缓存，
-     * **不输出音频**。返回成功预热（含本就命中缓存）的段数。
-     *
-     * 并发度复用 `prefetchConcurrency`，走和播放同一条 requestAndProcess 管线
-     * （重试/备用/引擎池全部继承）。失败只记日志、不算致命——预热是优化，
-     * 预热失败的段后续仍会由正常播放请求现场合成。
-     */
     private suspend fun preloadSegments(
         segments: List<TextSegment>,
         params: SystemParams,
@@ -759,6 +768,26 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 且重试/备用递归仍原样透传。此处不再分流，命中一律静默。
                 sink.trySendBlocking(ChannelPayload.Bytes(cachedPcm))
                 return
+            }
+            // ===== 11-30 13:0x：未命中但同 key 正在写（预热在飞）⇒ 有界等写完再复查 =====
+            //
+            // 真机 11-30 10:44–11:16 场：58/411 段既有预热笔又有播放笔，两份 73KB 并行，
+            // 单段下载被摊到 4.2 KB/s（单流 P50 59.6）。根因同上：播放笔只看缓存，
+            // 看不到「预热马上就好」。这里最多等 [PRELOAD_REUSE_WAIT_MS]，
+            // 命中就直接播（省一次 2~4s 合成 + 一份带宽）；等不到照旧自己合成，不拖慢。
+            if (!bypassCache) {
+                val pendingKey = playKey
+                val pending = if (pendingKey != null) inflightCacheWrites[pendingKey] else null
+                if (pending != null) {
+                    runCatching { withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { pending.await() } }
+                    val again = if (pendingKey != null)
+                        runCatching { SynthesizedAudioCache.get(pendingKey) }.getOrNull() else null
+                    if (again != null) {
+                        logger.info { "复用预热在飞：${params.text.take(20)}" }
+                        sink.trySendBlocking(ChannelPayload.Bytes(again))
+                        return
+                    }
+                }
             }
         }
         suspend fun retry() {
@@ -1287,6 +1316,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 第三路排队 55s（U阅 那边的 45s 批预算因此在「还没起跑」时就烧完了）。
      */
     private val preloadLane = Semaphore(3)
+
+    /**
+     * 11-30 13:0x：**同一个缓存 key 正在写**的登记表（key → 完成信号）。
+     *
+     * 为什么需要（真机 11-30 10:44–11:16 场实锤）：预热笔和播放笔算出的 key 相同，
+     * 但播放笔走 `SynthesizedAudioCache.get(playKey)` 未命中就直接合成，而预热笔此刻
+     * 正在写同一个 key ⇒ 同段被合成两遍（该场 58/411 段双跑，两份 73KB 并行抢带宽
+     * 各分到 4.2 KB/s）。U阅 侧的 `inFlightPreloads` 只覆盖单段预热路径，
+     * 批量路径（preloadSegments → preloadOne）根本没有登记，所以必须在这里治。
+     *
+     * 登记点：preloadOne（批量与单段共用）；等待点：requestAndProcess 播放笔未命中分支。
+     * 清理：preloadOne 的 finally 必摘，异常/取消都不会留死等。
+     */
+    private val inflightCacheWrites =
+        java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
     /**
      * ===== 11-29 19:1x：已退役（方案 A 改「原地等待」）=====

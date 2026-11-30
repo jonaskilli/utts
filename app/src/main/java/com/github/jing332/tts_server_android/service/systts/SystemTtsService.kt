@@ -835,6 +835,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 现在干脆不赋值——预热只记 [preloadJob]，synthesizerJob 一律留给播放。
             val newJob = mScope.launch(exceptionHandler) {
                 var isAudioOutputted = false
+                // 11-30 11:4x（真机 11:15 场实锤）：预热笔**合成已成功、音频已写进缓存**，
+                // 但收尾时回调被调用方关掉（CallbackClosedException）或服务已 destroy，
+                // 这类异常此前仍走 error(-3) ⇒ U阅 判「失败」→ 外层重提 → 同一段被真合成
+                // 2~3 次（用户截图 11:15:01/08/16 三张 330KB 同段卡）。这里单独立旗，
+                // 让收口改走 -8（让路语义，U阅 不计失败）。
+                var benignPreloadEnd = false
                 // 11-28：本笔协程自己的 Job。写音频的存活判据必须看它，不能看
                 // synthesizerJob——预热笔刻意不占那个槽位（见 writeToCallBack 头注释）。
                 // 用 currentCoroutineContext() 而不是 newJob：lambda 内引用不到正在定义的变量。
@@ -968,6 +974,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             val isCallbackClosedNoise =
                                 reqSnapshot.isPreload && e is CallbackClosedException
                             if (isCallbackClosedNoise) {
+                                benignPreloadEnd = true
                                 // 只进 logcat：落盘会变成一条无信息的红字，用户无从处理
                                 Log.d(
                                     TAG,
@@ -975,6 +982,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                         "seg=${reqSnapshot.paraIndex}"
                                 )
                             } else if (destroyed && reqSnapshot.isPreload) {
+                                benignPreloadEnd = true
                                 // 11-30 00:5x：销毁后的预热收尾异常（decoder not init 一族）
                                 // 是终局余波，不是失败——只进工程 DEBUG，主日志干净终结。
                                 logger.debug {
@@ -996,7 +1004,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 若照常 error(-3)，调用方（U阅）会收到一次「批量预热失败」，
                     // 白白多一条失败记录，还可能触发它对这段话的重试逻辑。
                     // 真正的失败（网络/插件错）仍走下面那一行照常上报。
-                    if (!(isCancel && isPreloadRequest)) {
+                    if (!(isCancel && isPreloadRequest) && !benignPreloadEnd) {
                         callback.error(TextToSpeech.ERROR_SYNTHESIS)
                     } else {
                         // ===== 11-29 18:3x：同上——被掐预热改回 -8（U阅识别为让路不计失败）=====
