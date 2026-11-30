@@ -494,9 +494,55 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // （讯飞/火山 V1 无状态）可真并行；不可并行插件（豆包类 WS）由 pluginGates
         // 自动排队，多开无害。空闲期 3 路吃满「备货本事」；播放期由下方
         // [playbackPeriodGate] 限 1 路跟随供给，两者各管一层别合并。
-        val concurrency = 3
+        //
+        // ===== 12-01 02:3x：**「多开无害」是错的，改为按「有没有锁」分档 =====
+        //
+        // ## 用户口径（他只听声音，日志只是证据）
+        // 「我希望流畅地播放，日志也是正常的」。真机 12-01 00:41 场：
+        // 点开第 1 段 00:41:46.693 提交 → 三批预热同时起跑 → 段 1 第二次请求
+        // 00:41:49.886 → 一直等到 00:41:57.397 才有第一个预热批结束 →
+        // **00:42:01.4 才出声（16 秒空白）**。中间夹在它前面的正是
+        // 预热段 7/10/13/16（正文里还远在后面）。
+        //
+        // ## 为什么「多开无害」站不住
+        // 3 路对**有锁插件**不是"排队的多"，而是**一次性把门占住 3 个合成的时间**：
+        // 播放笔要的那一笔只能等整个 3 段批做完。而且 3 路抢同一把锁 ⇒
+        // 谁先抢到谁跑、段序完全不保证（用户实拍「缺 456 后补」）。
+        //
+        // ## 新判据：**看这个插件有没有跨批锁**（不认白名单，随你换声音自适应）
+        //   · `gateFor(...) == null`（真并行插件）：3 路照旧，吞吐一分不减；
+        //   · 有锁：**并发压到 1**，严格按段序一段段来 ⇒
+        //     ① 排队顺序＝正文顺序（播放要的永远是下一个，不会排到段 7 后面）；
+        //     ② 播放最多等 **1 段**合成，而不是最多等 3 段。
+        // 为什么不用 allowParallel 白名单判：那份名单是 `DatabaseManager`
+        // 里一次性 DB 迁移（MIGRATION_35_36）写死的，**用户之后导入/更换的插件
+        // 全是默认值 0**。用它判等于「没测过的插件一律当串行」，用户换声音就失效。
+        // 判「有没有锁」是运行时事实，不依赖任何名单。
+        //
+        // ## 代价（如实记）
+        // 有锁插件的空闲期备货吞吐从「3 段一批并排等锁」变成「1 段接 1 段」——
+        // 但那种并排本来就只是排队，**总时长不变**（1 把锁一次只放 1 个进去）；
+        // 唯一真实损失是「准备下一段的 300ms 锁内收尾窗口」不再重叠，可忽略。
+        //
+        // ⚠️ 判据必须收窄到「整批都是同一个有锁插件」，不能写成「有一个就降」：
+        // 一批 3 段常混着不同角色/插件（旁白千问 + 对话讯飞）。若只要有一个上锁插件
+        // 就把整批压到 1，那些**真并行**的插件也被连累串行 ⇒ 白亏吞吐。
+        // 只有「整批同一个有锁插件」这一种情形，3 路才是纯排队、压到 1 才净赚。
+        val soleLockedPlugin = run {
+            // 本批所有段都必须是「插件源 + 有跨批锁」，且 pluginId 唯一
+            val ids = HashSet<String>()
+            var allLocked = true
+            for (seg in segments) {
+                val src = seg.tts.source as? PluginTtsSource
+                if (src == null || src.pluginId.isBlank()) { allLocked = false; break }
+                if (gateForOf(seg.tts) == null) { allLocked = false; break }
+                ids.add(src.pluginId)
+            }
+            allLocked && ids.size == 1
+        }
+        val concurrency = if (soleLockedPlugin) 1 else 3
         logger.info {
-            "preloadSegments: concurrency=$concurrency, segments=${segments.size}"
+            "preloadSegments: concurrency=$concurrency（单插件且有跨批锁=$soleLockedPlugin）, segments=${segments.size}"
         }
         val gate = Semaphore(concurrency)
         // ===== 11-29 16:5x（真机 15:31–15:41 实测）：协程作用域改 SupervisorJob 独立根 =====
@@ -1653,8 +1699,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     }
 
     /** 取本插件对应的全局锁；非插件源（本机 TTS 等）返回 null = 不加锁。 */
-    private fun gateFor(request: RequestPayload): Mutex? {
-        val src = request.config.source as? PluginTtsSource ?: return null
+    private fun gateFor(request: RequestPayload): Mutex? = gateForOf(request.config)
+
+    /**
+     * 同上，但按 [TtsConfiguration] 取——给 [preloadSegments] 判「这批要不要降到单路」用。
+     *
+     * ===== 12-01 02:3x：为什么必须与 [gateFor] 同源 ===
+     * 「这个插件有没有跨批锁」是新判据（见 [preloadSegments] 顶部注释），它必须与
+     * 真正加锁处**逐字同源**：如果这里判"没锁"而 gateFor 里其实加了锁，就会把
+     * 并发数抬到 3、继续抢同一把锁（退回今天要治的病）；
+     * 反过来判"有锁"但实际没加锁，只是白降吞吐。
+     * 所以两处共用本函数，**只有它是唯一判据**。
+     */
+    private fun gateForOf(cfg: TtsConfiguration): Mutex? {
+        val src = cfg.source as? PluginTtsSource ?: return null
         if (src.pluginId.isBlank()) return null
         // allowParallel（已判定可并行的插件）不加跨批锁，否则白废实例池
         if (src.plugin?.allowParallel == true) return null
