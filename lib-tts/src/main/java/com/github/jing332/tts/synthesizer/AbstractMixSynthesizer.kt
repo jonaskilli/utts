@@ -904,7 +904,36 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             }
         }
         suspend fun retry() {
-            CachedEngineManager.removeEngine(config.source)
+            // ===== 12-01 01:5x：**不会再重试的路径绝不销毁引擎**（22 次池级连坐的根因）=====
+            //
+            // ## 事故（12-01 00:39 场，U阅 侧「批量预加载未完成…等了 58827ms」×3）
+            // 本悦读（readin）是池化插件（3 个实例 #0/#1/#2）。预热笔恒 `maxRetries=0`，
+            // 段 79 失败进 retry() → 第一行无条件 `removeEngine(source)` → CachedEngineManager
+            // 把**整个池按 key 移除**（池化时 key 是 `pluginId#槽号`，removeEngine 走的是
+            // by-source 匹配 ⇒ 三个槽一起作废），此刻 #0/#2 正被段 82/85 使用
+            // ⇒ 日志 00:45:57.107 `TTS失败原文 [cancelled]`，两段跟着崩；
+            // 而段 79 自己下一句就命中 `if (retries > maxRetries)` 直接放弃、
+            // **根本不会再碰这个引擎**——销毁纯属连坐，零收益。
+            // 同一场 22 次 `Engine timeout destroy` 里绝大多数是这条链的产物。
+            //
+            // ## 判据：只有「本笔还会用**同一个 source** 再合成一次」才值得销毁
+            //  · 已用尽重试额度（`retries >= maxRetries`）⇒ 下一跳只会撞上限直接收尾，
+            //    不会再碰这个引擎 ⇒ 不销毁（这就是本场 22 次连坐的主路径）；
+            //  · 本轮会切到备用发音人 ⇒ 备用是**另一个 source**，销毁当前这个也帮不上它
+            //    ⇒ 也不销毁（原实现会白白连坐一次）。
+            // 其余情况（真还有额度、且不切备用）保持原行为：销毁后重试拿新实例。
+            // 这样「引擎真坏了但还有额度」的自愈能力一点没丢，只砍掉零收益的连坐。
+            val standbyWillTrigger = config.standbyConfig != null &&
+                context.cfg.toggleTry() <= retries + 1
+            val willRetrySameSource = retries < maxRetries && !standbyWillTrigger
+            if (willRetrySameSource) {
+                CachedEngineManager.removeEngine(config.source)
+            } else {
+                logger.debug {
+                    "retry() 不再用同一引擎续试（retries=$retries, maxRetries=$maxRetries, " +
+                        "standbyWillTrigger=$standbyWillTrigger）⇒ 不销毁引擎，避免池级连坐"
+                }
+            }
             delay(context.cfg.retryDelay())
             val toggleTryValue = context.cfg.toggleTry()
             logger.debug {
