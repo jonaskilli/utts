@@ -519,6 +519,21 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // finally 清空（见 normalEvent 的 finally），所以必须在这里另存一份。
     private var currentReqBook: String = ""
     private var currentReqChapter: String = ""
+
+    // ===== 11-30 18:4x（用户实拍「卡片一直挂请求中」，16:41:45 场实锤）=====
+    // **正在播放的那一笔**自己的实例 id（预加载请求永不写这三个字段）。
+    //
+    // ## 为什么 currentReqId 不够（真机 16:41:56 两层错挂）
+    // currentReqId 是「最后一条请求行」的 id，会被**后一笔预热请求覆盖**：
+    //   16:41:45.200 播放笔 r2e2y3a4kw9yl 被掐（U阅 侧 -3 重试）
+    //   16:41:50.009 预热卡 r1c6o0gc86247 记了一次请求行 ⇒ currentReqId 变成它
+    //   16:41:56.077 logCanceled() 把「已取消」挂到了 **预热卡** 上
+    //   而那张预热卡 16:41:59 还真的成功了 ⇒ 同卡既「已取消」又「成功」
+    // 真正的播放笔因此**永远没有收口行**，卡片停在「请求中」。
+    // 修法：播放笔自己的 id 单独存、单独清，logCanceled 优先用它。
+    private var playbackReqId: String = ""
+    private var playbackReqBook: String = ""
+    private var playbackReqChapter: String = ""
     private var mNotificationJob: Job? = null
 
 
@@ -1391,14 +1406,24 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      * 只发一次：清空 currentReqId 防重复；无在途请求时静默跳过。
      */
     private fun logCanceled() {
-        val reqId = currentReqId
+        // ===== 11-30 18:4x：优先收口「播放笔」，别挂到备货卡上（见 playbackReqId 注释）=====
+        // 只有 onStop/破窗/onDestroy 这三个取消点会调本函数，它们取消的永远是
+        // synthesizerJob（播放槽）；预热笔不占那个槽位，所以被取消的就是播放笔。
+        val hasPlayback = playbackReqId.isNotEmpty()
+        val reqId = if (hasPlayback) playbackReqId else currentReqId
         if (reqId.isEmpty()) return
         // 先取值再清空（顺序写反过一次：清了再读，书章必为空）
-        val book = currentReqBook
-        val chapter = currentReqChapter
-        currentReqId = ""
-        currentReqBook = ""
-        currentReqChapter = ""
+        val book = if (hasPlayback) playbackReqBook else currentReqBook
+        val chapter = if (hasPlayback) playbackReqChapter else currentReqChapter
+        if (hasPlayback) {
+            playbackReqId = ""
+            playbackReqBook = ""
+            playbackReqChapter = ""
+        } else {
+            currentReqId = ""
+            currentReqBook = ""
+            currentReqChapter = ""
+        }
         runCatching {
             logS(
                 CANCEL_CHILD_MARKER,
@@ -2043,6 +2068,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             currentReqId = e.request.reqId
                             currentReqBook = e.request.bookName
                             currentReqChapter = e.request.chapterTitle
+                            // 11-30 18:4x：播放笔单独存一份，供 logCanceled 精确收口
+                            //（预加载笔不覆盖它——否则取消标记会挂到备货卡上）
+                            if (!e.request.isPreload) {
+                                playbackReqId = e.request.reqId
+                                playbackReqBook = e.request.bookName
+                                playbackReqChapter = e.request.chapterTitle
+                            }
                         }
                         // ===== 11-30 02:5x（用户纠偏：备货卡回主日志，只藏让路）=====
                         //
@@ -2283,6 +2315,11 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         currentReqId = ""
                         currentReqBook = ""
                         currentReqChapter = ""
+                    }
+                    if (e.request.reqId.isNotEmpty() && e.request.reqId == playbackReqId) {
+                        playbackReqId = ""
+                        playbackReqBook = ""
+                        playbackReqChapter = ""
                     }
                 }
             }
