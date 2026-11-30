@@ -92,9 +92,9 @@ object PreparedParaIndex {
                             java.util.Collections.synchronizedList(ArrayList())
                         }
                         synchronized(_list) {
+                            val _newKey = entries.firstOrNull()?.cacheKey
                             val _same = _list.indexOfFirst { g ->
-                                g.textHash == hash && g.entries.firstOrNull()?.cacheKey
-                                    == entries.firstOrNull()?.cacheKey
+                                g.textHash == hash && g.entries.firstOrNull()?.cacheKey == _newKey
                             }
                             if (_same >= 0) _list[_same] = Group(hash, entries.toList())
                             else _list.add(0, Group(hash, entries.toList()))
@@ -188,15 +188,21 @@ object PreparedParaIndex {
     private fun compactLocked() {
         runCatching {
             val out = StringBuilder()
-            groups.forEach { (key, group) ->
+            groups.forEach { (key, list) ->
                 val parts = key.split('\u0000')
                 if (parts.size != 3) return@forEach
-                val arr = JSONArray()
-                group.entries.forEach { e ->
-                    arr.put(JSONObject().put("k", e.cacheKey).put("sr", e.sampleRate).put("i", e.subIndex))
+                // 11-30 23:5x：一个 b/c/p 下可能有多个音色组 ⇒ 每组各写一行
+                val snapshot = synchronized(list) { list.toList() }
+                snapshot.forEach { group ->
+                    val arr = JSONArray()
+                    group.entries.forEach { e ->
+                        arr.put(JSONObject().put("k", e.cacheKey).put("sr", e.sampleRate).put("i", e.subIndex))
+                    }
+                    out.append(
+                        JSONObject().put("b", parts[0]).put("c", parts[1]).put("p", parts[2].toInt())
+                            .put("h", group.textHash).put("entries", arr).toString()
+                    ).append('\n')
                 }
-                out.append(JSONObject().put("b", parts[0]).put("c", parts[1]).put("p", parts[2].toInt())
-                    .put("h", group.textHash).put("entries", arr).toString()).append('\n')
             }
             val target = File(dir, FILE_NAME)
             val tmp = File(dir, "$FILE_NAME.tmp")
@@ -205,7 +211,7 @@ object PreparedParaIndex {
             // rename 失败时**不**回退成直接覆写（那会在写一半时被截断）——
             // 宁可这次不压缩、保留旧文件，下次再试；索引落后只会多写几行，不影响正确性。
             if (tmp.renameTo(target)) {
-                lines = groups.size
+                lines = groups.values.sumOf { it.size }
             } else {
                 Log.w(TAG, "compact skipped: rename failed, keep old index file")
                 tmp.delete()
