@@ -1055,6 +1055,39 @@ internal class LogGroups(
                             }
                         }
                     }
+                    // ===== 11-30 19:0x（用户 16:42 场实拍：失败行被拆成新卡、全挂「请求中」）=====
+                    // 「预合成失败（第 N 段）：…」「到达重试上限，由实时合成兜底」是 **WARN**，
+                    // 但 11-23 给失败行补了全套 MDC（configId/reqId/段号），于是被下面
+                    // `(e.configId != 0L) -> openCard(i)` 当成「一笔新请求」开了新卡：
+                    //   · 原请求卡永远等不到结局 ⇒ 一直挂「请求中」；
+                    //   · 失败行自己成卡头（WARN ⇒ 无丸、pending）⇒ 用户看到三行全 pending。
+                    // 真机 16:42:18/48/49（reqId r1jodxwb4sjw5）三条本是一张卡。
+                    // 修法：同 reqId 的失败子行归卡并收卡为失败；已收卡的（重试上限来得晚）
+                    // 按 reqId 挂回刚收的失败组；都找不到才落裸行（宁可多一行，不错挂）。
+                    e.level == LogLevel.WARN && (
+                        e.message.replace(Regex("<[^>]*>"), "").startsWith("预合成失败") ||
+                            e.message.replace(Regex("<[^>]*>"), "").contains("到达重试上限")
+                        ) -> {
+                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
+                            members.add(i)
+                            if (!e.message.contains("到达重试上限")) groupFailed = true
+                            closeCard()
+                        } else {
+                            val gIdx = raw.indexOfLast { it is Item.Group }.let { k ->
+                                if (k < 0) -1 else {
+                                    val g = raw[k] as Item.Group
+                                    val ok = failedHeads.contains(g.head) &&
+                                        e.reqId.isNotEmpty() &&
+                                        list[g.head].reqId == e.reqId
+                                    if (ok) k else -1
+                                }
+                            }
+                            if (gIdx >= 0) {
+                                val g = raw[gIdx] as Item.Group
+                                raw[gIdx] = Item.Group(g.head, g.members + i, g.absorbError, g.retryCount, g.pending)
+                            } else raw.add(Item.Bare(i))
+                        }
+                    }
                     // configId 非 0 的其他主行：同样开新卡（历史遗留判据，保留兼容）。
                     // 请求行的主判据已提到 when 最前面（见该分支注释），这里只兜底
                     // 那些正文被包了 HTML、前缀判据没命中的少见情形。
