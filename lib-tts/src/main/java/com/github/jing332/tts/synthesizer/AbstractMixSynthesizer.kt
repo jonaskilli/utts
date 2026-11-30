@@ -38,7 +38,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.produce
@@ -95,7 +94,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 用户原话：「你请求123456时就是按顺序请求的，先占位出卡，等结果就行吧」。
          *
          * ## 做法
-         * 第 i 段在开跑前等 `i × 本值`（≤ 5×60 = 300ms），使**请求卡按段号先后出现**；
+         * 第 i 段（i 从 0 起）在开跑前等 `i × 本值`；一批 5 段时最大是第 4 段等
+         * 4×60 = **240ms**（并行错开，不是逐段累加），使**请求卡按段号先后出现**；
          * 错开后各路仍全并发跑（并发度、总产能都不变，批总耗时只多这几百毫秒）。
          *
          * ⚠️ 只影响「卡片出现顺序」这一观察面，不改任何合成/缓存/带宽行为。

@@ -1288,7 +1288,14 @@ internal class LogGroups(
                     if (g.absorbError >= 0) continue
                     if (failedHeads.contains(g.head)) continue
                     if (g.members.any { groupHasSuccessSub(list[it]) }) continue
-                    raw[ri] = Item.Group(g.head, g.members, g.absorbError, g.retryCount, pending = true)
+                    // 11-30 复核修：重建 Group 必须带上 dupCount，否则「合成 N 次」
+                    // 灰字会回落成 1；该卡若一直收不了口就永久丢计数。命名参数写法
+                    // 的好处正在此——新增字段时不会静默丢，但这里是**位置参数**混命名，
+                    // dupCount 是第 6 个，必须显式给。
+                    raw[ri] = Item.Group(
+                        g.head, g.members, g.absorbError, g.retryCount,
+                        pending = true, dupCount = g.dupCount,
+                    )
                 }
             }
 
