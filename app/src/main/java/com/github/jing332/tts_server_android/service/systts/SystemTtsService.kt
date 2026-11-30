@@ -1456,7 +1456,19 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             callback.start(sr, android.media.AudioFormat.ENCODING_PCM_16BIT, 1)
             // 框架的 SynthesisCallback.audioAvailable 只有 (buffer, offset, length) 三参重载
             // （单参版本不存在 ⇒ CI 报 No value passed for parameter 'p1'/'p2'）。
-            chunks.forEach { buf -> callback.audioAvailable(buf, 0, buf.size) }
+            // 且必须按 callback.maxBufferSize 切片：框架对单次写入有上限，
+            // 整块塞进去会被截断/拒收（writeToCallBack 也是这么切片的，见该函数）。
+            val maxBuf = callback.maxBufferSize.coerceAtLeast(4096)
+            for (buf in chunks) {
+                var off = 0
+                while (off < buf.size) {
+                    val n = maxBuf.coerceAtMost(buf.size - off)
+                    if (callback.audioAvailable(buf, off, n) == TextToSpeech.ERROR) {
+                        throw CallbackClosedException("SynthesisCallback.audioAvailable ERROR")
+                    }
+                    off += n
+                }
+            }
             logger.debug {
                 "播放快速路径：命中预合成索引（段${paraIndex}，子段=${chunks.size}，sr=$sr，" +
                     "省一次规则分析）"
