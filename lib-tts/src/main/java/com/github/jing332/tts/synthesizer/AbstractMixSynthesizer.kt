@@ -859,6 +859,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 同步播放型：预热无法预先生成音频，标记后由调用方丢弃
                 is ChannelPayload.DirectPlayCallback -> unsupported = true
                 is ChannelPayload.Error -> throw PayloadErrorException(payload.err)
+                // 12-01：批量产出数信号只走播放通道消费端（executeSynthesis 的循环），
+                // 预热收集器遇到它同样静默忽略（与 DirectPlayCallback 同待遇）。
+                is ChannelPayload.PreloadBatchOutcome -> {}
             }
         }
 
@@ -867,6 +870,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 is ChannelPayload.Bytes -> out.write(payload.data)
                 is ChannelPayload.DirectPlayCallback -> unsupported = true
                 is ChannelPayload.Error -> throw PayloadErrorException(payload.err)
+                is ChannelPayload.PreloadBatchOutcome -> {}
             }
         }
 
