@@ -198,7 +198,16 @@ object SynthesizedAudioCache {
                 // 读方消费语义 = 投递到就删，与消息队列一致。
                 //
                 // 删失败不影响本次清空（clear() 已经跑完），下个进程最多多清一次。
-                runCatching { f.delete() }
+                //
+                // ===== 12-01 02:4x（独立复核指出的可诊断性缺口）=====
+                // `File.delete()` 失败是**返回 false、不抛异常**——`runCatching` 抓不到，
+                // 状态被静默丢弃。一旦公共存储权限/挂载异常，本次要修的
+                // 「每次重启清空整池」会完整复现，而日志里**没有任何证据**指向这里。
+                // 所以补一条显式日志：删成功不必刷屏（DEBUG 由 Log.d 打），
+                // 删失败必须 WARN——那是「下次重启还会再清一次」的预警。
+                if (!f.delete()) {
+                    Log.w(TAG, "external clear honored 但 flag 删除失败，下次进程启动会再清一次池：$EXTERNAL_CLEAR_FLAG")
+                }
                 Log.d(TAG, "external clear honored: U阅 清空音频 → synth_cache 清空")
             }
         }

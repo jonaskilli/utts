@@ -545,6 +545,26 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             "preloadSegments: concurrency=$concurrency（单插件且有跨批锁=$soleLockedPlugin）, segments=${segments.size}"
         }
         val gate = Semaphore(concurrency)
+        // ===== 12-01 02:4x（独立复核指出）：批级串行——跨批也只有 1 段预热在飞 =====
+        //
+        // 见 [preloadBatchGates] 注释。只在「整批同一有锁插件」时生效：
+        // 这样 U阅 的 3 个 preloadSlots 同时投来的 3 批，实际只有 1 批在跑，
+        // 播放笔最多等 1 段合成（而不是 3 段）。
+        // 锁在**本批所有段跑完之后**才释放（try/finally），不是提前放。
+        val batchGate = if (soleLockedPlugin) {
+            (segments.first().tts.source as? PluginTtsSource)?.pluginId
+                ?.takeIf { it.isNotBlank() }?.let { preloadBatchGateOf(it) }
+        } else null
+        if (batchGate != null) {
+            // 排队等前一批跑完。可取消：服务销毁/切书时本批在门口就能被掐掉。
+            logger.info { "预热批排队等前一批（同插件全局单批）：${segments.size} 段" }
+            batchGate.acquire()
+        }
+        // ⚠️ 从这里到函数出口**必须**保证 batchGate 被释放（成功/异常/取消都要走）。
+        // 用 try/finally 兜住：`acquire()` 之后任何一层抛出 CancellationException
+        // （服务销毁、切书）都会跳过下面所有代码——不放的话同插件后续预热批
+        // 会永久卡在门口等一把不会回来的许可，表现为「备货彻底停住」。
+        try {
         // ===== 11-29 16:5x（真机 15:31–15:41 实测）：协程作用域改 SupervisorJob 独立根 =====
         //
         // ## 为什么改挂 **SupervisorJob 独立根**（保留的基建，方案 A 继续用）
@@ -637,6 +657,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             }
         }
         return ok
+        } finally {
+            // ===== 12-01 02:4x：批级串行灯无条件释放（与上方 try 配对）=====
+            // 成功、某段抛异常、整批被取消——三种情况都走这里。
+            batchGate?.release()
+        }
     }
 
     /**
@@ -1214,8 +1239,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 真正的 TTS 成品（哪怕只有语气词）一定有非零采样点——按内容判不会误杀。
             // 代价：每段多一遍 O(n) 扫描（几十 KB，微秒级），换来「跳段」绝迹。
             //
-            // 注意：**只拦写缓存，不拦播放通道**。静音仍会照旧推给客户端（那是
-            // 「不让调用方干等」的既有设计），只是不把它当成「这段已经合成好了」的证据。
+            // ⚠️ 12-01 02:4x 自检订正：本处 `pcmAllZero` 实际是**死代码**，别当保险看。
+            // 静音占位走的是「重试上限」分支，那里 `sink.trySendBlocking(静音)` 之后
+            // 紧跟 `return`（见该分支末尾），所以永远流不到这里的 collectBuf。
+            // 真正拦住吞段的是 [preloadOne] 里那道判据（预热笔拿 CollectSink 收下静音
+            // 后 toByteArrayOrNull 才拿到全零）——**那一道才是有效防线**。
+            // 这里保留判据只作纵深防御：万一以后有人给播放路径也塞静音（比如改了
+            // createSilentPcmAudio 的调用点却没加 return），至少不会把静音写进缓存。
             val pcmAllZero = collectBuf != null && run {
                 val b = collectBuf.toByteArray()
                 b.isEmpty() || b.all { it == 0.toByte() }
@@ -1661,6 +1691,39 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 本来就允许同插件实例并行，给它们加锁会把引擎实例池的收益作废。
      */
     private val pluginGates = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+
+    /**
+     * ===== 12-01 02:4x（独立复核指出的漏洞）：**跨批**预热串行灯 =====
+     *
+     * ## 复核原话
+     * 「`concurrency=1` 只限**单批内**。真机是 U阅 `preloadSlots=3` ⇒ 3 个预热批
+     * 各 1 路，仍会同时占同一把 `pluginGates` 锁 ⇒ 播放笔最坏仍排在 3 段预热之后。」
+     *
+     * ## 核实（代码事实，复核成立）
+     * · `pluginGates` 是**合成器级**、跨批共享的（本行上方注释就是为此而写）；
+     * · U阅 `preloadSlots = Semaphore(3)`（`TTSReadAloudService.kt:1138`）
+     *   ⇒ 最多 3 个预热批并发投递到 UTTS；
+     * · 本会话实测日志 00:41:45.118 与 00:41:46.422 各起一批
+     *   ⇒ **确实两批同时在跑**。
+     * 所以我压单批到 1 路，只是把「1 批 3 段抢锁」变成「3 批各 1 段抢锁」，
+     * 播放要等的仍是**最多 3 段**。16 秒能变短，但**不会变 0**。
+     *
+     * ## 做法：预热批级串行灯（只对「有跨批锁」的批生效）
+     * 有锁插件的预热批，同一插件**全局同时只跑 1 批**；其余批在批入口等待。
+     * 这样「队列里预热段数」的上限从「批数 × 单批并发」压到 **1 段**
+     * ⇒ 播放最多等 1 段合成（这就是用户要的「流畅」）。
+     * 真并行插件（无锁）**完全不受影响**，仍可多批并发。
+     *
+     * ⚠️ 用 `Semaphore` 而不是 `Mutex`：将来若要放宽到 N 批只需改许可数，
+     * 与 [PLAYBACK_PERIOD_LANES] 的思路一致（可回退、可调）。
+     * ⚠️ 等待必须可取消：服务销毁/切书时在门口等着的批要能被掐掉，
+     * 否则会挂住 `preloadScopes` 的清理。
+     */
+    private val preloadBatchGates = java.util.concurrent.ConcurrentHashMap<String, Semaphore>()
+
+    /** 取某个插件的批级串行灯（懒建，1 个许可 = 同时只跑 1 批）。 */
+    private fun preloadBatchGateOf(pluginId: String): Semaphore =
+        preloadBatchGates.getOrPut(pluginId) { Semaphore(1) }
 
     /**
      * ===== 12-01 00:1x：播放优先门（治 21:34 场「播放段排在预热后面等 35 秒」）=====
