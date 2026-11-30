@@ -41,4 +41,21 @@ interface Synthesizer {
 interface SynthesisCallback {
     fun onSynthesizeStart(sampleRate: Int)
     fun onSynthesizeAvailable(audio: ByteArray)
+
+    // ===== 12-01 04:2x（治「ok=0 也回 -100」的信号通道）=====
+    //
+    // ## 背景（05/06 批装机复盘，12-01 03:05–03:14 场）
+    // 批量预热在合成器里跑完 `preloadSegments` 后，服务层需要知道**产出数**才能决定
+    // 回 -100（整批已备，U阅 记账不重提）还是 -8（有缺口，U阅 按让路重提）。
+    // 旧链路里产出数困在合成器内部，服务层只判「是不是批量请求」⇒ 5 批 ok=0 被
+    // 盖章「已完成」，覆盖的 9 个播放段永失预热、播放时现合成。
+    //
+    // ## 为什么走回调而不是改 synthesize 返回值
+    // 回调对象由服务层**每笔请求现场创建**，实现体把数值记进本笔协程的局部变量
+    // ⇒ 归属天然正确（3 路预热并发互不串值）；改返回类型则要动接口 + 全部实现方
+    // + 测试台，牵连大。默认空实现：旧调用方/测试台零改动。
+    //
+    // ⚠️ 时序保证：本回调在**整批跑完后、静音占位写出前**触发一次；服务层在读
+    // 收尾处（catch 后的分流块）必然已收到。
+    fun onPreloadBatchOutcome(collected: Int, total: Int) {}
 }

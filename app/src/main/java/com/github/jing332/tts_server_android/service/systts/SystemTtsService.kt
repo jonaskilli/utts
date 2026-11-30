@@ -920,6 +920,15 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 写那 50ms 静音占位 ⇒ 此处抛 CallbackClosedException 时缓存里一定有货，
                 // 必须回 TTS_ERROR_PRELOAD_COMPLETED 让 U阅 记账，不能混进 -8 让路。
                 var preloadBatchCompleted = false
+                // ===== 12-01 04:2x：批量预热产出数接收槽（从回调对象提升到协程作用域）=====
+                // 声明在 newJob 协程体里而不是匿名回调内：收尾分流块（下方 if/else 链）
+                // 与 synthesize 调用不在同一表达式作用域，只有提到这里才两头可见。
+                // 写入仍由每笔请求**现场创建的回调对象**完成（见下方 object 表达式），
+                // 同一协程内写读，归属正确、3 路预热并发互不串值。
+                // 初始 -1/-1 = 本笔不是批量预热、或信号未到 ⇒ 收尾一律按「未整批产出」
+                // 走 -8 让路（宁重提不假账；播放笔/单段预热笔本就不走 -100 分支）。
+                var batchCollected = -1
+                var batchTotal = -1
                 // 11-28：本笔协程自己的 Job。写音频的存活判据必须看它，不能看
                 // synthesizerJob——预热笔刻意不占那个槽位（见 writeToCallBack 头注释）。
                 // 用 currentCoroutineContext() 而不是 newJob：lambda 内引用不到正在定义的变量。
@@ -957,6 +966,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             emitHitLog = true,
                             callback = object :
                                 com.github.jing332.tts.synthesizer.SynthesisCallback {
+                                override fun onPreloadBatchOutcome(collected: Int, total: Int) {
+                                    // ===== 12-01 04:2x：写入上方协程作用域的接收槽 =====
+                                    // 合成器在 preloadSegments 跑完后回调一次（见
+                                    // SynthesisCallback.onPreloadBatchOutcome 注释）。
+                                    batchCollected = collected
+                                    batchTotal = total
+                                }
+
                                 override fun onSynthesizeStart(sampleRate: Int) {
                                     callback.start(
                                         /* sampleRateInHz = */ sampleRate,
@@ -1090,15 +1107,49 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     if (!(isCancel && isPreloadRequest) && !benignPreloadEnd) {
                         callback.error(TextToSpeech.ERROR_SYNTHESIS)
                     } else if (preloadBatchCompleted) {
-                        // ===== 11-30 17:5x：**完成的那一半**不再冒充让路 =====
-                        // 已合成完、音频在 synth-cache 里，只是回调被关 ⇒ 回 -100。
-                        // U阅 收到后按「已备」记账（不再重提、吸顶缓冲不再假 0）。
-                        // 与下面的 -8（起跑前/途中被掐，确实什么都没生成）严格分开。
-                        callback.error(TTS_ERROR_PRELOAD_COMPLETED)
-                        runCatching {
-                            logger.debug {
-                                "预热批已完成（回调已关闭）：回报「已合成」码 " +
-                                    "$TTS_ERROR_PRELOAD_COMPLETED，不算让路"
+                        // ===== 12-01 04:2x：判据收紧——**collected == total 才算「已完成」**=====
+                        //
+                        // ## 05/06 批装机复盘（12-01 03:05–03:14 场）揪出的第二根因
+                        // 旧判据 `preloadBatchCompleted = batchSegments != null` 只判「是批量
+                        // 请求」，**从不看产出数**。播放优先门把整批让路时（ok=0/N，本场 5 批），
+                        // 这里照样回 -100 ⇒ U阅 记「已备、不重提」⇒ 9 个播放段永失预热、
+                        // 播放时现合成（其中段 42 那次现场合成撞上插件慢，空档 28.5s）。
+                        //
+                        // ## 新信号链
+                        // 合成器在 `preloadSegments` 跑完后发 `PreloadBatchOutcome(collected,total)`
+                        //（见 AbstractMixSynthesizer），消费循环转调 `onPreloadBatchOutcome`，
+                        // 写进本协程顶部的接收槽（batchCollected/batchTotal）。这里据此分流：
+                        //   · `collected == total`（整批真产出）→ 照旧回 -100「已备记账」；
+                        //   · **否则（含 0 产出、部分缺失、信号丢失 collected<0）→ 回 -8 让路**：
+                        //     U阅 已有识别（`preloadYieldIds` →「批量预加载让路…不计失败」→
+                        //     外层按失败重提）。重提时已备段在 `preloadOne` 开头查缓存秒回
+                        //     （修②把查缓存挪到了让路判定之前），只有真缺的段会再合成——
+                        //     代价≈0，收益是缺口必被补上。
+                        //
+                        // ⚠️ 为什么缺一段就整批回 -8 而不是「部分 -100」：U阅 的记账粒度是
+                        // 整批（completer 只有一个），拆不开；宁可整批重提（已备段查缓存秒回），
+                        // 也不能把缺口留成「已备」假账。
+                        val fullyDone = batchTotal > 0 && batchCollected == batchTotal
+                        if (!fullyDone) {
+                            runCatching {
+                                logger.debug {
+                                    "预热批未整批产出（collected=$batchCollected/" +
+                                        "$batchTotal，含让路/被掐/部分缺失）⇒ 回 -8 让 U阅 重提，" +
+                                        "已备段重提时查缓存秒回"
+                                }
+                            }
+                            callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
+                        } else {
+                            // ===== 11-30 17:5x：**完成的那一半**不再冒充让路 =====
+                            // 已合成完、音频在 synth-cache 里，只是回调被关 ⇒ 回 -100。
+                            // U阅 收到后按「已备」记账（不再重提、吸顶缓冲不再假 0）。
+                            // 与下面的 -8（起跑前/途中被掐，确实什么都没生成）严格分开。
+                            callback.error(TTS_ERROR_PRELOAD_COMPLETED)
+                            runCatching {
+                                logger.debug {
+                                    "预热批已完成（回调已关闭）：回报「已合成」码 " +
+                                        "$TTS_ERROR_PRELOAD_COMPLETED，不算让路"
+                                }
                             }
                         }
                     } else {

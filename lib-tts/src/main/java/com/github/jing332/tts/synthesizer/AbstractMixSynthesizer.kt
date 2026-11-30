@@ -389,6 +389,30 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         subIndex: Int = 0,
         onCached: ((PreparedParaIndex.Entry) -> Unit)? = null,
     ): Boolean {
+        // ===== 12-01 04:2x（修②）：查缓存**必须在前**，让路判定挪到其后 =====
+        //
+        // ## 为什么要换序（12-01 03:05–03:14 场实锤）
+        // 旧顺序「先判让路 → 再查缓存」有个死角：**已备好的段被重提时也会让路**——
+        // U阅 按 -8 重提整批时，批里已备好的段走到这里先撞让路门 return false，
+        // 外层记「本段没备上」，下轮再提、再让路……日志实证（L771「鹿桃：……」）：
+        // 该段 03:06:32/03:06:41 已写缓存，03:07:30.867 重提仍打让路行、ok 不增。
+        //
+        // ## 两重收益
+        // ①重提整批时已备段**秒回 true**（查缓存命中即成功，只发索引组不再合成），
+        //   只有真缺的段才走进让路门/合成——与修①（-8 重提）配套，重提成本≈0；
+        // ②已备段永远不会被「播放优先门」错误地计入让路名单。
+        //
+        // ## 让路语义不变
+        // 让路判定本身（isPlaybackWaitingFor → return false）一个字没动，只是
+        // 排在缓存命中之后——**未备好的段**行为与旧版完全一致：有播放在等就让，
+        // 让路不计失败、不推进游标、外层退避重试。
+        val key = cacheKeyOf(segment, params)
+        if (SynthesizedAudioCache.get(key) != null) {
+            onCached?.invoke(
+                PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
+            )
+            return true
+        }
         // ===== 12-01 00:1x：播放优先门——有播放笔在等这个插件门，本轮就让路 =====
         // 只看「段与段之间」这一个安全点：在飞请求绝不打断（WS 插件中途抢占会撞出
         // 「请等待当前请求完成」，见 withPluginGate 的 300ms 锁内收尾注释）。
@@ -397,14 +421,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             logger.info { "preload yields for playback (播放优先门): ${segment.text.take(20)}" }
             return false
         }
-        val key = cacheKeyOf(segment, params)
         logCacheKey("preWrite", key, segment.text, segment.tts)
-        if (SynthesizedAudioCache.get(key) != null) {
-            onCached?.invoke(
-                PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
-            )
-            return true
-        }
 
         // 11-30 13:0x：同 key 已在写 ⇒ 不再合成第二份，等它写完直接算成功。
         val mine = CompletableDeferred<Unit>()
@@ -680,12 +697,31 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         block: suspend () -> T,
     ): T {
         val gate = gateFor(request) ?: return block()
+        // ===== 12-01 04:2x（修③）：插件门等待打点——治「25 秒空档无法归因」的取证盲区 =====
+        //
+        // ## 为什么加（12-01 03:09 场留下的缺口）
+        // 段 42 播放笔 03:09:06.614 受理、03:09:31.773 才出音频，中间 25.2s 在
+        // debug.log 里零痕迹：分不清是「排在插件门后面等前一笔」还是
+        // 「插件服务器本身慢」。两个嫌疑各有对策（等门 ⇒ 调度问题；插件慢 ⇒
+        // 网络/服务问题），没打点就只能猜。两侧打点后：
+        //   · 有「等插件门 XmS」行 ⇒ 时间耗在排队，看上一笔持锁者是谁；
+        //   · 没有该行但段仍慢 ⇒ 时间耗在插件内部（jsPost/网络），门不背锅。
+        // 与既有「播放等待合成锁」打点（synthesizeLane，≥500ms 才打）同一口径。
+        val gateWaitStartedAt = SystemClock.elapsedRealtime()
         // 12-01：播放笔在**排队之前**登记，预热笔据此在段间让路（见 playbackGateWaiters）
         val isPreloadReq = request.isPreload
         val pluginId = (request.config.source as? PluginTtsSource)?.pluginId ?: ""
         if (!isPreloadReq) notePlaybackWaiting(pluginId, +1)
         try {
         return gate.withLock {
+            // ===== 修③（续）：拿到锁的一刻结算等待时长 =====
+            val gateWaitMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
+            if (gateWaitMs >= 500) {
+                logger.warn {
+                    "等插件门: ${gateWaitMs}ms（pluginId=$pluginId，本笔=" +
+                        "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)}）"
+                }
+            }
             try {
                 block()
             } finally {
@@ -1547,6 +1583,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                                 logger.info {
                                     "preload done: ok=$ok/${covered.size}, cache=${SynthesizedAudioCache.stats()}"
                                 }
+                                // ===== 12-01 04:2x：把产出数显式交给服务层（治「ok=0 也回 -100」）=====
+                                // 见 [ChannelPayload.PreloadBatchOutcome] 注释。静音占位照旧发——
+                                // U阅 的等待侧只认「有回包」，真正分流在服务层收尾。
+                                // ⚠️ trySendBlocking：produce 协程内不允许挂起等待（消费端可能
+                                // 已被掐），与上方静音占位同一口径；失败只丢信号，不影响音频。
+                                channel.trySendBlocking(
+                                    ChannelPayload.PreloadBatchOutcome(
+                                        collected = ok, total = covered.size
+                                    )
+                                )
                                 channel.trySendBlocking(
                                     ChannelPayload.Bytes(
                                         createSilentPcmAudio(maxSampleRate, durationMs = 50)
@@ -1586,6 +1632,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         event(ErrorEvent.DirectPlay(payload.request, e))
                     } finally {
                         logger.debug { "direct play done" }
+                    }
+
+                    is ChannelPayload.PreloadBatchOutcome -> {
+                        // ===== 12-01 04:2x：批量预热产出数交给回调载体（治「ok=0 也回 -100」）=====
+                        // 见 [SynthesisCallback.onPreloadBatchOutcome] 注释：服务层每笔请求
+                        // 的回调实现体把它记进本笔协程局部变量，收尾处分流 -100 / -8。
+                        callback.onPreloadBatchOutcome(payload.collected, payload.total)
+                        logger.debug {
+                            "preload batch outcome: collected=${payload.collected}/${payload.total}"
+                        }
                     }
 
                     is ChannelPayload.Error -> {
@@ -2098,5 +2154,34 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         ) : ChannelPayload
 
         data class Error(val err: SynthesisError) : ChannelPayload
+
+        // ===== 12-01 04:2x（05/06 批装机复盘，「很多都是现合成的」第二根因）=====
+        //
+        // ## 现场铁证（12-01 03:05–03:14 场，交接 #044 的 W 组验后）
+        // 03:06:50.264 五连 `preload yields for playback` → 03:06:50.272
+        // `preload done: ok=0/4`（0 段产出）→ 03:06:50.273 服务层仍回
+        // TTS_ERROR_PRELOAD_COMPLETED(-100) → U阅 `批量预加载已完成…按已备记账（不重提）`。
+        // 全场 5 批 ok=0 全被记成「已备」，覆盖的播放段 27/28/29、39/40/41、42/43/44
+        // 播放时全部现场合成——其中段 42 正是那次 28.5s 空档的主角。
+        //
+        // ## 根因：服务层判「整批完成」的判据不含产出数
+        // `SystemTtsService` 的 `preloadBatchCompleted = reqSnapshot.batchSegments != null`
+        // 只判「是批量请求」，从不判 ok；`ok=0/4` 与 `ok=4/4` 走同一分支回 -100。
+        // 而 -100 在 U阅 侧是「已备、不重提」——**缺口被盖章成已备，永不补**。
+        //
+        // ## 为什么不能让服务层去算 ok：产出数在合成器内部
+        // `preloadSegments` 的返回值（ok）到不了服务层——服务层只看
+        // CallbackClosedException 的发生时机。要让「整批成功」与「整批被让路/部分
+        // 缺失」可区分，必须由合成器显式发信号。这里加一个专用 payload：
+        // 批量路径跑完 `preloadSegments` 后发出，`collected==total` 才算真完成；
+        // 服务层收到它 ⇒ 回 -100（已备记账）；**没收到**（含被掐、异常、部分缺失）
+        // ⇒ 回 -8 让路（U阅 不计失败、外层自动重提——已备段重提时查缓存秒回）。
+        //
+        // ⚠️ 服务层的收尾分支还兼着「音频已写出后回调被关」的旧语义（单段预热
+        // 路径没有本信号，照旧走那条），互不影响。
+        data class PreloadBatchOutcome(
+            val collected: Int,
+            val total: Int,
+        ) : ChannelPayload
     }
 }
