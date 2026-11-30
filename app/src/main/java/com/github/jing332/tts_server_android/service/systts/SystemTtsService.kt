@@ -762,7 +762,22 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             val book = request.params.getString(PARAM_BOOK_NAME) ?: ""
             val chapter = request.params.getString(PARAM_CHAPTER_TITLE) ?: ""
             val para = request.params.getInt(PARAM_PARA_INDEX, -1)
-            if (para >= 0 && tryPlayPreparedDirect(book, chapter, para, text, callback)) return
+            if (para >= 0 && tryPlayPreparedDirect(book, chapter, para, text, callback)) {
+                // ===== 11-30 23:5x（用户令：「只要请求就要有卡」）=====
+                // 快速路径原来只打一条 DEBUG（`播放快速路径：命中…`），日志页根本不画卡：
+                // 21:34 场 100 段里 85 段命中索引 ⇒ 85 段**一张卡都没有**，用户看到的
+                // 段号自然连不上。这里补一张真卡：直接沿用本笔 request 的 MDC（书/章/
+                // 段号/reqId/config 全在里面），内容如实写「命中预合成索引」，
+                // 不冒充现场合成、也不写假的耗时。
+                runCatching {
+                    putRequestMdc(request)
+                    // 段号由 MDC 的 paraIndex/paraTotal 渲染（日志页自己画 N/M），
+                    // 文案不重复段号，免得两处数字打架。
+                    logI(getString(R.string.systts_log_prepared_direct))
+                }.onFailure { logger.debug { "快速路径补卡失败（不影响出声）：${it.message}" } }
+                    .also { runCatching { org.slf4j.MDC.clear() } }
+                return
+            }
         }
 
         val enabledBgm = request.params.getBoolean(PARAM_BGM_ENABLED, true)
@@ -1439,18 +1454,51 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         callback: android.speech.tts.SynthesisCallback,
     ): Boolean {
         // 段落文本哈希兜底：正文改过 / 同名书章时不能拿旧音频糊弄（索引条目带哈希）
-        val entries = PreparedParaIndex.lookup(book, chapter, paraIndex, PreparedParaIndex.textHash(text))
-        if (entries.isEmpty()) return false
-        if (entries.first().subIndex != 0) return false
-        if (entries.last().subIndex != entries.size - 1) return false
+        // ===== 11-30 23:5x（用户令「换旁白后旧缓存继续播」）=====
+        // 同一段落现在可能有**多组**（每个音色一组）。按「新→旧」逐组试：
+        // 当前音色的组（最新发布的那个）先试，不行再试旧音色组——
+        // 这就是「换了旁白依然先播完旧缓存，新声音只对没备的段生效」。
+        // 正确性不变：所有候选组都必须与本段正文哈希一致，正文改过一律不认。
+        val candidates = PreparedParaIndex.lookupAllGroups(
+            book, chapter, paraIndex, PreparedParaIndex.textHash(text),
+        )
+        if (candidates.isEmpty()) return false
+        var picked: List<PreparedParaIndex.Entry>? = null
+        var chunks: ArrayList<ByteArray>? = null
+        for (group in candidates) {
+            if (group.isEmpty()) continue
+            if (group.first().subIndex != 0) continue
+            if (group.last().subIndex != group.size - 1) continue
+            val gsr = group.first().sampleRate
+            if (gsr <= 0 || group.any { it.sampleRate != gsr }) continue
+            val got = ArrayList<ByteArray>(group.size)
+            var allOk = true
+            for (e in group) {
+                val pcm = SynthesizedAudioCache.get(e.cacheKey)
+                if (pcm == null || pcm.isEmpty()) { allOk = false; break }
+                got.add(pcm)
+            }
+            if (!allOk) continue
+            picked = group
+            chunks = got
+            break
+        }
+        val entries = picked ?: return false
+        val bufList = chunks ?: return false
+        // 选中的是不是「非最新那一组」（即旧音色组）——只用于日志说明，不影响行为
+        val isOldVoiceGroup = candidates.firstOrNull() !== picked
         val sr = entries.first().sampleRate
-        if (sr <= 0 || entries.any { it.sampleRate != sr }) return false
-        // 先把所有子段整块取齐再开回调：中途缺一个就整笔退回慢路径，不给框架半截音频
-        val chunks = ArrayList<ByteArray>(entries.size)
-        for (e in entries) {
-            val pcm = SynthesizedAudioCache.get(e.cacheKey) ?: return false
-            if (pcm.isEmpty()) return false
-            chunks.add(pcm)
+        // 11-30 23:5x：记录「是否真的写出过音频」——catch 分支据此决定「回退慢路径」还是「上报错误」
+        var wroteAny = false
+        // ===== 11-30 23:5x（复核 must-fix #1）：快速路径也要认领 lastTtsCallback =====
+        // 走慢路径时 lastTtsCallback 在 708 行被置位，收尾处（1111 行「顺序铁律」）会先注销
+        // 再 done()。快速路径原来既不置位也不注销 ⇒ 上一笔（慢路径）的引用留在原处：
+        //   · 下一笔请求进来做「破窗」时，会对**已经念完的段**补 error(-3)，
+        //     客户端据此判失败并整段重合成（用户可见的「同一段话请求两次」）；
+        //   · 快速路径自己结束时也不通知，通知栏可能一直挂「正在合成」。
+        // 这里改成与慢路径同一套：认领 → 结束前注销 → 再 done()。
+        if (lastTtsCallback == null || lastTtsCallback === callback || synthesizerJob?.isActive != true) {
+            lastTtsCallback = callback
         }
         return try {
             callback.start(sr, android.media.AudioFormat.ENCODING_PCM_16BIT, 1)
@@ -1462,7 +1510,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 实现上反而会超限写入）。只有拿到非正值时才退回一个保守默认值。
             val declared = callback.maxBufferSize
             val maxBuf = if (declared > 0) declared else 4096
-            for (buf in chunks) {
+            for (buf in bufList) {
                 var off = 0
                 while (off < buf.size) {
                     val n = maxBuf.coerceAtMost(buf.size - off)
@@ -1470,18 +1518,31 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         throw CallbackClosedException("SynthesisCallback.audioAvailable ERROR")
                     }
                     off += n
+                    wroteAny = true
                 }
             }
             logger.debug {
-                "播放快速路径：命中预合成索引（段${paraIndex}，子段=${chunks.size}，sr=$sr，" +
-                    "省一次规则分析）"
+                "播放快速路径：命中预合成索引（段${paraIndex}，子段=${bufList.size}，sr=$sr，" +
+                    "省一次规则分析${if (isOldVoiceGroup) "；用的是旧音色组（换声后继续播旧缓存）" else ""}）"
             }
             true
         } catch (e: Exception) {
-            // 回调已关（破窗/停止）等：音频已备好但调用方不要了，记为正常收尾，别当失败
-            logger.debug { "播放快速路径中止：${e.javaClass.simpleName}: ${e.message}" }
+            // ===== 11-30 23:5x（复核 must-fix #2）：catch 必须分级，别把「写了一半」当成功 =====
+            // 原实现一律 return true：audioAvailable 中途失败时客户端只收到半段音频、
+            // 又拿不到 error ⇒ 不会重试，用户听到的是**被截断的话**。
+            // 现在分成两类：
+            //   · 还没 start / 一个字都没写出去 ⇒ 返回 false，落回慢路径重来（此时未 start，不冲突）；
+            //   · 已经写出过音频 ⇒ 无法回滚，只能如实上报（error → 客户端重试整段），
+            //     并记 WARN，方便事后定位。
+            if (!wroteAny) {
+                logger.debug { "播放快速路径中止（未写出任何音频，回退慢路径）：${e.javaClass.simpleName}: ${e.message}" }
+                return false
+            }
+            logger.warn { "播放快速路径中途失败（已写出音频，上报错误让客户端重试）：${e.message}" }
+            runCatching { callback.error(TextToSpeech.ERROR_SYNTHESIS) }
             true
         } finally {
+            if (lastTtsCallback == callback) lastTtsCallback = null
             runCatching { callback.done() }
         }
     }

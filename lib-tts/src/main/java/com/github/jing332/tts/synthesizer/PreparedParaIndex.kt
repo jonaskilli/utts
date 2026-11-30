@@ -33,7 +33,14 @@ object PreparedParaIndex {
     data class Entry(val cacheKey: String, val sampleRate: Int, val subIndex: Int, val textHash: String)
     private data class Group(val textHash: String, val entries: List<Entry>)
 
-    private val groups = ConcurrentHashMap<String, Group>()
+    /**
+     * ===== 11-30 23:5x（用户令「换旁白后旧缓存继续播」）=====
+     * 原来 `b/c/p` 只存**一组**，换声后新音色预热成功就整组覆盖 ⇒ 旧声组的索引没了，
+     * 即使旧 `.pcm` 还在缓存里也再没人找得到它（U阅 侧`旧音色缓存命中` 实测 0 次）。
+     * 现在同一个 `b/c/p` 存一个**列表**：不同音色（不同首条 cacheKey）各占一组，
+     * 每次发布只替换「音色相同」的那一组。查询方按「新→旧」试，能用哪组用哪组。
+     */
+    private val groups = ConcurrentHashMap<String, MutableList<Group>>()
     private val lock = Any()
     private var dir: File? = null
     private var loaded = false
@@ -79,7 +86,19 @@ object PreparedParaIndex {
                         }
                     }.sortedBy(Entry::subIndex)
                     if (entries.isNotEmpty() && entries.indices.all { entries[it].subIndex == it }) {
-                        groups[keyOf(b, c, p)] = Group(hash, entries.toList())
+                        // 11-30 23:5x：同一 b/c/p 可有多组（不同音色各一行）。按文件顺序读入，
+                        // 后读到的放到队首 ⇒ 与「新→旧」一致；同音色只留最新一条。
+                        val _list = groups.getOrPut(keyOf(b, c, p)) {
+                            java.util.Collections.synchronizedList(ArrayList())
+                        }
+                        synchronized(_list) {
+                            val _same = _list.indexOfFirst { g ->
+                                g.textHash == hash && g.entries.firstOrNull()?.cacheKey
+                                    == entries.firstOrNull()?.cacheKey
+                            }
+                            if (_same >= 0) _list[_same] = Group(hash, entries.toList())
+                            else _list.add(0, Group(hash, entries.toList()))
+                        }
                     }
                     lines++
                 }
@@ -106,7 +125,19 @@ object PreparedParaIndex {
             runCatching { File(cacheDir, FILE_NAME).appendText(row + "\n") }
                 .onFailure { Log.w(TAG, "append failed: $it") }
                 .onSuccess {
-                    groups[keyOf(book, chapter, paraIndex)] = Group(textHash, sorted.toList())
+                    val list = groups.getOrPut(keyOf(book, chapter, paraIndex)) {
+                        java.util.Collections.synchronizedList(ArrayList())
+                    }
+                    // 音色身份 = 首条 cacheKey（cacheKey 里含 voice/locale/speed/sr）。
+                    // 同音色 ⇒ 替换（正文没变就只是重备一次）；不同音色 ⇒ 新增到队首。
+                    val sameVoice = list.indexOfFirst { g ->
+                        g.textHash == textHash && g.entries.firstOrNull()?.cacheKey == sorted.first().cacheKey
+                    }
+                    if (sameVoice >= 0) {
+                        list[sameVoice] = Group(textHash, sorted.toList())
+                    } else {
+                        list.add(0, Group(textHash, sorted.toList()))
+                    }
                     lines++
                     if (lines > MAX_LINES) compactLocked()
                 }
@@ -119,8 +150,29 @@ object PreparedParaIndex {
             if (dir == null) dir = SynthesizedAudioCache.cacheDirOrNull()
             if (dir == null) return emptyList()
             ensureLoadedLocked()
-            val group = groups[keyOf(book, chapter, paraIndex)] ?: return emptyList()
-            return if (group.textHash == textHash) group.entries.toList() else emptyList()
+            val list = groups[keyOf(book, chapter, paraIndex)] ?: return emptyList()
+            val candidates = synchronized(list) { list.toList() }
+                .filter { it.textHash == textHash }
+            return candidates.firstOrNull()?.entries?.toList() ?: emptyList()
+        }
+    }
+
+    /**
+     * 同一段落的**全部**可用组（按新→旧）。旧音色回退用：
+     * 播放侧逐组试「整组缓存文件是否都在」，第一组能用就用它。
+     * 只用 `textHash` 相同的组，正文改过一律不认。
+     */
+    fun lookupAllGroups(
+        book: String, chapter: String, paraIndex: Int, textHash: String,
+    ): List<List<Entry>> {
+        if ((book.isBlank() && chapter.isBlank()) || textHash.isBlank()) return emptyList()
+        synchronized(lock) {
+            if (dir == null) dir = SynthesizedAudioCache.cacheDirOrNull()
+            if (dir == null) return emptyList()
+            ensureLoadedLocked()
+            val list = groups[keyOf(book, chapter, paraIndex)] ?: return emptyList()
+            val candidates = synchronized(list) { list.toList() }
+            return candidates.filter { it.textHash == textHash }.map { it.entries.toList() }
         }
     }
 
