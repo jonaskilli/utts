@@ -455,6 +455,23 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // onSegmentCached 回调负责一次；这里**不能再 invoke**，否则同一子句收两遍，
             // 组大小超过应有句数 ⇒ 整组永远发布不出去（首次预热成功即失效）。
             val pcm = sink.toByteArrayOrNull() ?: return false
+            // ===== 12-01 02:1x：全零音频（静音占位）绝不写缓存、也不算备好 =====
+            //
+            // ## 事故（12-01 00:42:09–00:43:01，「而且能在自己妻子身上一掷千金九千万」被整段吞掉）
+            // 通义千问回 `未收到音频 (Close:1000)` → 预热笔 maxRetries=0 → 撞重试上限 →
+            // requestAndProcess 的收尾分支塞 **100ms 全零静音** 到 sink（本意「别让调用方干等」）。
+            // 这里 `sink.toByteArrayOrNull()` 把这 100ms 静音当成成品收下并 put 进 synth_cache
+            // ⇒ 00:43:01 播放请求命中这条「缓存」⇒ 播 0.1 秒空白 ⇒ 整段被跳过，
+            // 而日志上只有一条「请求音频」、UI 还显示成功。
+            //
+            // 判据用「全零」而不是长度：静音占位定义就是全 0 字节；真正的成品哪怕只有一个
+            // 语气词也必有非零采样点。按内容判不会误杀，按长度判会。
+            // 全零 ⇒ 返回 false（= 本段没备上），外层按「未备」处理、下轮重备，
+            // 播放侧仍走现场合成——绝不把静音冒充成「已备」。
+            if (pcm.isEmpty() || pcm.all { it == 0.toByte() }) {
+                logger.debug { "preload 拿到全零音频（静音占位），不写缓存、不算备好：${segment.text.take(16)}" }
+                return false
+            }
             SynthesizedAudioCache.put(key, pcm)
             true
         } finally {
@@ -1134,7 +1151,30 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 needRetry = true
             }
             // 流处理成功才落缓存（失败/超时已 needRetry，不 put 半截数据）
-            if (!needRetry && playKey != null && collectBuf != null && collectBuf.size() > 0) {
+            //
+            // ===== 12-01 02:1x：**全零音频（静音占位）绝不落缓存** =====
+            //
+            // ## 事故（12-01 00:42:09 场，「而且能在自己妻子身上一掷千金九千万」整段被吞）
+            // 通义千问回 `未收到音频 (Close:1000)`，预热笔 maxRetries=0 ⇒ 直接撞重试上限
+            // ⇒ 走下面「重试上限」分支，那里塞了一段 **100ms 全零静音** 给 sink
+            // （目的是「别卡住，让流程走完」）。可 sink 收到字节后本函数就认为「成功」：
+            // `collectBuf.size > 0` 成立 ⇒ 把它 **put 进 synth_cache**。
+            // 00:43:01 播放请求命中这条「缓存」⇒ 播出来 0.1 秒空白
+            // ⇒ 用户听到的就是「这一整段被跳过了」，而 UI 上还显示「成功」。
+            //
+            // ## 判据为什么是「全零」而不是「长度」
+            // 静音占位长度随采样率变（100ms@48k = 9600B），但**不同段长**的合法音频
+            // 也可能恰好同长，按长度判会误杀。静音占位的定义就是全 0 字节，
+            // 真正的 TTS 成品（哪怕只有语气词）一定有非零采样点——按内容判不会误杀。
+            // 代价：每段多一遍 O(n) 扫描（几十 KB，微秒级），换来「跳段」绝迹。
+            //
+            // 注意：**只拦写缓存，不拦播放通道**。静音仍会照旧推给客户端（那是
+            // 「不让调用方干等」的既有设计），只是不把它当成「这段已经合成好了」的证据。
+            val pcmAllZero = collectBuf != null && run {
+                val b = collectBuf.toByteArray()
+                b.isEmpty() || b.all { it == 0.toByte() }
+            }
+            if (!needRetry && playKey != null && collectBuf != null && collectBuf.size() > 0 && !pcmAllZero) {
                 SynthesizedAudioCache.put(playKey, collectBuf.toByteArray())
                 // 11-30 20:3x：本笔成品交给**调用方**，由它凑齐整段子句后一次性发布索引组。
                 // 不在这里直接写索引：单笔只知道自己是第几个子句，不知道整段共几个，
