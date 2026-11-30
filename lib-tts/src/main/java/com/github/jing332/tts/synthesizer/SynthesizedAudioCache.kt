@@ -181,6 +181,24 @@ object SynthesizedAudioCache {
             if (t > lastFlagSeen) {
                 lastFlagSeen = t
                 clear()
+                // ===== 12-01 01:4x：消费后立即删除握手文件（每场启动清空整池的根治）=====
+                //
+                // ## 事故（12-01 00:39–00:46 场，用户「每次听都回到原地」的主因）
+                // 12-01 00:38:55 U阅 手动清了一次缓存 → 写 flag。本进程 00:39:25 启动
+                // 首次 get() 就 honor 一次（清池，正确）；此后预热辛苦合成 96 个 pcm。
+                // 00:46:07 **进程被杀后系统重建**（不是崩，crash.log 空；用户确认是他
+                // 自己杀的）→ 新进程 `lastFlagSeen` 又是 0 → 首次 get() 把 00:38:55
+                // 那个**早就消费过的** mtime 再判成「新信号」→ 再清一次池
+                // ⇒ 96 个 pcm 与 prepared-index.jsonl 全没了，只剩重启后重合成的 2 个。
+                // 表象就是「每场启动都像被清空过」，且索引从 173 行掉到 1 行。
+                //
+                // ## 为什么文件必须由**读方**删（不能改成 U阅 写完即删）
+                // U阅 写 flag 的目的恰是「UTTS 没在跑的时候也要把清空指令留住」。
+                // 若 U阅 写完即删，UTTS 进程不在时清空就失效了——那是把 bug 换成另一个 bug。
+                // 读方消费语义 = 投递到就删，与消息队列一致。
+                //
+                // 删失败不影响本次清空（clear() 已经跑完），下个进程最多多清一次。
+                runCatching { f.delete() }
                 Log.d(TAG, "external clear honored: U阅 清空音频 → synth_cache 清空")
             }
         }
@@ -234,7 +252,31 @@ object SynthesizedAudioCache {
         PreparedParaIndex.clear()
     }
 
-    fun stats(): String = "hits=${hits.get()}, misses=${misses.get()}, dir=${dir?.absolutePath}"
+    /**
+     * 诊断计数快照。
+     *
+     * ===== 12-01 01:5x：必须带上**磁盘真实文件数** =====
+     * 起因（12-01 00:39 场，用户「每次都回到原地」的核心误判）：
+     * 旧 stats 只有 `hits/misses` 两个进程内累计计数器。该场 `preload done:
+     * ok=96/113` 看着很好，但**磁盘上只剩 2 个 .pcm**——因为 hits/misses 是
+     * 计数器、不是事实，光看它永远发现不了「文件被清了」。
+     * 加 `files=N` 后，一行日志就能对账「合成成功 N 段」与「磁盘真有几个文件」，
+     * 排查时不必再去 `ls` 目录（真机上还得靠文件管理器）。
+     *
+     * 为什么不做成每次 get 都数：数目录是 IO，只在打日志时调一次。
+     */
+    fun stats(): String {
+        val d = dir
+        val files = runCatching {
+            d?.listFiles()?.count { it.isFile && it.name.endsWith(".pcm") } ?: 0
+        }.getOrDefault(0)
+        // 索引行数同样要「看盘」不看内存：这次事故里内存命中 43 段、文件只剩 1 行。
+        val indexLines = runCatching {
+            val f = d?.let { File(it, "prepared-index.jsonl") }
+            if (f != null && f.exists()) f.readLines().count { it.isNotBlank() } else 0
+        }.getOrDefault(0)
+        return "hits=${hits.get()}, misses=${misses.get()}, files=$files, index=$indexLines, dir=${d?.absolutePath}"
+    }
 
     private fun fileOf(key: String): File? {
         val d = dir ?: return null
