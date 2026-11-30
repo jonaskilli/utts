@@ -400,6 +400,19 @@ internal class LogGroups(
              * 两者可以同时出现（重提 + 每笔内部又重试过）。
              */
             val dupCount: Int = 1,
+            /**
+             * ===== 12-01 00:2x：本卡是**后台预热**（用户令「只要请求就要有卡」的另一半）=====
+             *
+             * 用户 21:36 场实拍：段 16/17/18 的卡「成功」、段 11 还在「请求中」，看着像乱序。
+             * 真相是那三张是**预热卡**（`isPreload=true`）、段 11 是播放卡——
+             * 两类请求混在同一列里，时间天生不单调。既然定了「只要请求就要有卡」，
+             * 那么卡必须**自报身份**：预热卡挂一枚灰字「预热」，用户一眼就能把
+             * 「后台备货的进度」和「我正在听的那一段」分开，不会再读成段序错乱。
+             *
+             * ⚠️ 与状态丸分层：丸只表达结果（成功/失败/请求中），身份与笔数都是
+             * 「这张卡是什么/做了几次」的过程量，一律走灰字（与 [dupCount] 同一层）。
+             */
+            val isPreload: Boolean = false,
         ) : Item()
     }
 
@@ -824,11 +837,23 @@ internal class LogGroups(
                     list[it].message.replace(Regex("<[^>]*>"), "").startsWith(CANCEL_MARKER)
                 }
                 if (head >= 0 && !canceledGroup) {
+                    // 12-01：身份随组带走（head 行自带 isPreload，落盘时由 MDC 写入）
+                    val headIsPreload = list.getOrNull(head)?.isPreload == true
                     if (groupFailed) {
                         failedHeads.add(head)
-                        raw.add(Item.Group(head, members.toList(), absorbError = errMemberIdx, retryCount = retryCount))
+                        raw.add(
+                            Item.Group(
+                                head, members.toList(), absorbError = errMemberIdx,
+                                retryCount = retryCount, isPreload = headIsPreload,
+                            )
+                        )
                     } else {
-                        raw.add(Item.Group(head, members.toList(), retryCount = retryCount))
+                        raw.add(
+                            Item.Group(
+                                head, members.toList(), retryCount = retryCount,
+                                isPreload = headIsPreload,
+                            )
+                        )
                     }
                 } else if (head >= 0 && canceledGroup) {
                     // 记下被丢弃的请求 id：它之后补上来的结果子行一并吞掉（见上方注释）
@@ -1084,7 +1109,10 @@ internal class LogGroups(
                             }
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
-                                raw[gIdx] = Item.Group(g.head, g.members + i, g.absorbError, g.retryCount, g.pending)
+                                raw[gIdx] = Item.Group(
+                                    g.head, g.members + i, g.absorbError, g.retryCount, g.pending,
+                                    isPreload = g.isPreload,
+                                )
                             } else raw.add(Item.Bare(i))
                         }
                     }
@@ -1290,7 +1318,7 @@ internal class LogGroups(
                             kept.add(
                                 Item.Group(
                                     g.head, g.members, g.absorbError, g.retryCount,
-                                    g.pending, dupCountOf[idx]
+                                    g.pending, dupCountOf[idx], isPreload = g.isPreload,
                                 )
                             )
                         } else kept.add(item)
@@ -1327,7 +1355,7 @@ internal class LogGroups(
                     // dupCount 是第 6 个，必须显式给。
                     raw[ri] = Item.Group(
                         g.head, g.members, g.absorbError, g.retryCount,
-                        pending = true, dupCount = g.dupCount,
+                        pending = true, dupCount = g.dupCount, isPreload = g.isPreload,
                     )
                 }
             }
@@ -2816,6 +2844,19 @@ internal fun LogScreen(
                                         // 「重试N」丸已有既定含义（同一次请求内部引擎重试了几轮），
                                         // 两者会同时出现在一张卡上（重提 + 每笔内部又重试过），
                                         // 同词不同义会读成同一个东西。
+                                        // 12-01 身份灰字「预热」：后台备货卡自报身份，
+                                        // 让用户一眼分清「预热进度」与「正在听的这一段」。
+                                        // 与 dupCount 同层（灰字），不占状态丸位。
+                                        if (item.isPreload) {
+                                            Text(
+                                                text = "预热",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontSize = LOG_AUX_SIZE,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    .copy(alpha = 0.75f),
+                                                modifier = Modifier.padding(end = 8.dp)
+                                            )
+                                        }
                                         if (item.dupCount > 1) {
                                             Text(
                                                 text = "合成 ${item.dupCount} 次",
