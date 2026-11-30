@@ -769,10 +769,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 段号自然连不上。这里补一张真卡：直接沿用本笔 request 的 MDC（书/章/
                 // 段号/reqId/config 全在里面），内容如实写「命中预合成索引」，
                 // 不冒充现场合成、也不写假的耗时。
+                // ⚠️ 此处的 `request` 是框架的 SynthesisRequest（不是 RequestPayload），
+                // 不能直接喂 putRequestMdc，只能按同一套 MDC 键手写（CI 46456047387 实锤）。
                 runCatching {
-                    putRequestMdc(request)
-                    // 段号由 MDC 的 paraIndex/paraTotal 渲染（日志页自己画 N/M），
-                    // 文案不重复段号，免得两处数字打架。
+                    val total = request.params.getInt(PARAM_PARA_TOTAL, 0)
+                    org.slf4j.MDC.put("bookName", book)
+                    org.slf4j.MDC.put("chapterTitle", chapter)
+                    org.slf4j.MDC.put("paraIndex", para.toString())
+                    if (total > 0) org.slf4j.MDC.put("paraTotal", total.toString())
+                    // reqId 用本笔播放笔的（有就复用，没有就临时生成一个，保证卡片能自己收口）
+                    org.slf4j.MDC.put("reqId", currentReqId.ifEmpty {
+                        "r" + System.nanoTime().toString(36).takeLast(8)
+                    })
                     logI(getString(R.string.systts_log_prepared_direct))
                 }.onFailure { logger.debug { "快速路径补卡失败（不影响出声）：${it.message}" } }
                     .also { runCatching { org.slf4j.MDC.clear() } }
