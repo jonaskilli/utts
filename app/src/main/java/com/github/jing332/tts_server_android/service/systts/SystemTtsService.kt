@@ -32,6 +32,8 @@ import com.github.jing332.common.utils.limitLength
 import com.github.jing332.common.utils.longToast
 import com.github.jing332.common.utils.registerGlobalReceiver
 import com.github.jing332.common.utils.runOnUI
+import com.github.jing332.tts.synthesizer.PreparedParaIndex
+import com.github.jing332.tts.synthesizer.SynthesizedAudioCache
 import com.github.jing332.common.utils.toParamText
 // 11-28：撤「获取成功」行的大小显示后本文件不再用 sizeToReadable，import 一并删掉
 // （留着是 unused warning，CI 的 Kotlin 编译会当警告刷屏）
@@ -173,6 +175,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         //（真机 17:00:50 实锤 245 章段 66/81 被标 244 章）。
         const val PARAM_BOOK_NAME = "book_name"
         const val PARAM_CHAPTER_TITLE = "chapter_title"
+        // ===== 11-30 19:2x（用户 16:34 场「已备好却卡 13 秒」）=====
+        // U阅 在**未开「实时更新音频」**时给播放请求带上本参数：允许走「预合成索引快速路径」
+        // ——若该段已被预热过（索引里有分析好的音色与缓存键），直接吐缓存音频，
+        // 跳过规则/AI。见 [PreparedParaIndex] 与 [tryPlayPreparedDirect]。
+        // 开着「实时更新音频」时不带本参数（用户明确要新声，不能拿旧缓存糊弄）。
+        const val PARAM_PREFER_PREPARED = "prefer_prepared_audio"
 
         /**
          * 11-15（任务书-U阅批量提交多段）：一次请求带多段并并行合成。
@@ -744,6 +752,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             mNotificationJob?.cancel()
             mCurrentText = text
             updateNotification(getString(R.string.systts_state_synthesizing), text)
+        }
+
+        // ===== 11-30 19:2x：预合成索引快速路径（见 PARAM_PREFER_PREPARED）=====
+        // 位置放在「破窗/前台」之后、真正开合成之前：
+        //   · 破窗语义照旧（新播放请求仍会掐上一笔）；
+        //   · 命中索引+缓存 ⇒ 直接把 PCM 吐给框架，不跑规则、不占合成器、不排队。
+        if (!isPreloadRequest && request.params.getBoolean(PARAM_PREFER_PREPARED, false)) {
+            val book = request.params.getString(PARAM_BOOK_NAME) ?: ""
+            val chapter = request.params.getString(PARAM_CHAPTER_TITLE) ?: ""
+            val para = request.params.getInt(PARAM_PARA_INDEX, -1)
+            if (para >= 0 && tryPlayPreparedDirect(book, chapter, para, text, callback)) return
         }
 
         val enabledBgm = request.params.getBoolean(PARAM_BGM_ENABLED, true)
@@ -1405,6 +1424,51 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      *
      * 只发一次：清空 currentReqId 防重复；无在途请求时静默跳过。
      */
+    /**
+     * ===== 11-30 19:2x：预合成索引快速路径 =====
+     *
+     * 命中条件（全部满足才走）：索引有该段、子段从 0 起连续、采样率一致、缓存文件都在。
+     * 任何一条不满足就返回 false，落回原来的「规则→合成→缓存」慢路径——**绝不猜**。
+     *
+     * 为什么值得：真机 16:43 场播放段 88 的音频 16:43:21 就预热好了，但播放请求要等
+     * 规则宿主跑完一条 9.6 秒的预热分析才轮到它，实测出声晚了 11 秒。
+     * 这里用的是**预热时已经分析好的音色**，不做任何新的分析 ⇒ 不改变任何分析结果。
+     */
+    private fun tryPlayPreparedDirect(
+        book: String, chapter: String, paraIndex: Int, text: String,
+        callback: android.speech.tts.SynthesisCallback,
+    ): Boolean {
+        // 段落文本哈希兜底：正文改过 / 同名书章时不能拿旧音频糊弄（索引条目带哈希）
+        val entries = PreparedParaIndex.lookup(book, chapter, paraIndex, PreparedParaIndex.textHash(text))
+        if (entries.isEmpty()) return false
+        if (entries.first().subIndex != 0) return false
+        if (entries.last().subIndex != entries.size - 1) return false
+        val sr = entries.first().sampleRate
+        if (sr <= 0 || entries.any { it.sampleRate != sr }) return false
+        // 先把所有子段整块取齐再开回调：中途缺一个就整笔退回慢路径，不给框架半截音频
+        val chunks = ArrayList<ByteArray>(entries.size)
+        for (e in entries) {
+            val pcm = SynthesizedAudioCache.get(e.cacheKey) ?: return false
+            if (pcm.isEmpty()) return false
+            chunks.add(pcm)
+        }
+        return try {
+            callback.start(sr, android.media.AudioFormat.ENCODING_PCM_16BIT, 1)
+            chunks.forEach { callback.audioAvailable(it) }
+            logger.debug {
+                "播放快速路径：命中预合成索引（段${paraIndex}，子段=${chunks.size}，sr=$sr，" +
+                    "省一次规则分析）"
+            }
+            true
+        } catch (e: Exception) {
+            // 回调已关（破窗/停止）等：音频已备好但调用方不要了，记为正常收尾，别当失败
+            logger.debug { "播放快速路径中止：${e.javaClass.simpleName}: ${e.message}" }
+            true
+        } finally {
+            runCatching { callback.done() }
+        }
+    }
+
     private fun logCanceled() {
         // ===== 11-30 18:4x：优先收口「播放笔」，别挂到备货卡上（见 playbackReqId 注释）=====
         // 只有 onStop/破窗/onDestroy 这三个取消点会调本函数，它们取消的永远是

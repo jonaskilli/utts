@@ -14,4 +14,7 @@ data class TextSegment(
     // 由调用方（U阅）随请求传入，本类只透传；-1/0=没带，日志不标。
     val paraIndex: Int = -1,
     val paraTotal: Int = 0,
+    // 11-30 19:2x：原始段落文本的哈希（trim 后 MD5）。
+    // 用途：预合成索引的**一致性校验**——正文改过/换书同名章时不能拿旧音频糊弄。
+    val paraTextHash: String = "",
 ) {}

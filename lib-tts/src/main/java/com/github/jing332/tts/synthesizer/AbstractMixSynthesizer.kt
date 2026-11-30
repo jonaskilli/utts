@@ -275,7 +275,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         // 取证改走调试日志：本行上方的 "batch textProcess" 会打出 unitCount=0；
                         // 播放路径的静音段在 U阅 appLog 有「纯符号段静音跳过: index=N」。
                         // ⚠️ 过滤行为本身不变——kept 为空就继续跳过，只是不再发事件。
-                        merged.addAll(kept)
+                        // 11-30 19:2x：挂上原始段落文本哈希（见 TextSegment.paraTextHash）
+                        val paraHash = PreparedParaIndex.textHash(segment.text)
+                        merged.addAll(kept.map { it.copy(paraTextHash = paraHash) })
                     }
                     .onFailure { err: TextProcessorError ->
                         event(ErrorEvent.TextProcessor(err))
@@ -300,7 +302,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 isPreload = isPreload
             )
             // 11-17 用户令：同批量路径，只滤纯空白，纯符号段原样保留（正文=TTS 文本）。
-            .onSuccess { list -> return Ok(list.filterNot { it.text.isBlank() }) }
+            .onSuccess { list ->
+                // 11-30 19:2x：单段请求的「原始段落文本」就是 params.text
+                val paraHash = PreparedParaIndex.textHash(params.text)
+                return Ok(list.filterNot { it.text.isBlank() }
+                    .map { it.copy(paraTextHash = paraHash) })
+            }
             .onFailure { err: TextProcessorError ->
                 event(ErrorEvent.TextProcessor(err))
                 return Err(SynthesisError.TextHandle(err))
@@ -375,7 +382,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     }
 
     /** 单段预热：已有缓存直接算成功；否则合成并写缓存。 */
-    private suspend fun preloadOne(segment: TextSegment, params: SystemParams): Boolean {
+    private suspend fun preloadOne(
+        segment: TextSegment,
+        params: SystemParams,
+        // 11-30 19:2x：本段在本请求内的子段序（见 PreparedParaIndex）
+        subIndex: Int = 0,
+    ): Boolean {
         val key = cacheKeyOf(segment, params)
         logCacheKey("preWrite", key, segment.text, segment.tts)
         if (SynthesizedAudioCache.get(key) != null) return true
@@ -407,6 +419,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 11-16：只关 emitHitLog 拦不住「未命中」那条路，必须显式标预加载，
                     // 否则预热段会在日志页冒充播放卡。
                     isPreload = true,
+                    // 11-30 19:2x：预合成索引要的子段序/段落哈希
+                    paraSubIndex = subIndex,
+                    paraTextHash = segment.paraTextHash,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -417,6 +432,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
             val pcm = sink.toByteArrayOrNull() ?: return false
             SynthesizedAudioCache.put(key, pcm)
+            // 11-30 19:2x：记进「预合成结果索引」——播放到达时先查它，命中就跳过规则/AI
+            // 直接吐缓存音频（治「已备好却还要排队等分析」的 11 秒停顿）。失败静默。
+            runCatching {
+                PreparedParaIndex.record(
+                    segment.bookName, segment.chapterTitle, segment.paraIndex,
+                    subIndex, key, maxSampleRate, segment.paraTextHash,
+                )
+            }
             true
         } finally {
             // 11-30 13:0x：摘登记必须无条件执行（成功/失败/取消/提前 return 都要走），
@@ -456,7 +479,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         // 11-30：登记本批作用域——服务销毁时要能掐掉（见 [preloadScopes] / [destroy]）。
         preloadScopes.add(scope)
+        // 11-30 19:2x：预合成索引的「子段序」按**段内**计（同一 U阅 段的旁白/对话 0,1…）。
+        // 批量预热一次可能带 3 段（3 个 paraIndex），不能用批内下标当子段序。
+        val subIndexByPara = HashMap<Int, Int>()
         val segJobs = segments.mapIndexed { order, seg ->
+            // 子段序必须在**并发之前**算好（在 async 里算会乱序/竞态）
+            val subIndex = subIndexByPara.getOrDefault(seg.paraIndex, 0)
+            subIndexByPara[seg.paraIndex] = subIndex + 1
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             scope.async {
                 // 11-30 13:5x：按段号错开提交，让请求卡按 1,2,3,4,5 的顺序先出现
@@ -482,9 +511,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 回退：还原本块为 11-29 19:1x 版本（git 历史），见
                     // [playbackPeriodGate] 注释。
                     if (mutex.isLocked) {
-                        playbackPeriodGate.withPermit { preloadOne(seg, params) }
+                        playbackPeriodGate.withPermit { preloadOne(seg, params, subIndex) }
                     } else {
-                        preloadOne(seg, params)
+                        preloadOne(seg, params, subIndex)
                     }
                 }
             }
@@ -706,6 +735,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 重试/备用递归原样带（同一笔仍属同一段，事件必须仍排在同一位置）。
         eventGate: SegmentEventGate? = null,
         segmentKey: Int = -1,
+        // 11-30 19:2x：本笔是同一 U阅 段的第几个子段（见 RequestPayload.paraSubIndex）
+        paraSubIndex: Int = 0,
+        // 11-30 19:2x：原始段落文本哈希（预合成索引的一致性校验，见 TextSegment.paraTextHash）
+        paraTextHash: String = "",
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag, bookName, chapterTitle,
@@ -715,6 +748,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             isPreload = isPreload,
             eventGate = eventGate,
             segmentKey = segmentKey,
+            paraSubIndex = paraSubIndex,
+            paraTextHash = paraTextHash,
         )
 
         // ===== 11-30 00:5x（用户：「我都停止朗读了，为啥还达到重试上限？直接干净利落地终结」）=====
@@ -839,6 +874,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,
                     paraIndex = paraIndex, paraTotal = paraTotal,
+                    // 11-30 19:2x：重试链必须带子段序（索引按它拼回音频）
+                    paraSubIndex = paraSubIndex,
+                    paraTextHash = paraTextHash,
                     // 11-16：预热的失败链也不能在日志里冒成播放卡
                     isPreload = isPreload,
                     emitHitLog = emitHitLog,
@@ -880,6 +918,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,
                     paraIndex = paraIndex, paraTotal = paraTotal,
+                    paraSubIndex = paraSubIndex,
+                    paraTextHash = paraTextHash,
                     isPreload = isPreload,
                     emitHitLog = emitHitLog,
                     // 22:5x：同上——重试递归必须带闸门与段位，否则重试链事件
@@ -994,6 +1034,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 流处理成功才落缓存（失败/超时已 needRetry，不 put 半截数据）
             if (!needRetry && playKey != null && collectBuf != null && collectBuf.size() > 0) {
                 SynthesizedAudioCache.put(playKey, collectBuf.toByteArray())
+                // 11-30 19:2x：播放路径的成品同样入索引（重听/换声回退都能直接命中）
+                runCatching {
+                    PreparedParaIndex.record(
+                        request.bookName, request.chapterTitle, request.paraIndex,
+                        request.paraSubIndex, playKey, maxSampleRate, request.paraTextHash,
+                    )
+                }
             }
         }
         // 锁已释放，此处重试不会自锁
@@ -1026,6 +1073,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 11-13：并发数落日志——用户报障时从 system_tts.log 直接确认本次配置，
         // 不用再靠「请求时间戳重叠」反推（S4 实测：三路配 2 路时肉眼根本看不出来）
         logger.info { "produceSegments: concurrency=$concurrency, segments=${list.size}" }
+        // 11-30 19:2x：原始段落文本哈希（params.text 是本请求的整段原文）
+        val paraHash = PreparedParaIndex.textHash(params.text)
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
         if (concurrency <= 1 || list.size <= 1) {
             val sink = ChannelSink(channel)
@@ -1039,6 +1088,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraTotal = segment.paraTotal,
                     emitHitLog = emitHitLog,
                     isPreload = isPreload,
+                    paraSubIndex = index,
+                    paraTextHash = paraHash,
                 )
                 insertSegmentPause(channel, index, list.size)
             }
@@ -1103,6 +1154,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                             // 11-16：事件进闸门，按段下标缓冲，等回填到本段再放行
                             eventGate = eventGate,
                             segmentKey = index,
+                            paraSubIndex = index,
+                            paraTextHash = paraHash,
                         )
                     } catch (e: CancellationException) {
                         throw e

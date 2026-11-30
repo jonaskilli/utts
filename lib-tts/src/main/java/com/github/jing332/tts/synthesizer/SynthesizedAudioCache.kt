@@ -83,6 +83,8 @@ object SynthesizedAudioCache {
             else File(context.cacheDir, "synth_cache").also { if (!it.exists()) it.mkdirs() }
             dir = d
             enabled = d.isDirectory && d.canWrite()
+            // 11-30 19:2x：预合成结果索引与缓存同目录（见 PreparedParaIndex）
+            PreparedParaIndex.init(if (enabled) d else null)
             Log.d(TAG, "init: ${d.absolutePath}, enabled=$enabled")
         }.onFailure { Log.w(TAG, "init failed: $it") }
     }
@@ -184,6 +186,9 @@ object SynthesizedAudioCache {
         }
     }
 
+    /** 缓存目录（未启用/未初始化返回 null）。给 [PreparedParaIndex] 与快速路径用。 */
+    fun cacheDirOrNull(): File? = dir?.takeIf { enabled }
+
     /** 读取已缓存的 PCM；未命中/未启用返回 null。 */
     fun get(key: String): ByteArray? {
         if (!enabled) return null
@@ -225,6 +230,8 @@ object SynthesizedAudioCache {
         runCatching { d.listFiles()?.forEach { it.delete() } }
         hits.set(0)
         misses.set(0)
+        // 11-30 19:2x：缓存整池清了，预合成索引也必须一起清（否则快速路径拿到失效键）
+        PreparedParaIndex.clear()
     }
 
     fun stats(): String = "hits=${hits.get()}, misses=${misses.get()}, dir=${dir?.absolutePath}"
