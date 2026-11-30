@@ -763,27 +763,22 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             val chapter = request.params.getString(PARAM_CHAPTER_TITLE) ?: ""
             val para = request.params.getInt(PARAM_PARA_INDEX, -1)
             if (para >= 0 && tryPlayPreparedDirect(book, chapter, para, text, callback)) {
-                // ===== 11-30 23:5x（用户令：「只要请求就要有卡」）=====
-                // 快速路径原来只打一条 DEBUG（`播放快速路径：命中…`），日志页根本不画卡：
-                // 21:34 场 100 段里 85 段命中索引 ⇒ 85 段**一张卡都没有**，用户看到的
-                // 段号自然连不上。这里补一张真卡：直接沿用本笔 request 的 MDC（书/章/
-                // 段号/reqId/config 全在里面），内容如实写「命中预合成索引」，
-                // 不冒充现场合成、也不写假的耗时。
-                // ⚠️ 此处的 `request` 是框架的 SynthesisRequest（不是 RequestPayload），
-                // 不能直接喂 putRequestMdc，只能按同一套 MDC 键手写（CI 46456047387 实锤）。
-                runCatching {
-                    val total = request.params.getInt(PARAM_PARA_TOTAL, 0)
-                    org.slf4j.MDC.put("bookName", book)
-                    org.slf4j.MDC.put("chapterTitle", chapter)
-                    org.slf4j.MDC.put("paraIndex", para.toString())
-                    if (total > 0) org.slf4j.MDC.put("paraTotal", total.toString())
-                    // reqId 用本笔播放笔的（有就复用，没有就临时生成一个，保证卡片能自己收口）
-                    org.slf4j.MDC.put("reqId", currentReqId.ifEmpty {
-                        "r" + System.nanoTime().toString(36).takeLast(8)
-                    })
-                    logI(getString(R.string.systts_log_prepared_direct))
-                }.onFailure { logger.debug { "快速路径补卡失败（不影响出声）：${it.message}" } }
-                    .also { runCatching { org.slf4j.MDC.clear() } }
+                // ===== 12-01 02:1x（用户令）：删除「命中预合成索引」这条日志 =====
+                //
+                // 用户截图实拍：这张卡正文只有一句「命中预合成索引：直接输出已备音频
+                // （跳过规则分析与合成）」，夹在一堆预热卡中间，读起来纯噪音。
+                // 用户原话：「删除此条日志」。
+                //
+                // ## 这与 11-30 那次决定的冲突，必须如实记录（别以后又当成 bug 改回去）
+                // 11-30 23:5x 为了治「85 段命中 ⇒ 一张卡都没有 ⇒ 段号连不上」，
+                // 在这里补了一张卡。现在删掉 ⇒ **那 43 类段不再出卡**，段号会重新出现
+                // 「跳号」（中间有些段没有卡）。这是用户 11-22 就定过的口径：
+                // 「已经加载过的段不需要显示，因为播放时直接走缓存，日志区域不需要有动静」。
+                // 结论：**命中就该静默**，段号的连续性交给预热卡（`isPreload` 那批）
+                // 和吸顶进度行体现，不再靠给命中段塞卡来凑数。
+                //
+                // 保留一条 DEBUG（`播放快速路径：命中…`，见 tryPlayPreparedDirect 末尾）：
+                // 排障时仍能在 debug.log 里核对命中率，只是不再进日志页、不再出卡。
                 return
             }
         }

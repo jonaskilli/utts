@@ -2602,7 +2602,15 @@ internal fun LogScreen(
                                     //   所以：让路**不建卡**（SystemTtsService 分支已撤 logS），
                                     //   预合成成功并入「成功」、真失败并入「失败」。
                                     //   预合成到底有没有用，看吸顶「缓冲 N 段」在不在涨。
-                                    successMember != null -> LogPill(LogPillKind.OK, "成功")
+                                    // ===== 12-01 02:1x（用户令）：预热卡的成功丸显示成「预」 =====
+                                    // 用户原话：「把成功和预热合为预，一个字表示」。
+                                    // 与上方成功丸同源（都来自 successMember），只是文案分叉：
+                                    // 预热卡 ⇒ 「预」，播放卡 ⇒ 「成功」。
+                                    // ⚠️ 失败/请求中**不套用**：红色必须是红色，
+                                    // 「预」只替代「成功」，绝不掩盖失败。
+                                    successMember != null ->
+                                        if (item.isPreload) LogPill(LogPillKind.OK, "预")
+                                        else LogPill(LogPillKind.OK, "成功")
                                     // 丸只报状态（10-12 用户令）：原来写「源错误」——那是**原因**，
                                     // 不该占丸位。现在一律「失败」，原因交给正文首行（服务端
                                     // 已改成「源错误：…」开头，见 SystemTtsService.errorEvent）
@@ -2846,8 +2854,15 @@ internal fun LogScreen(
                                         // 同词不同义会读成同一个东西。
                                         // 12-01 身份灰字「预热」：后台备货卡自报身份，
                                         // 让用户一眼分清「预热进度」与「正在听的这一段」。
-                                        // 与 dupCount 同层（灰字），不占状态丸位。
-                                        if (item.isPreload) {
+                                        //
+                                        // ===== 12-01 02:1x（用户令）：与成功丸合并成「预」 =====
+                                        // 用户原话：「把成功和预热合为预，一个字表示」。
+                                        // 原来「成功」丸 + 灰字「预热」两处并存 ⇒ 同一张卡把
+                                        // 身份说两遍、还占两个视觉位。现在合并到状态丸里
+                                        // （见上方 successMember 分支：预热卡丸文案＝「预」）。
+                                        // 这里只剩**非成功**的预热卡还挂灰字（请求中/失败），
+                                        // 那两种情况正因为「没有「预」丸可用」才需要它。
+                                        if (item.isPreload && item.pending) {
                                             Text(
                                                 text = "预热",
                                                 style = MaterialTheme.typography.bodySmall,
@@ -2857,16 +2872,15 @@ internal fun LogScreen(
                                                 modifier = Modifier.padding(end = 8.dp)
                                             )
                                         }
-                                        if (item.dupCount > 1) {
-                                            Text(
-                                                text = "合成 ${item.dupCount} 次",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontSize = LOG_AUX_SIZE,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    .copy(alpha = 0.75f),
-                                                modifier = Modifier.padding(start = 8.dp)
-                                            )
-                                        }
+                                        // ===== 12-01 02:1x（用户令）：删掉「合成 N 次」 =====
+                                        // 用户问「合成几次它表示什么意思，什么情况需要」——答：
+                                        // 同一段被提交给引擎的笔数。但它交待的是**过程有多折腾**，
+                                        // 不是「这段有没有播好」，而且会误导：12-01 场段 10 显示
+                                        // 「合成 2 次 + 成功」，实际那一段根本没出声（静音占位被
+                                        // 当成品缓存了，见 5cd3b3e0）。既然双跑已修、静音已拦，
+                                        // 这个计数就是旧病残留的诊断杂质，删掉。
+
+
                                         // 11-14 段号丸（链尾⑤，浅灰小字）：
                                         // 每张请求卡都标自己的段落位置「N/M」（用户令，2026-11-14：
                                         // 「每一个请求音频日志都得标1/5这种段落标记，现在只有
