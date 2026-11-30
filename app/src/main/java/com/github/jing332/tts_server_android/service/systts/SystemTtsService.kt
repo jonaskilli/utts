@@ -1454,7 +1454,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         }
         return try {
             callback.start(sr, android.media.AudioFormat.ENCODING_PCM_16BIT, 1)
-            chunks.forEach { callback.audioAvailable(it) }
+            // 框架的 SynthesisCallback.audioAvailable 只有 (buffer, offset, length) 三参重载
+            // （单参版本不存在 ⇒ CI 报 No value passed for parameter 'p1'/'p2'）。
+            chunks.forEach { buf -> callback.audioAvailable(buf, 0, buf.size) }
             logger.debug {
                 "播放快速路径：命中预合成索引（段${paraIndex}，子段=${chunks.size}，sr=$sr，" +
                     "省一次规则分析）"
