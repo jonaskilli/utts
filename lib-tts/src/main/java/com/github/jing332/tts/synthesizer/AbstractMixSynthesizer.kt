@@ -87,6 +87,24 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         private const val PRELOAD_REUSE_WAIT_MS = 3_000L
 
         /**
+         * 11-30 13:5x（用户实报「1278 先出、3456 后来补」）：批内**提交错开**（毫秒）。
+         *
+         * ## 现象与诉求
+         * 一批 5 段由 3 路并发各自提交，谁先跑到请求点谁先出卡 ⇒ 日志页先看到 1、2、7、8，
+         * 3~6 的卡要等它们自己跑到才出现（虽然排序仍按段号，但**卡是后来才冒出来的**）。
+         * 用户原话：「你请求123456时就是按顺序请求的，先占位出卡，等结果就行吧」。
+         *
+         * ## 做法
+         * 第 i 段在开跑前等 `i × 本值`（≤ 5×60 = 300ms），使**请求卡按段号先后出现**；
+         * 错开后各路仍全并发跑（并发度、总产能都不变，批总耗时只多这几百毫秒）。
+         *
+         * ⚠️ 只影响「卡片出现顺序」这一观察面，不改任何合成/缓存/带宽行为。
+         *   若要更严格的「先全部占位、再填结果」，得给 RequestPayload 加显式占位标记，
+         *   属于协议级改动，本批不做（见交接 #043 §九）。
+         */
+        private const val PRELOAD_SUBMIT_STAGGER_MS = 60L
+
+        /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
          *
          * 注意：TTS 回调已通过 onSynthesizeStart(sampleRate) 声明了音频格式，
@@ -438,9 +456,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         // 11-30：登记本批作用域——服务销毁时要能掐掉（见 [preloadScopes] / [destroy]）。
         preloadScopes.add(scope)
-        val segJobs = segments.map { seg ->
+        val segJobs = segments.mapIndexed { order, seg ->
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             scope.async {
+                // 11-30 13:5x：按段号错开提交，让请求卡按 1,2,3,4,5 的顺序先出现
+                //（用户诉求「先占位出卡，等结果就行」）。错开只影响提交先后，
+                // 各路随后仍并发跑，产能不变。
+                if (order > 0) delay(order * PRELOAD_SUBMIT_STAGGER_MS)
                 gate.withPermit {
                     // ===== 无尽备货（11-29 晚，替代方案 A 的「播放即全停」）=====
                     //
