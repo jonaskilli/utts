@@ -389,6 +389,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         subIndex: Int = 0,
         onCached: ((PreparedParaIndex.Entry) -> Unit)? = null,
     ): Boolean {
+        // ===== 12-01 00:1x：播放优先门——有播放笔在等这个插件门，本轮就让路 =====
+        // 只看「段与段之间」这一个安全点：在飞请求绝不打断（WS 插件中途抢占会撞出
+        // 「请等待当前请求完成」，见 withPluginGate 的 300ms 锁内收尾注释）。
+        // 返回 false = 让路语义（不计失败、不推进游标、外层退避重试），与既有 -8 一致。
+        if (isPlaybackWaitingFor(segment.tts)) {
+            logger.info { "preload yields for playback (播放优先门): ${segment.text.take(20)}" }
+            return false
+        }
         val key = cacheKeyOf(segment, params)
         logCacheKey("preWrite", key, segment.text, segment.tts)
         if (SynthesizedAudioCache.get(key) != null) {
@@ -530,7 +538,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 回退：还原本块为 11-29 19:1x 版本（git 历史），见
                     // [playbackPeriodGate] 注释。
                     if (mutex.isLocked) {
-                        playbackPeriodGate.withPermit { preloadOne(seg, params, subIndex, onCached) }
+                        // 12-01：PLAYBACK_PERIOD_LANES=0 ⇒ 方案 A（播放期不备货）。
+                        // 直接判本轮不备（false=没备上，与「让路」同待遇：不计失败、不推进游标），
+                        // 绝不给 Semaphore 传 0——那会永久阻塞而不是「全停」。
+                        if (PLAYBACK_PERIOD_LANES <= 0) {
+                            false
+                        } else {
+                            playbackPeriodGate.withPermit { preloadOne(seg, params, subIndex, onCached) }
+                        }
                     } else {
                         preloadOne(seg, params, subIndex, onCached)
                     }
@@ -577,6 +592,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         block: suspend () -> T,
     ): T {
         val gate = gateFor(request) ?: return block()
+        // 12-01：播放笔在**排队之前**登记，预热笔据此在段间让路（见 playbackGateWaiters）
+        val isPreloadReq = request.isPreload
+        val pluginId = (request.config.source as? PluginTtsSource)?.pluginId ?: ""
+        if (!isPreloadReq) notePlaybackWaiting(pluginId, +1)
+        try {
         return gate.withLock {
             try {
                 block()
@@ -598,6 +618,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 delay(300)
             }
         }
+        } finally { if (!isPreloadReq) notePlaybackWaiting(pluginId, -1) }
     }
 
     private suspend fun requestInternal(
@@ -1134,7 +1155,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 子句全齐才发布整段索引组；缺一句就整组不发布（播放侧自然回退慢路径）
         fun publishPreparedGroup() {
             val first = list.firstOrNull() ?: return
-            if (paraHash.isBlank() || isPreload) return
+            // ===== 12-01 00:1x：撤掉 `|| isPreload`（复核 reviewer-index 疑点，实锤）=====
+            // 原来这里对**任何** isPreload 一律 return ⇒ 单段 `preload_only` 预热
+            // 永远写不进索引（批量预热走 preloadSegments 另一条路、不受影响），
+            // 于是「预热备好的段」在播放侧查不到组、快速路径空转，命中率虚低。
+            // 发布本身是安全的：条目由 onCached 逐句收集，`snapshot.size != list.size`
+            // 保证只发布**子句齐全**的整段组，且 replaceGroup 还会再校验 textHash。
+            if (paraHash.isBlank()) return
             val snapshot = synchronized(producedEntries) { producedEntries.toMap() }
             if (snapshot.size != list.size) return
             runCatching {
@@ -1520,6 +1547,42 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      */
     private val pluginGates = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
 
+    /**
+     * ===== 12-01 00:1x：播放优先门（治 21:34 场「播放段排在预热后面等 35 秒」）=====
+     *
+     * ## 现场（为什么必须做）
+     * 21:34 场：播放段 11 提交后等了 **35 秒** 才开合成。`playbackPeriodGate` 只限制
+     * 「**开跑**的预热路数」，**管不到已经排进 [pluginGates] 的预热笔**——qianwen 这类
+     * WS 单实例插件，3 路预热在门里串行，每笔最坏 30s（requestTimeout），播放后到
+     * 只能排到队尾。所以《无尽备货模型》§六·3 写的「最坏 ≈2×单段时长」被现场证伪，
+     * 真实上限是「队列里每笔预热各自超时之和」。
+     *
+     * ## 做法（只有让预热**在段与段之间**让出，绝不打断在飞请求）
+     * 播放笔在**排队等门之前**把本插件计数 +1（离队后 -1）。预热笔在**每段开跑之前**
+     * 看一次：若该插件有播放在等门 ⇒ 本轮不备这一段，直接按「让路」返回 false。
+     * 让路是既有语义（不计失败、不推进游标、外层会带退避重试），所以安全。
+     *
+     * ⚠️ 刻意**不**做的事：不让播放笔去 `await` 预热的完成（那会与「预热在门外等
+     * 播放持有的合成锁」形成环 ⇒ 死锁）；也不在预热请求**执行中途**抢门
+     * （WS 插件在 invoke 返回后仍由 JS 异步填充，中途抢占会撞出
+     * 「请等待当前请求完成」—— 11-16 的 300ms 锁内收尾就是为这个加的）。
+     */
+    private val playbackGateWaiters =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
+    private fun notePlaybackWaiting(pluginId: String, delta: Int) {
+        if (pluginId.isBlank()) return
+        val c = playbackGateWaiters.getOrPut(pluginId) { java.util.concurrent.atomic.AtomicInteger() }
+        if (delta > 0) c.incrementAndGet() else c.decrementAndGet()
+    }
+
+    /** 该插件当前有没有播放笔在等门（预热据此让路）。 */
+    private fun isPlaybackWaitingFor(config: TtsConfiguration): Boolean {
+        val src = config.source as? PluginTtsSource ?: return false
+        if (src.pluginId.isBlank()) return false
+        return (playbackGateWaiters[src.pluginId]?.get() ?: 0) > 0
+    }
+
     /** 取本插件对应的全局锁；非插件源（本机 TTS 等）返回 null = 不加锁。 */
     private fun gateFor(request: RequestPayload): Mutex? {
         val src = request.config.source as? PluginTtsSource ?: return null
@@ -1540,10 +1603,24 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 播放期只放行本信号灯许可数的预热跟随供给（1 路 ≈ 1.26× 消耗，
      * 缓冲缓慢正向积累，带宽占用压到最小）。
      *
-     * 回退：装机若播放 P50 劣化，把本值改 0 不可行（Semaphore(0) 会死锁）——
-     * 回退方式是还原 [preloadSegments] 的等待块（git 历史 11-29 19:1x 版本）。
+     * ===== 12-01 00:1x：《无尽备货模型》§三·改1 承诺的**回退开关此前根本不存在** =====
+     *
+     * 文档写「装机若播放 P50 再劣化，`PLAYBACK_PERIOD_LANES` 调回 0 = 回到方案 A，
+     * 不删机制」，但代码里只有硬编码 `Semaphore(1)`、没有这个常量（复核 12-01 实锤）。
+     * 现在补上真开关，语义与文档一致：
+     *   · `1`（默认）= 播放期放行 1 路预热跟随供给；
+     *   · `0`         = 方案 A，播放期**完全不备货**（段直接判定本轮不备，不占门、不排队）；
+     *   · `≥2`        = 放宽到 N 路（带宽账变差时才会用到，留作现场微调）。
+     * 注意 `Semaphore(0)` 会永久阻塞、不是「全停」——所以 0 必须在上层短路掉，
+     * 不能直接把 0 交给信号灯（这正是原注释里说「改 0 不可行」的原因）。
      */
-    private val playbackPeriodGate = Semaphore(1)
+    /**
+     * 播放期预热保底路数（《无尽备货模型》改1 的可回退开关）。
+     * 0 = 方案 A（播放期不备货）；1 = 默认（1 路跟随供给）；≥2 = 放宽。
+     */
+    private val PLAYBACK_PERIOD_LANES = 1
+
+    private val playbackPeriodGate = Semaphore(PLAYBACK_PERIOD_LANES.coerceAtLeast(1))
 
     /**
      * 「当前有没有合成在跑」。
