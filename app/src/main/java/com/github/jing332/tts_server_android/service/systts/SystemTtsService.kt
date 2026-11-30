@@ -1458,7 +1458,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // （单参版本不存在 ⇒ CI 报 No value passed for parameter 'p1'/'p2'）。
             // 且必须按 callback.maxBufferSize 切片：框架对单次写入有上限，
             // 整块塞进去会被截断/拒收（writeToCallBack 也是这么切片的，见该函数）。
-            val maxBuf = callback.maxBufferSize.coerceAtLeast(4096)
+            // 以框架给的上限为准（复核指出：coerceAtLeast(4096) 在 maxBufferSize 更小的
+            // 实现上反而会超限写入）。只有拿到非正值时才退回一个保守默认值。
+            val declared = callback.maxBufferSize
+            val maxBuf = if (declared > 0) declared else 4096
             for (buf in chunks) {
                 var off = 0
                 while (off < buf.size) {

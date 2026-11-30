@@ -1,181 +1,160 @@
 package com.github.jing332.tts.synthesizer
 
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * ===== 11-30 19:2x（用户 16:34 场报「播放卡 13 秒」「换声后旧缓存不回退」）=====
- * 预合成结果索引：**同书同章同段** 的每个子段用哪把声音、缓存键是什么。
+ * 11-30（本版）：书/章/段 → **整段一次性发布**的子句缓存组。
  *
- * ## 为什么必须要有它
- * 播放请求到达 UTTS 后，必须先跑朗读规则（AI）拿到音色，才能算出缓存键、再去查缓存。
- * 而规则处理在 JS 宿主里是**串行**的：一条预热触发的姓名分析（真机 16:43:52.463 开始、
- * 9.6 秒）会把播放段的规则处理堵在队列里 —— 实测播放段 88：16:43:52.9 进服务、
- * 16:44:03.9 才轮到规则/合成，**11 秒**；而它的音频其实早在 16:43:21 就预热好了。
+ * 只做加速，不承担正确性：任何一环不满足（组不完整、原段落哈希不符、缓存文件缺失）
+ * 播放侧一律回退原来的「规则 → 合成 → 缓存」慢路径，绝不猜。
  *
- * 有了本索引，播放时**先查索引**：命中且缓存文件都在 ⇒ 直接按索引里的缓存键把 PCM
- * 吐给回调，**完全跳过规则与 AI**。这既不改任何分析结果（索引里存的就是当时分析出的
- * 音色），又消掉了「已备好却还要排队等分析」的停顿。
+ * ## 为什么「新一代替换」而不是「新一代开始就作废旧组」（刻意选择，别改回去）
+ * 曾考虑在每批预热开跑时先作废该段的旧组，以防「新组不完整 ⇒ 旧组仍命中」。
+ * 但预热批次被取消/让路是常态（16:34 场 163 次），一旦作废就等于把本来可用的
+ * 旧组永久打没，播放立刻退回慢路径——正好弄坏本功能要治的病。
+ * 现在：旧组保留到新组**完整**发布为止；命中只用「子句齐全 + 原段落哈希一致」的组。
+ * 未开「实时更新音频」时用户要的就是旧声音继续播，命中旧组与之一致；
+ * 开着该开关时 U阅 不传 prefer_prepared_audio，根本走不到这条快路径。
  *
- * ## 顺带解决的换声问题
- * 索引里记的是「当时那把声音」。未开「实时更新音频」时，换旁白后播放旧段会按索引
- * 命中旧声缓存、直接播旧声（U阅 侧 4a4edb13「回退旧音色缓存」在批量预热段上一直
- * 找不到文件，就是因为批量预热只写本 App 的 synth-cache、U阅 没有 .wav）。
- *
- * ## 存储
- * 与 synth-cache 同目录的 `prepared-index.jsonl`，一行一条：
- * `{"b":书名,"c":章名,"p":段号,"i":子段序,"sr":采样率,"k":缓存键}`
- * 只追加；超过 [MAX_LINES] 行时整体重写为「按 key 去重后的最新状态」。
- * 索引只是加速数据：文件坏了/键失效一律退回正常慢路径，绝不因此出错。
+ * ⚠️ 措辞如实：这里**不是**事务性存储。追加写在进程被杀时可能留下半行，读取端
+ * 解析失败即跳过该行；压缩重写走临时文件 + rename，避免写一半把整份索引截断。
+ * 索引丢了只损失加速，不影响出声。
  */
 object PreparedParaIndex {
     private const val TAG = "PreparedParaIndex"
     private const val FILE_NAME = "prepared-index.jsonl"
     private const val MAX_LINES = 20000
 
-    /** 一条子段的缓存信息。 */
-    data class Entry(
-        val cacheKey: String,
-        val sampleRate: Int,
-        val subIndex: Int,
-        val textHash: String,
-    )
+    data class Entry(val cacheKey: String, val sampleRate: Int, val subIndex: Int, val textHash: String)
+    private data class Group(val textHash: String, val entries: List<Entry>)
 
-    /** 原始段落文本哈希（trim 后 MD5）：正文改过 / 同名书章时不能拿旧音频糊弄。 */
-    fun textHash(text: String): String {
-        if (text.isBlank()) return ""
-        val digest = java.security.MessageDigest.getInstance("MD5")
-            .digest(text.trim().toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append(String.format("%02x", b))
-        return sb.toString()
-    }
-
-    private val map = ConcurrentHashMap<String, MutableList<Entry>>()
+    private val groups = ConcurrentHashMap<String, Group>()
+    private val lock = Any()
     private var dir: File? = null
     private var loaded = false
     private var lines = 0
-    private val lock = Any()
 
     private fun keyOf(book: String, chapter: String, para: Int) = "$book\u0000$chapter\u0000$para"
 
-    /** 由 [SynthesizedAudioCache.init] 调（同一目录）。 */
+    fun textHash(text: String): String {
+        if (text.isBlank()) return ""
+        val digest = MessageDigest.getInstance("MD5").digest(text.trim().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     fun init(cacheDir: File?) {
         if (cacheDir == null) return
         synchronized(lock) {
             dir = cacheDir
             loaded = false
-            map.clear()
+            groups.clear()
             lines = 0
         }
     }
 
-    private fun ensureLoaded() {
+    private fun ensureLoadedLocked() {
         if (loaded || dir == null) return
-        synchronized(lock) {
-            if (loaded || dir == null) return
-            loaded = true
-            val f = File(dir, FILE_NAME)
-            if (!f.exists()) return
-            runCatching {
-                f.forEachLine { line ->
-                    if (line.isBlank()) return@forEachLine
-                    runCatching {
-                        val o = JSONObject(line)
-                        val k = keyOf(o.getString("b"), o.getString("c"), o.getInt("p"))
-                        val e = Entry(
-                            o.getString("k"), o.optInt("sr", 24000), o.getInt("i"),
-                            o.optString("h", ""),
-                        )
-                        map.getOrPut(k) { ArrayList() }.also { list ->
-                            list.removeAll { it.subIndex == e.subIndex }
-                            list.add(e)
+        loaded = true
+        val file = File(dir, FILE_NAME)
+        if (!file.exists()) return
+        runCatching {
+            file.forEachLine { line ->
+                if (line.isBlank()) return@forEachLine
+                runCatching {
+                    val o = JSONObject(line)
+                    val b = o.getString("b")
+                    val c = o.getString("c")
+                    val p = o.getInt("p")
+                    val hash = o.getString("h")
+                    val arr = o.getJSONArray("entries")
+                    val entries = buildList {
+                        for (i in 0 until arr.length()) {
+                            val e = arr.getJSONObject(i)
+                            add(Entry(e.getString("k"), e.getInt("sr"), e.getInt("i"), hash))
                         }
-                        lines++
+                    }.sortedBy(Entry::subIndex)
+                    if (entries.isNotEmpty() && entries.indices.all { entries[it].subIndex == it }) {
+                        groups[keyOf(b, c, p)] = Group(hash, entries.toList())
                     }
+                    lines++
                 }
-            }.onFailure { Log.w(TAG, "load failed: $it") }
-            map.values.forEach { it.sortBy(Entry::subIndex) }
-        }
-    }
-
-    /** 记录一个子段的成品。失败静默——索引只是加速数据。 */
-    fun record(
-        book: String, chapter: String, paraIndex: Int,
-        subIndex: Int, cacheKey: String, sampleRate: Int, textHash: String = "",
-    ) {
-        if (book.isBlank() && chapter.isBlank()) return
-        if (paraIndex < 0 || cacheKey.isBlank()) return
-        initIfNeeded()
-        if (dir == null) return
-        ensureLoaded()
-        val k = keyOf(book, chapter, paraIndex)
-        synchronized(lock) {
-            val list = map.getOrPut(k) { ArrayList() }
-            list.removeAll { it.subIndex == subIndex }
-            list.add(Entry(cacheKey, sampleRate, subIndex, textHash))
-            list.sortBy(Entry::subIndex)
-            lines++
-            runCatching {
-                File(dir, FILE_NAME).appendText(
-                    JSONObject()
-                        .put("b", book).put("c", chapter).put("p", paraIndex)
-                        .put("i", subIndex).put("sr", sampleRate).put("k", cacheKey)
-                        .put("h", textHash).toString() + "\n"
-                )
             }
-            if (lines > MAX_LINES) compactLocked()
+        }.onFailure { Log.w(TAG, "load failed: $it") }
+    }
+
+    /** Publish a whole paragraph generation at once. Incomplete groups are rejected, never merged. */
+    fun replaceGroup(book: String, chapter: String, paraIndex: Int, textHash: String, entries: List<Entry>) {
+        if ((book.isBlank() && chapter.isBlank()) || paraIndex < 0 || textHash.isBlank()) return
+        val sorted = entries.sortedBy(Entry::subIndex)
+        if (sorted.isEmpty() || sorted.indices.any { sorted[it].subIndex != it } || sorted.any { it.textHash != textHash }) return
+        synchronized(lock) {
+            val cacheDir = dir ?: SynthesizedAudioCache.cacheDirOrNull()?.also { dir = it } ?: return
+            ensureLoadedLocked()
+            val row = runCatching {
+                val arr = JSONArray()
+                sorted.forEach { e ->
+                    arr.put(JSONObject().put("k", e.cacheKey).put("sr", e.sampleRate).put("i", e.subIndex))
+                }
+                JSONObject().put("b", book).put("c", chapter).put("p", paraIndex)
+                    .put("h", textHash).put("entries", arr).toString()
+            }.getOrNull() ?: return
+            runCatching { File(cacheDir, FILE_NAME).appendText(row + "\n") }
+                .onFailure { Log.w(TAG, "append failed: $it") }
+                .onSuccess {
+                    groups[keyOf(book, chapter, paraIndex)] = Group(textHash, sorted.toList())
+                    lines++
+                    if (lines > MAX_LINES) compactLocked()
+                }
         }
     }
 
-    /** 查某段全部子段（按 subIndex 升序）。textHash 非空时只认哈希一致的条目。 */
-    fun lookup(book: String, chapter: String, paraIndex: Int, textHash: String = ""): List<Entry> {
-        if (book.isBlank() && chapter.isBlank()) return emptyList()
-        initIfNeeded()
-        if (dir == null) return emptyList()
-        ensureLoaded()
-        val all = map[keyOf(book, chapter, paraIndex)]?.toList() ?: return emptyList()
-        if (textHash.isEmpty()) return all
-        return all.filter { it.textHash.isEmpty() || it.textHash == textHash }
+    fun lookup(book: String, chapter: String, paraIndex: Int, textHash: String): List<Entry> {
+        if ((book.isBlank() && chapter.isBlank()) || textHash.isBlank()) return emptyList()
+        synchronized(lock) {
+            if (dir == null) dir = SynthesizedAudioCache.cacheDirOrNull()
+            if (dir == null) return emptyList()
+            ensureLoadedLocked()
+            val group = groups[keyOf(book, chapter, paraIndex)] ?: return emptyList()
+            return if (group.textHash == textHash) group.entries.toList() else emptyList()
+        }
     }
 
-    /** U阅 清空音频时同步清索引（缓存没了，索引留着只会白查）。 */
     fun clear() {
         synchronized(lock) {
-            map.clear()
+            groups.clear()
             lines = 0
             loaded = true
             runCatching { dir?.let { File(it, FILE_NAME).delete() } }
         }
     }
 
-    private fun initIfNeeded() {
-        if (dir == null) {
-            SynthesizedAudioCache.cacheDirOrNull()?.let { init(it) }
-        }
-    }
-
     private fun compactLocked() {
         runCatching {
-            val f = File(dir, FILE_NAME)
-            val sb = StringBuilder()
-            map.forEach { (key, list) ->
+            val out = StringBuilder()
+            groups.forEach { (key, group) ->
                 val parts = key.split('\u0000')
-                val b = parts.getOrElse(0) { "" }
-                val c = parts.getOrElse(1) { "" }
-                val p = parts.getOrNull(2)?.toIntOrNull() ?: return@forEach
-                list.forEach { e ->
-                    sb.append(
-                        JSONObject().put("b", b).put("c", c).put("p", p)
-                            .put("i", e.subIndex).put("sr", e.sampleRate).put("k", e.cacheKey)
-                            .put("h", e.textHash).toString()
-                    ).append('\n')
+                if (parts.size != 3) return@forEach
+                val arr = JSONArray()
+                group.entries.forEach { e ->
+                    arr.put(JSONObject().put("k", e.cacheKey).put("sr", e.sampleRate).put("i", e.subIndex))
                 }
+                out.append(JSONObject().put("b", parts[0]).put("c", parts[1]).put("p", parts[2].toInt())
+                    .put("h", group.textHash).put("entries", arr).toString()).append('\n')
             }
-            f.writeText(sb.toString())
-            lines = sb.lines().count { it.isNotBlank() }
+            val target = File(dir, FILE_NAME)
+            val tmp = File(dir, "$FILE_NAME.tmp")
+            tmp.writeText(out.toString())
+            // 先写临时文件再 rename：中途被杀最多丢这次的压缩结果，不会截断成空/半份索引
+            if (!tmp.renameTo(target)) {
+                target.writeText(out.toString())
+                tmp.delete()
+            }
+            lines = groups.size
         }.onFailure { Log.w(TAG, "compact failed: $it") }
     }
 }

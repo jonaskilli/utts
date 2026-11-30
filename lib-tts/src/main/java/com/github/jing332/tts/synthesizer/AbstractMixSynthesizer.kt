@@ -387,17 +387,29 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         params: SystemParams,
         // 11-30 19:2x：本段在本请求内的子段序（见 PreparedParaIndex）
         subIndex: Int = 0,
+        onCached: ((PreparedParaIndex.Entry) -> Unit)? = null,
     ): Boolean {
         val key = cacheKeyOf(segment, params)
         logCacheKey("preWrite", key, segment.text, segment.tts)
-        if (SynthesizedAudioCache.get(key) != null) return true
+        if (SynthesizedAudioCache.get(key) != null) {
+            onCached?.invoke(
+                PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
+            )
+            return true
+        }
 
         // 11-30 13:0x：同 key 已在写 ⇒ 不再合成第二份，等它写完直接算成功。
         val mine = CompletableDeferred<Unit>()
         val running = inflightCacheWrites.putIfAbsent(key, mine)
         if (running != null) {
             runCatching { withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { running.await() } }
-            return SynthesizedAudioCache.get(key) != null
+            if (SynthesizedAudioCache.get(key) != null) {
+                onCached?.invoke(
+                    PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
+                )
+                return true
+            }
+            return false
         }
 
         val sink = CollectSink()
@@ -422,6 +434,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 11-30 19:2x：预合成索引要的子段序/段落哈希
                     paraSubIndex = subIndex,
                     paraTextHash = segment.paraTextHash,
+                    onSegmentCached = onCached,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -432,14 +445,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
             val pcm = sink.toByteArrayOrNull() ?: return false
             SynthesizedAudioCache.put(key, pcm)
-            // 11-30 19:2x：记进「预合成结果索引」——播放到达时先查它，命中就跳过规则/AI
-            // 直接吐缓存音频（治「已备好却还要排队等分析」的 11 秒停顿）。失败静默。
-            runCatching {
-                PreparedParaIndex.record(
-                    segment.bookName, segment.chapterTitle, segment.paraIndex,
-                    subIndex, key, maxSampleRate, segment.paraTextHash,
-                )
-            }
+            onCached?.invoke(
+                PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
+            )
             true
         } finally {
             // 11-30 13:0x：摘登记必须无条件执行（成功/失败/取消/提前 return 都要走），
@@ -479,13 +487,24 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         // 11-30：登记本批作用域——服务销毁时要能掐掉（见 [preloadScopes] / [destroy]）。
         preloadScopes.add(scope)
-        // 11-30 19:2x：预合成索引的「子段序」按**段内**计（同一 U阅 段的旁白/对话 0,1…）。
-        // 批量预热一次可能带 3 段（3 个 paraIndex），不能用批内下标当子段序。
-        val subIndexByPara = HashMap<Int, Int>()
+        // ===== 11-30 20:3x（复核修正）：索引按「整段一整组」发布 =====
+        // 子段序与每段应有子句数在并发启动前定死；收集成功子句，全部到齐才发新组。
+        // 缺一句就整组不发布 ⇒ 播放侧查不到组 ⇒ 回退慢路径，宁慢不串。
+        val indexByPara = HashMap<Int, Int>()
+        val expectedByPara = segments.groupingBy { it.paraIndex }.eachCount()
+        val hashesByPara = segments.groupBy { it.paraIndex }
+            .mapValues { (_, group) -> group.first().paraTextHash }
+        val successfulByPara = java.util.concurrent.ConcurrentHashMap<Int, MutableList<PreparedParaIndex.Entry>>()
         val segJobs = segments.mapIndexed { order, seg ->
-            // 子段序必须在**并发之前**算好（在 async 里算会乱序/竞态）
-            val subIndex = subIndexByPara.getOrDefault(seg.paraIndex, 0)
-            subIndexByPara[seg.paraIndex] = subIndex + 1
+            val subIndex = indexByPara.getOrDefault(seg.paraIndex, 0)
+            indexByPara[seg.paraIndex] = subIndex + 1
+            val onCached: (PreparedParaIndex.Entry) -> Unit = { entry ->
+                successfulByPara.getOrPut(seg.paraIndex) {
+                    java.util.Collections.synchronizedList(
+                        ArrayList<PreparedParaIndex.Entry>()
+                    )
+                }.add(entry)
+            }
             // async 而不是 launch：要拿每段的布尔结果（成功=已写缓存）。
             scope.async {
                 // 11-30 13:5x：按段号错开提交，让请求卡按 1,2,3,4,5 的顺序先出现
@@ -511,9 +530,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 回退：还原本块为 11-29 19:1x 版本（git 历史），见
                     // [playbackPeriodGate] 注释。
                     if (mutex.isLocked) {
-                        playbackPeriodGate.withPermit { preloadOne(seg, params, subIndex) }
+                        playbackPeriodGate.withPermit { preloadOne(seg, params, subIndex, onCached) }
                     } else {
-                        preloadOne(seg, params, subIndex)
+                        preloadOne(seg, params, subIndex, onCached)
                     }
                 }
             }
@@ -525,6 +544,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         }
         // 11-30：正常收尾即摘登记（防表只涨不落）。destroy 时若已 cancel，这里照旧摘。
         preloadScopes.remove(scope)
+        // 11-30 20:3x：整段子句全部成功才发布索引组（任一句缺失则整组不发布）
+        successfulByPara.forEach { (para, collected) ->
+            val expected = expectedByPara[para] ?: return@forEach
+            val hash = hashesByPara[para] ?: return@forEach
+            val snapshot = synchronized(collected) { collected.toList() }
+            if (snapshot.size != expected) return@forEach
+            val first = segments.firstOrNull { it.paraIndex == para } ?: return@forEach
+            runCatching {
+                PreparedParaIndex.replaceGroup(
+                    first.bookName, first.chapterTitle, para, hash,
+                    snapshot.sortedBy { it.subIndex },
+                )
+            }
+        }
         return ok
     }
 
@@ -739,6 +772,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         paraSubIndex: Int = 0,
         // 11-30 19:2x：原始段落文本哈希（预合成索引的一致性校验，见 TextSegment.paraTextHash）
         paraTextHash: String = "",
+        // 11-30 20:3x：本笔成品写出缓存后回调（供调用方凑齐整段后发布索引组）
+        onSegmentCached: ((PreparedParaIndex.Entry) -> Unit)? = null,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag, bookName, chapterTitle,
@@ -1034,13 +1069,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 流处理成功才落缓存（失败/超时已 needRetry，不 put 半截数据）
             if (!needRetry && playKey != null && collectBuf != null && collectBuf.size() > 0) {
                 SynthesizedAudioCache.put(playKey, collectBuf.toByteArray())
-                // 11-30 19:2x：播放路径的成品同样入索引（重听/换声回退都能直接命中）
-                runCatching {
-                    PreparedParaIndex.record(
-                        request.bookName, request.chapterTitle, request.paraIndex,
-                        request.paraSubIndex, playKey, maxSampleRate, request.paraTextHash,
+                // 11-30 20:3x：本笔成品交给**调用方**，由它凑齐整段子句后一次性发布索引组。
+                // 不在这里直接写索引：单笔只知道自己是第几个子句，不知道整段共几个，
+                // 逐笔写会让「旧组残尾 + 新组前半」拼成错播（复核揪出的高风险）。
+                onSegmentCached?.invoke(
+                    PreparedParaIndex.Entry(
+                        playKey, maxSampleRate, request.paraSubIndex, request.paraTextHash,
                     )
-                }
+                )
             }
         }
         // 锁已释放，此处重试不会自锁
@@ -1075,6 +1111,22 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         logger.info { "produceSegments: concurrency=$concurrency, segments=${list.size}" }
         // 11-30 19:2x：原始段落文本哈希（params.text 是本请求的整段原文）
         val paraHash = PreparedParaIndex.textHash(params.text)
+        // 11-30 20:3x：播放路径同一段落的子句成品，全部到齐才发布索引组
+        val producedEntries = java.util.Collections.synchronizedMap(HashMap<Int, PreparedParaIndex.Entry>())
+        val onCached: (PreparedParaIndex.Entry) -> Unit = { e -> producedEntries[e.subIndex] = e }
+        // 子句全齐才发布整段索引组；缺一句就整组不发布（播放侧自然回退慢路径）
+        fun publishPreparedGroup() {
+            val first = list.firstOrNull() ?: return
+            if (paraHash.isBlank() || isPreload) return
+            val snapshot = synchronized(producedEntries) { producedEntries.toMap() }
+            if (snapshot.size != list.size) return
+            runCatching {
+                PreparedParaIndex.replaceGroup(
+                    first.bookName, first.chapterTitle, first.paraIndex, paraHash,
+                    snapshot.values.sortedBy { it.subIndex },
+                )
+            }
+        }
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
         if (concurrency <= 1 || list.size <= 1) {
             val sink = ChannelSink(channel)
@@ -1090,9 +1142,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     isPreload = isPreload,
                     paraSubIndex = index,
                     paraTextHash = paraHash,
+                    onSegmentCached = onCached,
                 )
                 insertSegmentPause(channel, index, list.size)
             }
+            publishPreparedGroup()
             return
         }
 
@@ -1156,6 +1210,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                             segmentKey = index,
                             paraSubIndex = index,
                             paraTextHash = paraHash,
+                            onSegmentCached = onCached,
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -1219,6 +1274,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 正常路径下回填循环已把每段 flush 过一遍，这里只剩取消/异常时的残尾。
             eventGate.flushAll()
         }
+        publishPreparedGroup()
     }
 
     private suspend fun insertSegmentPause(
