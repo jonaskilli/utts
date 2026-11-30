@@ -189,6 +189,19 @@ private val MetaColorSentinel = Color(0xFFFF00FF)       // 获取成功前缀 �
 private const val SYSTEM_ROW_BOOK_RANK = Int.MAX_VALUE / 2
 
 /**
+ * 11-30（需求 2）：同段重复合成的**合并时间窗**（秒）。
+ *
+ * 同一段（同书+同章+同段号+同音色+同正文）在窗内被重复提交，日志页合并成一张卡；
+ * 超出窗视为**另一次操作**（例：一小时后回头重听这一段），各留各的卡——
+ * 合并它等于抹掉真实历史，用户之后要查「这段什么时候又被合成过」就查不到了。
+ *
+ * 取 300 秒的依据：重提/重试链的最长跨度都在窗内——看门狗 180 秒、
+ * 批预算 120 秒、单笔合成超时 350 秒上限；而真机实测同一段的三次提交间隔
+ * 为 3~9 秒（system_tts.log 11:37:39/42/48）。
+ */
+private const val SAME_SEG_MERGE_WINDOW_SEC = 300
+
+/**
  * 11-13 取消标记（灰丸档，用户选定）：服务端在一次合成被跳段/停止打断时，
  * 往该请求行下发一条以此开头的子行。与失败明确区分——取消是用户主动操作，
  * 标灰不标红。用方头括号包裹避免与正文撞词。
@@ -373,6 +386,20 @@ internal class LogGroups(
              * 永远等不到结局，一律如实显示「请求中」；成功/失败/取消行到达后随归组自动换丸。
              */
             val pending: Boolean = false,
+            /**
+             * 11-30（用户实报「显示三张成功我还以为都成功了还显示3次」）：
+             * 本卡代表**同一段合成过几次**（合并后的笔数；1 = 没合并）。
+             *
+             * 背景：同一段被重复提交时，此前一笔一张卡 ⇒ 三张「成功」；
+             * 现在合并成一张，状态取最后一次结果，笔数用**灰字「合成 N 次」**交代
+             * （见 build 里的合并段、以及组头 FlowRow 里的渲染）。
+             *
+             * ⚠️ 与 [retryCount] 不是一回事：
+             *   · retryCount = 同一次请求内部引擎重试了几轮（「重试N」丸）；
+             *   · dupCount   = 这段被**重复提交**了几笔（多张卡合并而来）。
+             * 两者可以同时出现（重提 + 每笔内部又重试过）。
+             */
+            val dupCount: Int = 1,
         ) : Item()
     }
 
@@ -1156,6 +1183,90 @@ internal class LogGroups(
                 }
             }
 
+            // ===== 11-30（用户实报「显示三张成功我还以为都成功了还显示3次」）：同段重复合成合并 =====
+            //
+            // ## 现象与用户诉求
+            // U阅 对同一段会重复提交（重提 / 重试链 / 播放与预热双跑）。日志页此前一笔一张卡：
+            // 真机 system_tts.log 11:37:39、11:37:42、11:37:48 三段「第11章 段101」各出一张
+            // 「获取成功」卡，用户读成「三个不同的成功结果」，实际是**同一段做了三次**。
+            // 诉求：同一段只留一张卡，状态取最后一次结果，另用灰字交代「其实做了 N 次」。
+            //
+            // ## 合并键（每项都必要，别删）
+            //   书 + 章 + 段号 +（configId, roleName）+ 正文
+            //   · 段号：唯一的段落定位依据。段号 <0（旧日志 / 第三方没带）一律不合并；
+            //   · configId/roleName：**换过音色的不算重复**（用户口径），各留各的卡；
+            //   · 正文：同一段会被拆成「旁白 + 对话」两笔（produceSegments 并发 2），
+            //     段号相同但正文与音色都不同；若只按段号合并会把两半正文吞掉一半
+            //     ——那正是 11-14/11-16 用户反复实报的「二合一」事故，反向重犯不得。
+            //
+            // ## 只合并**两边都已收口**的卡
+            // 前一张若还挂着「请求中」，此时把它丢掉，它随后到达的成功行就失去归组、
+            // 落成一条无主「获取成功」裸行（11-16 用户实报「日志末尾出现两个单独的
+            // 获取成功卡片」）。所以在途那一笔先单独显示，等它出结果后下次 build 自然合并。
+            //
+            // ## 时间窗 [SAME_SEG_MERGE_WINDOW_SEC]
+            // 只合并 5 分钟内的重复。跨小时再听同一段是**另一次操作**，合并会抹掉真实历史；
+            // 而重提/重试链的跨度（看门狗 180s、批预算 120s）都落在这条窗内。
+            //
+            // ## 与既有语义的边界（改动前逐条核过）
+            //   · 缓存命中不出卡：命中路径根本不发事件，这里没有可合并的卡，不受影响；
+            //   · 让路不出卡：同上；
+            //   · 失败红行可见：若**最后一次**是失败，保留的正是那张失败卡（红行照旧）；
+            //     中间的失败被合并掉，由灰字「合成 N 次」交代过程；
+            //   · 段号排序（书→章→段）：合并只吃掉同键的重复卡，保留卡位置不变，
+            //     排序键不受影响。
+            val mergeDropped = ArrayList<Pair<List<Int>, Int>>()  // (被丢卡的全部条目下标, 保留卡在 raw 的下标)
+            val mergeDropTarget = HashMap<Int, Int>()             // 被丢卡 raw 下标 → 合并到的卡 raw 下标
+            val mergeHeadOf = HashMap<Int, Int>()                 // raw 下标 → 该卡 head 的 list 下标
+            if (raw.size > 1) {
+                val lastOfKey = HashMap<String, Int>()            // 合并键 → 上一次同类卡在 raw 的下标
+                val dupCountOf = IntArray(raw.size) { 1 }         // raw 下标 → 该卡累计的合成笔数
+                val dropRaw = BooleanArray(raw.size)
+                for (ri in raw.indices) {
+                    val g = raw[ri] as? Item.Group ?: continue
+                    mergeHeadOf[ri] = g.head
+                    val e = list[g.head]
+                    if (e.paraIndex < 0) continue
+                    if (e.bookName.isBlank() && e.chapterTitle.isBlank()) continue
+                    val text = requestTextOf(e)
+                    if (text.isEmpty()) continue
+                    val key = e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex +
+                        "\u0000" + e.configId + "\u0000" + e.roleName + "\u0000" + text
+                    val prev = lastOfKey.put(key, ri)
+                    if (prev == null) continue
+                    val prevG = raw[prev] as? Item.Group ?: continue
+                    // 被丢的那张必须已经收口（见上方注释），否则先各留各的
+                    val prevHasOutcome = prevG.absorbError >= 0 || failedHeads.contains(prevG.head) ||
+                        prevG.members.any { groupHasSuccessSub(list[it]) }
+                    if (!prevHasOutcome) continue
+                    if (!withinSeconds(list[prevG.head].time, e.time, SAME_SEG_MERGE_WINDOW_SEC)) continue
+                    dropRaw[prev] = true
+                    dupCountOf[ri] = dupCountOf[prev] + 1
+                    mergeDropTarget[prev] = ri
+                    mergeDropped.add(
+                        (listOf(prevG.head) + prevG.members +
+                            listOfNotNull(prevG.absorbError.takeIf { it >= 0 })) to ri
+                    )
+                }
+                if (dropRaw.any { it }) {
+                    val kept = ArrayList<Item>(raw.size)
+                    raw.forEachIndexed { idx, item ->
+                        if (dropRaw[idx]) return@forEachIndexed
+                        val g = item as? Item.Group
+                        if (g != null && dupCountOf[idx] > 1) {
+                            kept.add(
+                                Item.Group(
+                                    g.head, g.members, g.absorbError, g.retryCount,
+                                    g.pending, dupCountOf[idx]
+                                )
+                            )
+                        } else kept.add(item)
+                    }
+                    raw.clear()
+                    raw.addAll(kept)
+                }
+            }
+
             // ===== 11-15：「没有结局」的卡片如实挂一枚「请求中」 =====
             //
             // 用户定稿口径（第二轮原话）：「不想要被误标，你可以显示请求中，
@@ -1243,6 +1354,31 @@ internal class LogGroups(
                     else -> {}
                 }
                 finalItems.add(item)
+            }
+            // ===== 11-30：被合并掉的重复卡，其条目也指到保留卡所在的列表项 =====
+            //
+            // 不补这一步会有真 bug：`map` 初值是 -1，而 `listItemFor` 在 -1 时**退回
+            // 条目下标直用**（`else entryIndex`）——于是搜索/「回原位」/多选定位命中
+            // 被合并掉的那一笔时，会滚到一个风马牛不相及的位置。
+            // 合并链要**顺着 dropTarget 走到链尾**：A→B→C 的连锁合并里，A 的条目
+            // 最终应落到 C 那张卡上（B 自己也被丢了）。
+            if (mergeDropped.isNotEmpty()) {
+                fun resolveKeptRaw(start: Int): Int {
+                    var k = start
+                    var guard = 0
+                    while (true) {
+                        val nxt = mergeDropTarget[k] ?: return k
+                        k = nxt
+                        if (++guard > 64) return k
+                    }
+                }
+                mergeDropped.forEach { (droppedIdxs, keptRaw) ->
+                    val finalRaw = resolveKeptRaw(keptRaw)
+                    val keptHead = mergeHeadOf[finalRaw] ?: return@forEach
+                    val target = map[keptHead]
+                    if (target < 0) return@forEach
+                    droppedIdxs.forEach { map[it] = target }
+                }
             }
             // 吸顶信息：取本批日志里**最后一条**带书章的条目。
             //
@@ -2625,6 +2761,28 @@ internal fun LogScreen(
                                                         Color(if (darkTheme) 0xFFD9A93F else 0xFF8A5B00)
                                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                                 },
+                                                modifier = Modifier.padding(start = 8.dp)
+                                            )
+                                        }
+                                        // ===== 11-30（需求 2）：同段重复合成的次数交代 =====
+                                        //
+                                        // 合并后只剩一张卡，但「这段其实做了几次」是排障真实信息
+                                        // （用户原话「显示三张成功我还以为都成功了还显示3次」——
+                                        // 他要知道的正是「做了 3 次，但只有 1 个结果」）。
+                                        // 用**灰色小字**而不是丸：丸位只表达结果状态（成功/失败/请求中），
+                                        // 笔数是过程量，两者不能挤进同一个视觉层。
+                                        //
+                                        // ⚠️ 措辞用「合成 N 次」而不是「重试 N 次」：
+                                        // 「重试N」丸已有既定含义（同一次请求内部引擎重试了几轮），
+                                        // 两者会同时出现在一张卡上（重提 + 每笔内部又重试过），
+                                        // 同词不同义会读成同一个东西。
+                                        if (item.dupCount > 1) {
+                                            Text(
+                                                text = "合成 ${item.dupCount} 次",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontSize = LOG_AUX_SIZE,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    .copy(alpha = 0.75f),
                                                 modifier = Modifier.padding(start = 8.dp)
                                             )
                                         }
