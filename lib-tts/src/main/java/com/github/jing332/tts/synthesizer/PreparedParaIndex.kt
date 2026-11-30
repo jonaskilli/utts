@@ -149,12 +149,15 @@ object PreparedParaIndex {
             val target = File(dir, FILE_NAME)
             val tmp = File(dir, "$FILE_NAME.tmp")
             tmp.writeText(out.toString())
-            // 先写临时文件再 rename：中途被杀最多丢这次的压缩结果，不会截断成空/半份索引
-            if (!tmp.renameTo(target)) {
-                target.writeText(out.toString())
+            // 先写临时文件再 rename：中途被杀最多丢这次的压缩结果，不会截断成空/半份索引。
+            // rename 失败时**不**回退成直接覆写（那会在写一半时被截断）——
+            // 宁可这次不压缩、保留旧文件，下次再试；索引落后只会多写几行，不影响正确性。
+            if (tmp.renameTo(target)) {
+                lines = groups.size
+            } else {
+                Log.w(TAG, "compact skipped: rename failed, keep old index file")
                 tmp.delete()
             }
-            lines = groups.size
         }.onFailure { Log.w(TAG, "compact failed: $it") }
     }
 }

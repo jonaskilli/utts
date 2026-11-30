@@ -443,11 +443,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 return false
             }
 
+            // 11-30 21:0x（复核揪出双重登记）：成功登记只由 requestAndProcess 里的
+            // onSegmentCached 回调负责一次；这里**不能再 invoke**，否则同一子句收两遍，
+            // 组大小超过应有句数 ⇒ 整组永远发布不出去（首次预热成功即失效）。
             val pcm = sink.toByteArrayOrNull() ?: return false
             SynthesizedAudioCache.put(key, pcm)
-            onCached?.invoke(
-                PreparedParaIndex.Entry(key, maxSampleRate, subIndex, segment.paraTextHash)
-            )
             true
         } finally {
             // 11-30 13:0x：摘登记必须无条件执行（成功/失败/取消/提前 return 都要走），
@@ -912,6 +912,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 11-30 19:2x：重试链必须带子段序（索引按它拼回音频）
                     paraSubIndex = paraSubIndex,
                     paraTextHash = paraTextHash,
+                    // 11-30 21:0x：重试/备用链必须透传成品回调，否则该子句漏收 ⇒ 整组不发布
+                    onSegmentCached = onSegmentCached,
                     // 11-16：预热的失败链也不能在日志里冒成播放卡
                     isPreload = isPreload,
                     emitHitLog = emitHitLog,
@@ -955,6 +957,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     paraSubIndex = paraSubIndex,
                     paraTextHash = paraTextHash,
+                    onSegmentCached = onSegmentCached,
                     isPreload = isPreload,
                     emitHitLog = emitHitLog,
                     // 22:5x：同上——重试递归必须带闸门与段位，否则重试链事件
