@@ -434,6 +434,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 )
                 return true
             }
+            // ===== 12-01 22:4x（修④）：静默 return 补日志——12-01 场 2 笔「3.2s 全零批」
+            // 无从归因就是走了这条路径（同 key 在途、等 3s 没等到成品）。没这行就只能猜。
+            logger.debug {
+                "preload skip: 同 key 在途写未在 ${PRELOAD_REUSE_WAIT_MS}ms 内完成，本段不算备上：${segment.text.take(16)}"
+            }
             return false
         }
 
@@ -471,7 +476,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 11-30 21:0x（复核揪出双重登记）：成功登记只由 requestAndProcess 里的
             // onSegmentCached 回调负责一次；这里**不能再 invoke**，否则同一子句收两遍，
             // 组大小超过应有句数 ⇒ 整组永远发布不出去（首次预热成功即失效）。
-            val pcm = sink.toByteArrayOrNull() ?: return false
+            // 12-01 22:4x（修④）：全零之外的「静默 return false」补一行——
+            // requestAndProcess 成功返回但 CollectSink 没攒到任何字节（异常面之外的
+            // 空路径），不给日志就永远无法与「3.2s 全零批」这类现场对账。
+            val pcm = sink.toByteArrayOrNull() ?: run {
+                logger.debug {
+                    "preload skip: 合成返回但无音频字节（CollectSink 为空），本段不算备上：${segment.text.take(16)}"
+                }
+                return false
+            }
             // ===== 12-01 02:1x：全零音频（静音占位）绝不写缓存、也不算备好 =====
             //
             // ## 事故（12-01 00:42:09–00:43:01，「而且能在自己妻子身上一掷千金九千万」被整段吞掉）
@@ -708,42 +721,84 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         //   · 没有该行但段仍慢 ⇒ 时间耗在插件内部（jsPost/网络），门不背锅。
         // 与既有「播放等待合成锁」打点（synthesizeLane，≥500ms 才打）同一口径。
         val gateWaitStartedAt = SystemClock.elapsedRealtime()
-        // 12-01：播放笔在**排队之前**登记，预热笔据此在段间让路（见 playbackGateWaiters）
+        // ===== 12-01 22:4x（修②·插件门硬超时）：堵门最长 20 秒，宁可放弃不陪葬 =====
+        //
+        // ## 为什么加（12-01 11:22–13:57 场实证）
+        // 豆包插件门被死连接持有 80.5s / 85.7s / 87.6s（三笔 >80s），堵门期间同插件
+        // 全部预合成笔排队干等；U阅 端单段停顿累计 ~4 分钟（13:47:56–13:52:09）。
+        // 持有方是插件内部的流读超时（streamTimeout = requestTimeout×3，弱网/死连接
+        // 时必然打满），排队者只能陪着挂。
+        //
+        // ## 语义
+        // 20s 内拿不到门 ⇒ 放弃本笔：预热笔走让路语义（-8，U阅 重提，已备段查缓存
+        // 秒回）；播放笔抛 PluginGateTimeout ⇒ 上层按请求失败走既有重试/备用链。
+        // 20s 的依据：单段正常合成 P90 ≈ 12s（11 时场实测），正常排队不会被误杀；
+        // 80s+ 级堵门被硬切后，队列 20s 一放，损失从分钟级降为一个重试周期。
+        //
+        // ⚠️ 用 withTimeoutOrNull 包 lock()：lock() 是可取消挂起（会真等），超时返回
+        // null = 没拿到锁；kotlinx 保证「已授予但被取消」的锁会自动释放，不泄漏。
+        // 不能用 tryLock——那是立即返回、根本不等待。
+        // 播放笔等待中的登记（notePlaybackWaiting）在 finally 兜底摘除，提前返回也
+        // 不会漏摘（见下方 finally）。
+        val PLUGIN_GATE_WAIT_TIMEOUT_MS = 20_000L
         val isPreloadReq = request.isPreload
         val pluginId = (request.config.source as? PluginTtsSource)?.pluginId ?: ""
         if (!isPreloadReq) notePlaybackWaiting(pluginId, +1)
         try {
-        return gate.withLock {
-            // ===== 修③（续）：拿到锁的一刻结算等待时长 =====
-            val gateWaitMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
-            if (gateWaitMs >= 500) {
+            // lock() 是可取消挂起：20s 内拿到锁返回 true（锁已在本协程手里）；
+            // 超时返回 null（kotlinx 信号量实现保证「已授予但被取消」的锁会被自动
+            // 释放，不会泄漏）。⚠️ 不能用 tryLock——那是立即返回不等待。
+            val gateAcquired = withTimeoutOrNull(PLUGIN_GATE_WAIT_TIMEOUT_MS) {
+                gate.lock()
+                true
+            } ?: false
+            if (!gateAcquired) {
+                // 没拿到门：预热笔走让路语义（-8），播放笔按失败重试。不再无限陪等。
+                val waitedMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
                 logger.warn {
-                    "等插件门: ${gateWaitMs}ms（pluginId=$pluginId，本笔=" +
-                        "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)}）"
+                    "等插件门超时(${waitedMs}ms)：pluginId=$pluginId，本笔=" +
+                        "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)} ⇒ 放弃本笔" +
+                        if (isPreloadReq) "（让路，U阅 重提）" else "（走重试/备用链）"
                 }
+                throw PluginGateTimeout(waitedMs, pluginId)
             }
             try {
-                block()
+                // ===== 修③（12-01 04:2x）：拿到锁的一刻结算等待时长 =====
+                val gateWaitMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
+                if (gateWaitMs >= 500) {
+                    logger.warn {
+                        "等插件门: ${gateWaitMs}ms（pluginId=$pluginId，本笔=" +
+                            "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)}）"
+                    }
+                }
+                try {
+                    block()
+                } finally {
+                    // 11-16 晚：锁内收尾窗口（真机 18:57 跳段实锤——豆包的「当前请求」
+                    // 标志复位是异步的）。⚠️ delay 与 unlock 必须分属两层 finally：
+                    // 取消时 delay(300) 立即抛 CancellationException，若两步同帧，
+                    // unlock 会被跳过 ⇒ 锁滞留 ⇒ 同插件后续全部 20s 超时（死锁面）。
+                    // withLock 原实现正是两帧结构（delay 在用户 finally、unlock 在
+                    // withLock 自己的 finally），此处手工还原同一保证。
+                    delay(300)
+                }
             } finally {
-                // ===== 11-16 晚：锁内收尾窗口（真机 18:57 跳段实锤）=====
-                //
-                // 豆包这类 ByteArray 型插件的「当前请求」标志复位是**异步的**：
-                // UTTS 侧流读完就释放锁，但插件内部的 WebSocket 要等一会儿才真正
-                // 关闭（真机 18:57:30.457 报「请等待当前请求完成」、30.469 才
-                // 「Socket closed」）。锁一释放下一笔立刻进插件，插件门看到旧任务
-                // 未清 → 误拒 → 播放笔重试再撞 → 重试耗尽 → **该笔内容被跳过**。
-                //
-                // 在锁**内** delay：下一笔等锁的时间固定多 300ms，换来的是拿到锁时
-                // 上一笔的连接已完成收尾。放锁外没用（锁已放行）；放锁内等效于
-                // 「锁释放延迟」，语义正确。
-                //
-                // 代价：同插件每笔 +300ms——播放段间隔 4~5 秒、预热链串行 3 段
-                // 合计 +0.9 秒，均低于感知阈值；不同插件不受影响（各自独立锁）。
-                delay(300)
+                // 无论成功、业务异常还是取消，锁都必然释放（第二帧兜底）。
+                gate.unlock()
             }
+        } finally {
+            if (!isPreloadReq) notePlaybackWaiting(pluginId, -1)
         }
-        } finally { if (!isPreloadReq) notePlaybackWaiting(pluginId, -1) }
     }
+
+    /**
+     * 12-01 22:4x（修②）：插件门排队超时信号。
+     * 预热笔：被 [preloadOne] 外层 catch 记为本段未备上（返回 false ⇒ -8 让路语义）；
+     * 播放笔：进入既有重试/备用引擎链（与网络超时同一处理面）。
+     * 持有锁的笔不受影响——本异常只发生在「排队 20s 仍未拿到锁」的笔上。
+     */
+    class PluginGateTimeout(val waitedMs: Long, val pluginId: String) :
+        Exception("插件门等待超时 ${waitedMs}ms（pluginId=$pluginId）")
 
     private suspend fun requestInternal(
         request: RequestPayload,
@@ -1203,6 +1258,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 若还在锁内递归，就会去抢一把自己已持有的锁 ⇒ 死锁。
         // 所以这里先只记录「需要重试」，退出锁区后再真正重试。
         var needRetry = false
+        try {
         withPluginGate(request) {
             // 优先使用预取的流，避免重复请求；重试时 prefetchedStream=null 走正常请求路径
             // 请求段耗时单独计量：ByteArray型插件(豆包/千问)的下载发生在 requestInternal 内部，
@@ -1301,6 +1357,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     )
                 )
             }
+        }
+        } catch (e: PluginGateTimeout) {
+            // ===== 12-01 22:5x（修②配套）：插件门排队超时 = 可重试失败，不是致命异常 =====
+            //
+            // 不接住的话，异常会一路冒到 SystemTtsService 的 catch(Exception)，
+            // 被当成「非取消异常」记 ERROR + 回 -3 —— 语义错（这不是合成崩溃，
+            // 只是没排上队），且预热笔会被判真失败（U阅 3 轮跳段）。
+            // 接住后与「网络超时」同面处理：置 needRetry，退出锁区后走既有重试链；
+            // 预热笔 maxRetries=0 ⇒ retry() 撞上限直接收尾，由 preloadOne 的 catch
+            // 记 warn 并返回 false ⇒ 外层按「未备」处理（-8 让路语义）。
+            logger.warn {
+                "插件门排队超时（${e.waitedMs}ms，pluginId=${e.pluginId}）⇒ 按可重试失败处理"
+            }
+            needRetry = true
         }
         // 锁已释放，此处重试不会自锁
         if (needRetry) return retry()

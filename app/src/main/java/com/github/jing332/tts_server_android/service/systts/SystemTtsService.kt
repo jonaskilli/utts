@@ -998,6 +998,34 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         }
                     }?.onFailure {
                         handleSynthesisError(it, callback)
+                    } ?: run {
+                        // ===== 12-01 22:5x（修③·补回执）：350s 总超时返回 null 时的兜底 =====
+                        //
+                        // ## 为什么必须补（12-01 11:22–13:57 场实证）
+                        // `withTimeoutOrNull(350000L)?.onSuccess{}?.onFailure{}` 是**链式安全调用**：
+                        // 超时返回 null 时两个分支**一起短路**，于是既不 error 也不 done 以外的
+                        // 任何收口——客户端（U阅）收不到任何回执，只能等自己的 120s 上限超时。
+                        // 本场实证：7 笔批（13:44:59.391 1/3、13:44:59.530 0/4、13:45:00.182 0/3、
+                        // 13:46:39.932 0/4、13:46:39.935 1/3、13:46:41.503 0/3、13:46:41.513 1/3）
+                        // 走完全静默；U阅 侧对应 9 条「批量预加载超时：…等了 120000ms」，
+                        // 取证与重提都被拖到 2 分钟——而这 7 笔里 5 笔本来就是 0 产出。
+                        //
+                        // ## 口径与既有分流一致
+                        // · 预热批（isPreloadRequest）：回 -8 让路，U阅 重提（已备段查缓存秒回）；
+                        // · 播放笔：回 ERROR_NETWORK_TIMEOUT（与上面 onSuccess 里「没给音频」同码，
+                        //   客户端按失败重试，语义正确）。
+                        // ⚠️ 350s 是「总保护」，正常单笔 30s 内结束，走到这里必是异常滞留。
+                        runCatching {
+                            logger.warn {
+                                "合成总超时（350s 无结果）⇒ 补回执：" +
+                                    "${if (isPreloadRequest) "-8 让路" else "-6 网络超时"}"
+                            }
+                        }
+                        if (isPreloadRequest) {
+                            callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
+                        } else {
+                            callback.error(TextToSpeech.ERROR_NETWORK_TIMEOUT)
+                        }
                     }
                 } catch (e: Exception) {
                     // 11-14 用户令（④「合成异常只进 logcat 不落盘」，挂起清单 11-13 记）：
