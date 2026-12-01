@@ -575,25 +575,49 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // （全是讯飞配音）：23:13:16(6段) / 23:13:26(4段) / 23:14:36(4段) / 23:16:09(5段)。
         // 它们正是「同一插件 3 段并排抢同一把门」的来源，直接制造出 18680ms 的排队。
         //
-        // ## 旧判据为什么漏
+        // ## 核心论证：allowParallel=false 时，3 路并发的**真实产出是 0**
+        //
+        // 《无尽备货模型》§三·改2 写「空闲期并发 2→3」，依据是
+        // 「allowParallel 白名单（讯飞/火山无状态可并行）⇒ 多开无害」。
+        // 这条设计**只对 allowParallel=true 的插件成立**。本项目实测该字段为 false，
+        // 于是同一段代码在两层同时被串行化（两处判据同源，都是 allowParallel）：
+        //
+        //   · AbstractMixSynthesizer.gateForOf  ⇒ 加 pluginGates（**每 pluginId 一把 Mutex**）
+        //   · CachedEngineManager.isParallelSafe ⇒ poolSize = 1（**只有一个引擎实例**）
+        //
+        // ⇒ 3 路预热抢 1 把锁 + 1 个引擎实例：**吞吐增益为 0，只是 3 笔并排排队**。
+        // 这不是「多开无害」，是**多开纯等待**——它唯一的实际后果就是
+        // 把播放笔要排的前方队首从 1 段拉长到 3 段。
+        //
+        // ## 为什么 allowParallel 会是 false（真因，与设计无关）
+        // 白名单本身写得没问题（DatabaseManager.kt:297 确有讯飞配音），
+        // 但它只由 MIGRATION_35_36 **在升级那一刻灌一次 1**；而
+        // `PluginDao.insert` 是 `@Insert(onConflict = REPLACE)` ⇒
+        // 用户之后每重导/覆盖一次插件，该行被整体 REPLACE，`allowParallel` 回到默认 0。
+        // 交叉证据：同场讯飞出现 **42 次「等插件门」**——若 allowParallel=true，
+        // gateForOf 返回 null，根本不会进 pluginGates，这行日志不可能存在。
+        //
+        // ## 本改动与 §三·改2 的关系（不是推翻，是收窄适用面）
+        // §三·改2 的 3 路在 allowParallel=true 时**原样保留**（本函数不降档）；
+        // 只有 allowParallel=false（真实运行态）才压到 1 路。
+        // ⚠️ 若将来修好 REPLACE 冲字段的问题、让白名单真正生效，讯飞会自动回到
+        // 3 路并行（因为 lockedPluginIdOf 对它返回 null）——**本改动自带这个开关**，
+        // 不需要再动这里。
+        //
+        // ## 旧判据为什么漏（两个含义被混用）
         // 旧代码 `if (gateForOf(seg.tts) == null) { allLocked = false; break }` 把
         // `gateForOf` 返回 null 的**两种完全不同的含义**混为一谈：
-        //   · A 真并行插件（allowParallel=true）⇒ 该放 3 路；
-        //   · B 该段元数据没回填（src.plugin == null）⇒ 也被当成「没锁」。
-        // 而 B 的实际行为是：请求时会**照常加锁**（gateFor 读的是同一个 pluginId，
-        // 与元数据无关）。所以 B 一旦出现，整批就被误放宽到 3 路，去抢一把真实的锁。
-        // 交叉证据：同场讯飞有 **42 次「等插件门」**，证明它运行期确实上锁 ⇒
-        // `allowParallel` 实际是 false（白名单靠 MIGRATION_35_36 一次性写入，
-        // 用户后来重导的插件默认 0），旧判据却因元数据缺失把它当成并行插件。
+        //   · A 真并行插件（allowParallel=true）⇒ 该放 3 路，返回 null 是对的；
+        //   · B 该段元数据没回填（src.plugin == null）⇒ 也返回 null，但它**仍会上锁**
+        //     （gateFor 读的是 pluginId，与元数据无关）。
+        // 旧判据还要求「整批只有一个插件」才降档，混批时哪怕 5 段里 4 段同属一个
+        // 锁插件也不降——本场 4 个批全中这个漏洞。
         //
-        // ## 修法：分开判，且以「运行期事实」为准
-        // 用 [lockedPluginIdOf] 取每段的真实插件 id：
-        //   · 元数据明确 allowParallel=true ⇒ 真并行，不参与降档；
-        //   · 元数据缺失 ⇒ **按有锁对待**（保守，宁可少并发不多抢锁）；
-        //   · 其余 ⇒ 有锁。
-        // 然后判「本批里是否存在任何一个有锁插件占了 ≥2 段」——是就降到 1 路。
-        // 这比旧判据严格：旧判据要求「整批只有一个插件」才降，混批时哪怕 5 段里
-        // 有 4 段同属一个锁插件也不降（本场就是这种）。
+        // ## 修法
+        // 用 [lockedPluginIdOf] 取每段的真实插件 id（元数据缺失时按有锁对待，保守）；
+        // 判「本批是否存在任一有锁插件占 ≥2 段」——是则降到 1 路。
+        // 附带第二层收益：降档后 `batchGate` 生效（同插件**全局同时只跑 1 批**），
+        // 把「多批并发 × 3 路」的排队面也一并消掉——这层是文档没算到的。
         val lockGroup = run {
             // pluginId -> 该插件在本批的段数（只统计「有跨批锁」的段）
             val lockedCount = HashMap<String, Int>()
@@ -629,10 +653,50 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 混批时 first 可能不是那个聚簇最大的插件）
             lockGroup?.let { preloadBatchGateOf(it) }
         } else null
+        // ===== 12-02 04:0x（修⑩·批级门加超时）：治「一笔卡死堵住整个插件」 =====
+        //
+        // ## 为什么必须加（修⑨放大了暴露面）
+        // `batchGate.acquire()` 原来是**无超时阻塞**：若某一批卡在内部（插件死连接、
+        // 流读打满 `streamTimeout`），许可迟迟不还，同插件**后续所有预热批**
+        // 会在门口无限期排队 —— 表现为「备货彻底停住」，而播放侧只能靠现场合成兜底。
+        // 修⑨把 9 个批从「不走 batchGate」改成「走 batchGate」，
+        // 暴露面从少数批扩大到全部同锁插件批，这个隐患必须一并堵上。
+        //
+        // ## 语义：与插件门硬超时（20s）同口径
+        // 20s 内拿不到批许可 ⇒ 本批**让路**（返回 0 段产出，不计失败）：
+        //   · 上层 `preloadSegments` 返回 ok=0 ⇒ SystemTtsService 回 -8 ⇒ U阅 重提；
+        //   · 不推进任何调用方状态、不占门、不写缓存，与既有让路语义完全一致；
+        //   · `withTimeoutOrNull` 返回 null 时**没有拿到许可**，因此绝不能 release
+        //     （下方 finally 用 `acquired` 标志控制，见 try 块）。
+        //
+        // ⚠️ 20s 的依据与插件门超时同一份实测：单段正常合成 P90 ≈ 6s，
+        // 一整批（≤6 段）串行最坏也就十几秒；20s 拿不到必然是前一批真卡了。
+        val BATCH_GATE_WAIT_TIMEOUT_MS = 20_000L
+        var batchGateAcquired = false
         if (batchGate != null) {
             // 排队等前一批跑完。可取消：服务销毁/切书时本批在门口就能被掐掉。
             logger.info { "预热批排队等前一批（同插件全局单批）：${segments.size} 段" }
-            batchGate.acquire()
+            val waitStart = SystemClock.elapsedRealtime()
+            val got = withTimeoutOrNull(BATCH_GATE_WAIT_TIMEOUT_MS) {
+                batchGate.acquire()
+                true
+            } ?: false
+            if (!got) {
+                val waitedMs = SystemClock.elapsedRealtime() - waitStart
+                logger.warn {
+                    "预热批等前一批超时(${waitedMs}ms，pluginId=${lockGroup})⇒ 本批让路，" +
+                        "${segments.size} 段本轮不备（不计失败，U阅 重提）"
+                }
+                // 让路语义：0 段产出 ⇒ 服务层回 -8 ⇒ U阅 重提（已备段重提时查缓存秒回）
+                return 0
+            }
+            batchGateAcquired = true
+            val waitedMs = SystemClock.elapsedRealtime() - waitStart
+            if (waitedMs >= 1000) {
+                logger.info {
+                    "预热批等到前一批跑完：${waitedMs}ms（pluginId=${lockGroup}，${segments.size} 段）"
+                }
+            }
         }
         // ⚠️ 从这里到函数出口**必须**保证 batchGate 被释放（成功/异常/取消都要走）。
         // 用 try/finally 兜住：`acquire()` 之后任何一层抛出 CancellationException
@@ -734,7 +798,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         } finally {
             // ===== 12-01 02:4x：批级串行灯无条件释放（与上方 try 配对）=====
             // 成功、某段抛异常、整批被取消——三种情况都走这里。
-            batchGate?.release()
+            //
+            // ===== 12-02 04:0x（修⑩配套，必须判标志）=====
+            // 修⑩给 acquire 加了 20s 超时：**超时 = 没拿到许可**，此时绝不能 release
+            // （会把别人的许可放掉 ⇒ 同插件并发数被抬到 2，反而更堵）。
+            // 超时路径已在上方 `return 0` 提前退出、本不会走到这里；
+            // 但保留 `batchGateAcquired` 判断是**防将来改动**（比如有人把 return 0
+            // 改成 continue）——宁可多一个判断，不要留一个可释放别人锁的入口。
+            if (batchGateAcquired) batchGate?.release()
         }
     }
 
