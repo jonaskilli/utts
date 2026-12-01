@@ -105,6 +105,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         private const val PRELOAD_SUBMIT_STAGGER_MS = 60L
 
         /**
+         * 预热笔在插件门**排队期间**复查「播放优先」的轮询间隔（12-02 03:0x，修⑦）。
+         *
+         * 取值依据：单段真实合成中位 0.2s、P90 约 6s；200ms 的发现延迟相当于
+         * 最多多占队列 1/5 个短段，对播放感知可忽略，又不会把 `tryLock` 打成忙等
+         * （5 次/秒）。⚠️ 这个轮询只在**排队中**跑，拿到门就停，不增加稳态开销。
+         */
+        private const val PRELOAD_GATE_YIELD_POLL_MS = 200L
+
+        /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
          *
          * 注意：TTS 回调已通过 onSynthesizeStart(sampleRate) 声明了音频格式，
@@ -745,12 +754,40 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val pluginId = (request.config.source as? PluginTtsSource)?.pluginId ?: ""
         if (!isPreloadReq) notePlaybackWaiting(pluginId, +1)
         try {
-            // lock() 是可取消挂起：20s 内拿到锁返回 true（锁已在本协程手里）；
-            // 超时返回 null（kotlinx 信号量实现保证「已授予但被取消」的锁会被自动
-            // 释放，不会泄漏）。⚠️ 不能用 tryLock——那是立即返回不等待。
+            // ===== 12-02 03:0x（修⑦·排队期让路复查）：预热笔**在门队列里**也要给播放让路 =====
+            //
+            // ## 现场（12-01 23:11–23:16 场，用户第 4 次报「请求乱序、播放卡顿」）
+            // 57 笔播放笔从「提交」到「开合成」：中位 0.31s，但尾部 index=57 等 18.39s、
+            // index=55 等 16.57s、index=39 等 12.77s。逐笔拆开看，这些时间**几乎全在
+            // 「等插件门」**：讯飞配音单笔真实请求中位只有 0.2s，而 `等插件门` 中位
+            // 5273ms、最长 18680ms（43 次等待里 19 次 >5s、6 次 >10s）。
+            //
+            // ## 为什么现有「播放优先门」拦不住
+            // 播放优先门（见 `preloadOne` 里 `isPlaybackWaitingFor`）只在**每段开跑前**
+            // 查一次。一旦预热笔已经排进 `gate.lock()` 队列，它就**卡在队列位置上不动**：
+            // 后面到达的播放笔只能排在这些预热笔之后。于是出现用户截图那一幕——
+            // 段 56 迟迟「请求中」，而段 57/59/60 早已「预」好。
+            //
+            // 让路语义本身没问题（不计失败、不推进游标、外层退避重试），缺的只是
+            // **在排队期间也行使这个语义**。这里把 `lock()` 换成「可被打断的排队」：
+            // 排队期间每 200ms 醒一次，若发现同插件有播放笔在等门 ⇒ 立刻放弃本笔
+            // （抛 PluginGateTimeout 走让路语义），把队列位置让给播放笔。
+            //
+            // ⚠️ 只对**预热笔**生效：播放笔自己绝不让路（否则互相谦让、谁也跑不了）。
+            // ⚠️ 放弃时**没有**拿到锁，所以不能 unlock——`gateAcquired=false` 分支里
+            // 直接抛异常，不进入下面的 unlock 路径（与 20s 超时同一出口，语义一致）。
+            // ⚠️ 复查用 `isPlaybackWaitingFor(request.config)`：它读的是
+            // `playbackGateWaiters`，由播放笔在**进门之前**+1、出门之后-1，所以
+            // 「播放正在排队」这件事在预热笔排队期间是可见的。
             val gateAcquired = withTimeoutOrNull(PLUGIN_GATE_WAIT_TIMEOUT_MS) {
-                gate.lock()
-                true
+                if (isPreloadReq) {
+                    // 预热笔：排队期间周期性复查让路判据（可被播放笔挤出队列）
+                    awaitPreloadGateOrYield(gate, request, pluginId, gateWaitStartedAt)
+                } else {
+                    // 播放笔：照旧阻塞等门（绝不主动让路），由 20s 硬超时兜底
+                    gate.lock()
+                    true
+                }
             } ?: false
             if (!gateAcquired) {
                 // 没拿到门：预热笔走让路语义（-8），播放笔按失败重试。不再无限陪等。
@@ -788,6 +825,58 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             }
         } finally {
             if (!isPreloadReq) notePlaybackWaiting(pluginId, -1)
+        }
+    }
+
+    /**
+     * 12-02 03:0x（修⑦）：**预热笔专用的「可被打断排队」**。
+     *
+     * ## 要解决什么
+     * `gate.lock()` 是纯阻塞等待：一旦排进队列就卡在队列位置上，后来到达的播放笔
+     * 只能排它后面。现场（12-01 23:11–23:16）播放笔等门中位 4938ms、最长 15768ms，
+     * 而这些时间几乎全耗在「前面有几笔预热笔在排队」。
+     *
+     * ## 做法
+     * 每 [PRELOAD_GATE_YIELD_POLL_MS] 醒一次，按**这个顺序**判断：
+     *   1. 先看有没有播放笔在等同一把门 → 有就**立刻让路**（抛 [PluginGateTimeout]，
+     *      走既有让路语义：不计失败、不推进游标、外层退避重试）；
+     *   2. 没有播放笔才尝试 `tryLock` 抢门。
+     *
+     * ## 为什么顺序必须是「先让路、后抢门」
+     * 若先 `tryLock`：预热笔可能抢在**正在排队的播放笔**之前拿到锁（`tryLock` 是
+     * 插队语义，不排队），那就把「播放优先」彻底做反了——这正是要修的病。
+     * 所以只有确认「此刻没有播放笔在等」时才允许抢。
+     *
+     * ## 为什么不会饿死预热
+     * 播放笔只在「自己排队等门」的那段时间里计数 +1，拿到门就 -1（见
+     * [withPluginGate] 的 finally）。播放是单线程逐段消费的，两次播放之间必有间隙，
+     * 预热笔在间隙里就能拿到门；且让路不计失败、下一轮会重提。
+     *
+     * ⚠️ 本函数**只在成功抢到门时返回 true**，返回 true 表示锁已在本协程手里，
+     * 调用方的 `finally { gate.unlock() }` 会正确释放。让路/超时路径抛异常，
+     * **不持有锁**，因此绝不能走 unlock。
+     */
+    private suspend fun awaitPreloadGateOrYield(
+        gate: Mutex,
+        request: RequestPayload,
+        pluginId: String,
+        gateWaitStartedAt: Long,
+    ): Boolean {
+        while (true) {
+            // ① 播放优先：有播放笔在等同一把门 ⇒ 本预热笔让路（不占队列位置）
+            if (isPlaybackWaitingFor(request.config)) {
+                logger.debug {
+                    "预热让路（门队列中，让给播放）：pluginId=$pluginId，" +
+                        "已排队 ${SystemClock.elapsedRealtime() - gateWaitStartedAt}ms text=${request.params.text.take(12)}"
+                }
+                throw PluginGateTimeout(
+                    SystemClock.elapsedRealtime() - gateWaitStartedAt, pluginId
+                )
+            }
+            // ② 没有播放在等，才尝试拿门（tryLock = 不排队插队，但此刻队列里没有
+            //    需要优先的播放笔，抢到是安全的）
+            if (gate.tryLock()) return true
+            delay(PRELOAD_GATE_YIELD_POLL_MS)
         }
     }
 
