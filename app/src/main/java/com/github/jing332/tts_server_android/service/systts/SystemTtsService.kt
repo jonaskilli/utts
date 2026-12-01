@@ -1106,7 +1106,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 // 只进 logcat：落盘会变成一条无信息的红字，用户无从处理
                                 Log.d(
                                     TAG,
-                                    "预回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
+                                    "预合成回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
                                         "seg=${reqSnapshot.paraIndex} batch=${reqSnapshot.batchSegments != null}"
                                 )
                             } else if (destroyed && reqSnapshot.isPreload) {
@@ -1114,7 +1114,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 // 11-30 00:5x：销毁后的预热收尾异常（decoder not init 一族）
                                 // 是终局余波，不是失败——只进工程 DEBUG，主日志干净终结。
                                 logger.debug {
-                                    "销毁后预收尾异常（只进 DEBUG）：" +
+                                    "销毁后预合成收尾异常（只进 DEBUG）：" +
                                         "${e.javaClass.simpleName}: ${e.message}"
                                 }
                             } else {
@@ -1161,7 +1161,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         if (!fullyDone) {
                             runCatching {
                                 logger.debug {
-                                    "预批未整批产出（collected=$batchCollected/" +
+                                    "预合成批未整批产出（collected=$batchCollected/" +
                                         "$batchTotal，含让路/被掐/部分缺失）⇒ 回 -8 让 U阅 重提，" +
                                         "已备段重提时查缓存秒回"
                                 }
@@ -1175,7 +1175,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             callback.error(TTS_ERROR_PRELOAD_COMPLETED)
                             runCatching {
                                 logger.debug {
-                                    "预批已完成（回调已关闭）：回报「已合成」码 " +
+                                    "预合成批已完成（回调已关闭）：回报「已合成」码 " +
                                         "$TTS_ERROR_PRELOAD_COMPLETED，不算让路"
                                 }
                             }
