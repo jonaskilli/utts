@@ -762,7 +762,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 }
                 throw PluginGateTimeout(waitedMs, pluginId)
             }
-            try {
+            return try {
                 // ===== 修③（12-01 04:2x）：拿到锁的一刻结算等待时长 =====
                 val gateWaitMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
                 if (gateWaitMs >= 500) {
