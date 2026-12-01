@@ -567,21 +567,55 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 一批 3 段常混着不同角色/插件（旁白千问 + 对话讯飞）。若只要有一个上锁插件
         // 就把整批压到 1，那些**真并行**的插件也被连累串行 ⇒ 白亏吞吐。
         // 只有「整批同一个有锁插件」这一种情形，3 路才是纯排队、压到 1 才净赚。
-        val soleLockedPlugin = run {
-            // 本批所有段都必须是「插件源 + 有跨批锁」，且 pluginId 唯一
-            val ids = HashSet<String>()
-            var allLocked = true
+        //
+        // ===== 12-02 03:4x（修⑨）：判定改为「按插件分组」而不是「整批是否纯」=====
+        //
+        // ## 现场（12-01 23:11–23:16 场）
+        // 43 批里有 **4 批本应降到 1 路却判成了 3 路**，且这 4 批实际**只涉及一个插件**
+        // （全是讯飞配音）：23:13:16(6段) / 23:13:26(4段) / 23:14:36(4段) / 23:16:09(5段)。
+        // 它们正是「同一插件 3 段并排抢同一把门」的来源，直接制造出 18680ms 的排队。
+        //
+        // ## 旧判据为什么漏
+        // 旧代码 `if (gateForOf(seg.tts) == null) { allLocked = false; break }` 把
+        // `gateForOf` 返回 null 的**两种完全不同的含义**混为一谈：
+        //   · A 真并行插件（allowParallel=true）⇒ 该放 3 路；
+        //   · B 该段元数据没回填（src.plugin == null）⇒ 也被当成「没锁」。
+        // 而 B 的实际行为是：请求时会**照常加锁**（gateFor 读的是同一个 pluginId，
+        // 与元数据无关）。所以 B 一旦出现，整批就被误放宽到 3 路，去抢一把真实的锁。
+        // 交叉证据：同场讯飞有 **42 次「等插件门」**，证明它运行期确实上锁 ⇒
+        // `allowParallel` 实际是 false（白名单靠 MIGRATION_35_36 一次性写入，
+        // 用户后来重导的插件默认 0），旧判据却因元数据缺失把它当成并行插件。
+        //
+        // ## 修法：分开判，且以「运行期事实」为准
+        // 用 [lockedPluginIdsOf] 取每段的真实插件 id：
+        //   · 元数据明确 allowParallel=true ⇒ 真并行，不参与降档；
+        //   · 元数据缺失 ⇒ **按有锁对待**（保守，宁可少并发不多抢锁）；
+        //   · 其余 ⇒ 有锁。
+        // 然后判「本批里是否存在任何一个有锁插件占了 ≥2 段」——是就降到 1 路。
+        // 这比旧判据严格：旧判据要求「整批只有一个插件」才降，混批时哪怕 5 段里
+        // 有 4 段同属一个锁插件也不降（本场就是这种）。
+        val lockGroup = run {
+            // pluginId -> 该插件在本批的段数（只统计「有跨批锁」的段）
+            val lockedCount = HashMap<String, Int>()
+            // 是否存在无法判定归属的段（非插件源）——这类段不参与降档计算
+            var sawNonPlugin = false
             for (seg in segments) {
-                val src = seg.tts.source as? PluginTtsSource
-                if (src == null || src.pluginId.isBlank()) { allLocked = false; break }
-                if (gateForOf(seg.tts) == null) { allLocked = false; break }
-                ids.add(src.pluginId)
+                val id = lockedPluginIdOf(seg.tts)
+                if (id == null) { sawNonPlugin = true; continue }
+                lockedCount[id] = (lockedCount[id] ?: 0) + 1
             }
-            allLocked && ids.size == 1
+            // 最大同锁插件段数 ≥2 ⇒ 并发 3 就是纯排队，必须降到 1
+            val worst = lockedCount.values.maxOrNull() ?: 0
+            logger.debug {
+                "preloadSegments 锁分组：lockedCount=$lockedCount nonPlugin=$sawNonPlugin"
+            }
+            // 返回降档依据：worst≥2 时给出那个 pluginId（用于批级串行灯）
+            if (worst >= 2) lockedCount.entries.maxByOrNull { it.value }!!.key else null
         }
+        val soleLockedPlugin = lockGroup != null
         val concurrency = if (soleLockedPlugin) 1 else 3
         logger.info {
-            "preloadSegments: concurrency=$concurrency（单插件且有跨批锁=$soleLockedPlugin）, segments=${segments.size}"
+            "preloadSegments: concurrency=$concurrency（同锁插件聚簇=${lockGroup ?: "无"}）, segments=${segments.size}"
         }
         val gate = Semaphore(concurrency)
         // ===== 12-01 02:4x（独立复核指出）：批级串行——跨批也只有 1 段预热在飞 =====
@@ -591,8 +625,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 播放笔最多等 1 段合成（而不是 3 段）。
         // 锁在**本批所有段跑完之后**才释放（try/finally），不是提前放。
         val batchGate = if (soleLockedPlugin) {
-            (segments.first().tts.source as? PluginTtsSource)?.pluginId
-                ?.takeIf { it.isNotBlank() }?.let { preloadBatchGateOf(it) }
+            // 12-02 修⑨：用锁分组得出的那个 pluginId（不再取 segments.first()，
+            // 混批时 first 可能不是那个聚簇最大的插件）
+            lockGroup?.let { preloadBatchGateOf(it) }
         } else null
         if (batchGate != null) {
             // 排队等前一批跑完。可取消：服务销毁/切书时本批在门口就能被掐掉。
@@ -1999,6 +2034,34 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // allowParallel（已判定可并行的插件）不加跨批锁，否则白废实例池
         if (src.plugin?.allowParallel == true) return null
         return pluginGates.getOrPut(src.pluginId) { Mutex() }
+    }
+
+    /**
+     * ===== 12-02 03:4x（修⑨）：返回「该段是否会被跨批锁保护」的 pluginId；null = 不会上锁 =====
+     *
+     * 与 [gateForOf] 的关键区别：**元数据缺失时按「会上锁」对待**。
+     *
+     * ## 为什么必须单独一个函数（现场依据）
+     * [gateForOf] 返回 null 有两种含义，而被 [preloadSegments] 的降档判据混用：
+     *   · `allowParallel == true` ⇒ 真并行，不该降档（返回 null 是**对的**）；
+     *   · `src.plugin == null`（元数据没回填）⇒ 返回 null，但它**实际仍会上锁**——
+     *     因为 [gateFor] 读的是同一个 `pluginId`，跟元数据无关。
+     *
+     * 12-01 23:11–23:16 场：43 批里 **4 批只含讯飞配音一个插件却被判成 3 路并发**
+     * （23:13:16 / 23:13:26 / 23:14:36 / 23:16:09），它们是「同一插件 3 段并排抢同一把门」
+     * 的直接来源，制造出 18680ms 排队。同场讯飞共 **42 次「等插件门」**，证明它运行期
+     * 确实上锁 ⇒ `allowParallel` 实际为 false（白名单靠 MIGRATION_35_36 一次性写入，
+     * 用户后来重导的插件默认 0），旧判据却因元数据缺失误判成并行插件。
+     *
+     * @return 非 null = 本段会走 [pluginGates] 那把锁，返回该 pluginId；
+     *         null   = 本段确定不上锁（真并行插件 / 非插件源 / 空 pluginId）。
+     */
+    private fun lockedPluginIdOf(cfg: TtsConfiguration): String? {
+        val src = cfg.source as? PluginTtsSource ?: return null
+        if (src.pluginId.isBlank()) return null
+        // 只有「元数据**明确**说可并行」才免锁；元数据缺失（null）⇒ 按有锁对待（保守）
+        if (src.plugin?.allowParallel == true) return null
+        return src.pluginId
     }
 
 
