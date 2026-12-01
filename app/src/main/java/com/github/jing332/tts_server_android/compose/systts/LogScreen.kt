@@ -2864,7 +2864,7 @@ internal fun LogScreen(
                                         // 那两种情况正因为「没有「预」丸可用」才需要它。
                                         if (item.isPreload && item.pending) {
                                             Text(
-                                                text = "预热",
+                                                text = "预",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontSize = LOG_AUX_SIZE,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
