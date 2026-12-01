@@ -596,7 +596,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         } else null
         if (batchGate != null) {
             // 排队等前一批跑完。可取消：服务销毁/切书时本批在门口就能被掐掉。
-            logger.info { "预合成批排队等前一批（同插件全局单批）：${segments.size} 段" }
+            logger.info { "预热批排队等前一批（同插件全局单批）：${segments.size} 段" }
             batchGate.acquire()
         }
         // ⚠️ 从这里到函数出口**必须**保证 batchGate 被释放（成功/异常/取消都要走）。
@@ -794,7 +794,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 val waitedMs = SystemClock.elapsedRealtime() - gateWaitStartedAt
                 logger.warn {
                     "等插件门超时(${waitedMs}ms)：pluginId=$pluginId，本笔=" +
-                        "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)} ⇒ 放弃本笔" +
+                        "${if (isPreloadReq) "预热" else "播放"} text=${request.params.text.take(12)} ⇒ 放弃本笔" +
                         if (isPreloadReq) "（让路，U阅 重提）" else "（走重试/备用链）"
                 }
                 throw PluginGateTimeout(waitedMs, pluginId)
@@ -805,7 +805,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 if (gateWaitMs >= 500) {
                     logger.warn {
                         "等插件门: ${gateWaitMs}ms（pluginId=$pluginId，本笔=" +
-                            "${if (isPreloadReq) "预合成" else "播放"} text=${request.params.text.take(12)}）"
+                            "${if (isPreloadReq) "预热" else "播放"} text=${request.params.text.take(12)}）"
                     }
                 }
                 try {
@@ -866,7 +866,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // ① 播放优先：有播放笔在等同一把门 ⇒ 本预热笔让路（不占队列位置）
             if (isPlaybackWaitingFor(request.config)) {
                 logger.debug {
-                    "预合成让路（门队列中，让给播放）：pluginId=$pluginId，" +
+                    "预热让路（门队列中，让给播放）：pluginId=$pluginId，" +
                         "已排队 ${SystemClock.elapsedRealtime() - gateWaitStartedAt}ms text=${request.params.text.take(12)}"
                 }
                 throw PluginGateTimeout(
@@ -1168,7 +1168,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     val again = if (pendingKey != null)
                         runCatching { SynthesizedAudioCache.get(pendingKey) }.getOrNull() else null
                     if (again != null) {
-                        logger.info { "复用预合成在飞：${params.text.take(20)}" }
+                        logger.info { "复用预热在飞：${params.text.take(20)}" }
                         sink.trySendBlocking(ChannelPayload.Bytes(again))
                         return
                     }
@@ -2129,11 +2129,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             val lockWaitMs = SystemClock.elapsedRealtime() - lockWaitStartedAt
             if (lockWaitMs >= 500) {
                 logger.warn {
-                    "播放等待合成锁: ${lockWaitMs}ms（本笔=${if (isPreload) "预合成" else "播放"}" +
+                    "播放等待合成锁: ${lockWaitMs}ms（本笔=${if (isPreload) "预热" else "播放"}" +
                         " text=${params.text.take(12)}；上一笔持锁=${lastLockHolderDesc.ifBlank { "无" }}）"
                 }
             }
-            lastLockHolderDesc = "${if (isPreload) "预合成" else "播放"} text=${params.text.take(12)}"
+            lastLockHolderDesc = "${if (isPreload) "预热" else "播放"} text=${params.text.take(12)}"
             synthesizeInner(
                 params, forceConfigId, callback, paraIndex, paraTotal, batchSegments,
                 emitHitLog, isPreload, bookName, chapterTitle,
@@ -2241,7 +2241,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     }
                 }
             } catch (e: Exception) {
-                logger.warn { "引擎预合成失败: ${source.getKey()}, ${e.message}" }
+                logger.warn { "引擎预热失败: ${source.getKey()}, ${e.message}" }
             }
         }
 

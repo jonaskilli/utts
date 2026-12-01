@@ -860,7 +860,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 挂在一张**播放卡**上，用户看到「上面还能挂成功」）。
                         // 改为只进工程 DEBUG 日志：可排查，不干扰主日志。
                         // 卡片侧不会因此挂「请求中」——预热事件整体不落主日志（见 normalEvent）。
-                        logger.debug { "预合成让路（播放优先，该段留给播放现场合成）" }
+                        logger.debug { "预热让路（播放优先，该段留给播放现场合成）" }
                     }
                 }
                 callback.done()
@@ -1106,7 +1106,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 // 只进 logcat：落盘会变成一条无信息的红字，用户无从处理
                                 Log.d(
                                     TAG,
-                                    "预合成回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
+                                    "预热回调已关闭，停止写入（音频已成功，属收尾噪声）：" +
                                         "seg=${reqSnapshot.paraIndex} batch=${reqSnapshot.batchSegments != null}"
                                 )
                             } else if (destroyed && reqSnapshot.isPreload) {
@@ -1114,7 +1114,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 // 11-30 00:5x：销毁后的预热收尾异常（decoder not init 一族）
                                 // 是终局余波，不是失败——只进工程 DEBUG，主日志干净终结。
                                 logger.debug {
-                                    "销毁后预合成收尾异常（只进 DEBUG）：" +
+                                    "销毁后预热收尾异常（只进 DEBUG）：" +
                                         "${e.javaClass.simpleName}: ${e.message}"
                                 }
                             } else {
@@ -1161,7 +1161,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         if (!fullyDone) {
                             runCatching {
                                 logger.debug {
-                                    "预合成批未整批产出（collected=$batchCollected/" +
+                                    "预热批未整批产出（collected=$batchCollected/" +
                                         "$batchTotal，含让路/被掐/部分缺失）⇒ 回 -8 让 U阅 重提，" +
                                         "已备段重提时查缓存秒回"
                                 }
@@ -1175,7 +1175,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             callback.error(TTS_ERROR_PRELOAD_COMPLETED)
                             runCatching {
                                 logger.debug {
-                                    "预合成批已完成（回调已关闭）：回报「已合成」码 " +
+                                    "预热批已完成（回调已关闭）：回报「已合成」码 " +
                                         "$TTS_ERROR_PRELOAD_COMPLETED，不算让路"
                                 }
                             }
@@ -1192,7 +1192,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // currentReqId 是共享值、可能已被后一笔请求覆盖 ⇒ 会挂错卡。
                         // 预热事件整体不落主日志（见 normalEvent），故不存在挂「请求中」。
                         runCatching {
-                            logger.debug { "预合成让路（播放优先，该段留给播放现场合成）" }
+                            logger.debug { "预热让路（播放优先，该段留给播放现场合成）" }
                         }
                     }
                 } finally {
@@ -1604,7 +1604,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 }
             }
             logger.debug {
-                "播放快速路径：命中预合成索引（段${paraIndex}，子段=${bufList.size}，sr=$sr，" +
+                "播放快速路径：命中预热索引（段${paraIndex}，子段=${bufList.size}，sr=$sr，" +
                     "省一次规则分析${if (isOldVoiceGroup) "；用的是旧音色组（换声后继续播旧缓存）" else ""}）"
             }
             true
@@ -2516,7 +2516,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 这段音频在播到它之前就由批量预热/上次朗读提前合成好了
                     //（预"是相对播放进度，不是相对当天），命中即取成品，秒回零流量。
                     // 与「现场合成」成对：预合成=之前做好的，成功=现在现做的。
-                    val cacheMark = if (e.request.fromCache) "（预合成）" else ""
+                    val cacheMark = if (e.request.fromCache) "（预热）" else ""
                     // ===== 11-30 02:5x：预热成功行恢复进主日志（用户纠偏）=====
                     // 与请求行成对（见 Request 分支的长注释）。两处必须同时恢复：
                     // 只恢复请求行会留下「请求中」的永久卡，只恢复成功行会变成孤儿行。
@@ -2701,7 +2701,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             }
             // 11-18 用户令（二改）：尾缀保持原文案——「重试中」是未证实的预设
             //（谁重试、重试几次都说不了），且丢了「该段播放时会现场合成」这条关键信息。
-            logW("预合成失败（$seg）：$why<br>该段播放时会现场合成，不影响朗读")
+            logW("预热失败（$seg）：$why<br>该段播放时会现场合成，不影响朗读")
             return
         }
 

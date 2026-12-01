@@ -1090,7 +1090,9 @@ internal class LogGroups(
                     // 修法：同 reqId 的失败子行归卡并收卡为失败；已收卡的（重试上限来得晚）
                     // 按 reqId 挂回刚收的失败组；都找不到才落裸行（宁可多一行，不错挂）。
                     e.level == LogLevel.WARN && (
-                        e.message.replace(Regex("<[^>]*>"), "").startsWith("预合成失败") ||
+                        e.message.replace(Regex("<[^>]*>"), "").let {
+                            it.startsWith("预热失败") || it.startsWith("预合成失败")
+                        } ||
                             e.message.replace(Regex("<[^>]*>"), "").contains("到达重试上限")
                         ) -> {
                         if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
@@ -2864,7 +2866,13 @@ internal fun LogScreen(
                                         // 那两种情况正因为「没有「预」丸可用」才需要它。
                                         if (item.isPreload && item.pending) {
                                             Text(
-                                                text = "预",
+                                                // 12-02 还原：上一版（5c6da41c）把它从「预热」改成「预」，
+                                                // 属越界改动——用户当时说的是「日志里的预热去掉」，
+                                                // 指日志正文措辞，不涉日志页 UI 文案。
+                                                // 这个灰字是 f570f733 专为「非成功态的预合成卡自报身份」
+                                                // 加的（请求中/失败时没有「预」丸可用），与状态丸
+                                                // 是两个独立视觉位，不该合并，也不该缩字。
+                                                text = "预热",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontSize = LOG_AUX_SIZE,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -3474,7 +3482,7 @@ private fun pillOf(e: LogEntry, entryIndex: Int, failedHeads: Set<Int> = emptySe
             e.level == LogLevel.ERROR -> LogPill(LogPillKind.FAIL, "失败")
             // 历史前缀兼容：旧包落盘的日志只有前缀、没有 isPreload 字段。
             // 这些行**已经合成成功**（前缀就是「获取成功」），一律算成功。
-            msg.contains("获取成功（预合成）") ||
+            msg.contains("获取成功（预热）") || msg.contains("获取成功（预合成）") ||
                 msg.contains("获取成功（缓存）") || msg.contains("获取成功（本地缓存）") ||
                 msg.contains("获取成功（UTTS缓存）") -> LogPill(LogPillKind.OK, "成功")
             e.level == LogLevel.SUCCESS -> LogPill(LogPillKind.OK, "成功")
@@ -3638,6 +3646,7 @@ private fun tailTextOfRow(e: LogEntry): String? {
     // 11-15 晚：缓存命中行前缀是「获取成功（缓存）：」，先归一化再取尾段，
     // 否则首行的「耗时，大小」会丢。
     val msg = e.message.replace(Regex("<[^>]*>"), "")
+        .replace("获取成功（预热）：", "获取成功：")
         .replace("获取成功（预合成）：", "获取成功：")
         .replace("获取成功（UTTS缓存）：", "获取成功：")
         .replace("获取成功（本地缓存）：", "获取成功：").replace("获取成功（缓存）：", "获取成功：")
@@ -3688,7 +3697,7 @@ private fun tailTextOfRow(e: LogEntry): String? {
  */
 internal fun isPreloadMessage(message: String): Boolean {
     val msg = message.replace(Regex("<[^>]*>"), "")
-    return msg.contains("获取成功（预合成）") ||
+    return msg.contains("获取成功（预热）") || msg.contains("获取成功（预合成）") ||
         msg.contains("获取成功（UTTS缓存）") ||
         msg.contains("获取成功（本地缓存）") ||
         msg.contains("获取成功（缓存）")
