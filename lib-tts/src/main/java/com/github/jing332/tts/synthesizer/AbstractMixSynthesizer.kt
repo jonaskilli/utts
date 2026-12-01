@@ -587,7 +587,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 用户后来重导的插件默认 0），旧判据却因元数据缺失把它当成并行插件。
         //
         // ## 修法：分开判，且以「运行期事实」为准
-        // 用 [lockedPluginIdsOf] 取每段的真实插件 id：
+        // 用 [lockedPluginIdOf] 取每段的真实插件 id：
         //   · 元数据明确 allowParallel=true ⇒ 真并行，不参与降档；
         //   · 元数据缺失 ⇒ **按有锁对待**（保守，宁可少并发不多抢锁）；
         //   · 其余 ⇒ 有锁。
