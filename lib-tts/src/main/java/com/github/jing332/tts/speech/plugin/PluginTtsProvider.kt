@@ -53,7 +53,14 @@ open class PluginTtsProvider(
         val current = mEngine
         if (current != null && current.isUsable()) return current
         if (current != null) {
-            logger.warn {
+            // ===== 12-02 03:3x（用户令）：WARN → DEBUG =====
+            //
+            // 这是**自愈保护**，不是故障：发现引擎不可用就地重建，实测 12ms 内
+            // 重建完并正常发请求（12-01 23:11:47 场，整场 5 小时仅 1 次）。
+            // 挂在 WARN 会让每次正常惰性初始化都在日志里留一条黄线，误导成
+            // 「引擎出问题了」——用户明确要求降级。
+            // 真故障仍能看见：重建后若请求失败，会走既有的失败/重试链打 ERROR。
+            logger.debug {
                 "engine unusable at use time, rebuilding: ${plugin.pluginId} slot=$engineSlot"
             }
         }

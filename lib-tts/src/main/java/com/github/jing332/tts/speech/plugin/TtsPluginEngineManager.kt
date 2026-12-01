@@ -38,7 +38,12 @@ object TtsPluginEngineManager : AbstractCachedManager<String, TtsPluginUiEngineV
         if (cachedEngine != null) {
             // 留痕：这是「引擎被从脚下撤走」家族的最后一块拼图，下次复现能直接看到
             // 是「缓存里躺了死实例」还是「插件代码变了」，不用再靠猜。
-            logger.warn {
+            //
+            // ===== 12-02 03:3x（用户令，与 PluginTtsProvider.ensureUsableEngine 同批）：
+            // WARN → DEBUG。理由同上：重建是**自愈**不是故障，挂 WARN 会把每次
+            // 正常的引擎重建（插件改了/实例过期）显示成黄线告警，误导成「出问题了」。
+            // 真故障仍可见：重建后若请求失败，走既有失败/重试链打 ERROR。
+            logger.debug {
                 (if (!usable) "cached engine unusable (destroyed/scope lost), rebuilding: $key"
                 else "plugin code changed, rebuilding: $key")
             }
