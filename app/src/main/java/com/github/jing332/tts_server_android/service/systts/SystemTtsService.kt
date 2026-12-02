@@ -127,6 +127,54 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 日志行尾插件名小牌：11-10 二十五改起改走 String.limitByDisplayWidth()（按显示宽度 8 =
         // 中文 4 字 / 英文 8 字母），不再用"码点 4"常量——中英一视同仁会浪费一半宽度，
         // 且会把「剪映（需填变量）」切成怪形状。
+        /**
+         * ===== 12-03（用户实报「点播放首句很慢 / 日志显示成功却要等两段才播」）=====
+         *
+         * ## 现场（12-03 02:49 场，真机日志，同一本书同一章）
+         * ```
+         * 02:49:13.809  预热笔 第84段 提交
+         * 02:49:13.822  预热笔 第85段 提交
+         * 02:49:14.290  播放笔 Legado83 提交      ← 排在三笔预热后面
+         * 02:49:18.156  预热#1 完成
+         * 02:49:21.803  预热#2 完成
+         * 02:49:51.804  预热#3 完成（讯飞卡 29.5s）
+         * 02:49:51.807  播放笔才开始               ← 白等 37 秒
+         * ```
+         * 播放要的第84段音频 **02:49:18.184 就已落盘**，可它就是发不出去。
+         *
+         * ## 根因：`onSynthesizeText` 里 `runBlocking { newJob.join() }` 占住框架串行队列
+         * Android 的 TTS 服务对 `onSynthesizeText` 是**单线程串行**调用——本方法不返回，
+         * 框架就不会送下一笔进来。`preloadLane` 只解了 UTTS **内部**（合成器 mutex）不互锁，
+         * 解决不了「谁先提交谁先占队列」这件事。
+         * 全量核对本场 115 笔（播放+预热）：**框架层并发峰值 = 1，严格串行**；
+         * `onSynthesizeText` 入口最大间隔 33.65 秒，正好卡在那笔 30 秒的预热上。
+         *
+         * ## 为什么不能靠「播放优先门」
+         * 那道门判的是「预热**开跑前**要不要让路」，一旦预热已经进了队列，
+         * 门就管不到了。播放笔只能等它跑完——这是队列语义，不是优先级问题。
+         *
+         * ## 修法：给预热笔一个**远短于播放笔**的硬上限
+         * 播放笔仍用 350s（要等朗读规则+AI分析+重试，不能掐）。
+         * 预热笔是纯后台备货，取值依据是**本场 67 笔实测**：
+         *   P50 4s / P75 7s / P90 8s / P95 8s / P100 37s
+         * 取 12s ⇒ 只掐掉那 1 笔 37s 的异常（1/67 = 1.5%），
+         * **不误伤任何正常笔**（P95=8s 全部在窗口内）。
+         * 效果：一笔预热堵死播放的最坏代价从 37 秒压到 12 秒。
+         *
+         * ⚠️ 为什么不用 8s：P90 正好是 8s，卡在边界上会掐掉 3%（含 8s 的正常笔）。
+         * 备货多花 4 秒没人在意，误掐一段正常备货要多跑一轮。
+         *
+         * ## 超时后的语义（必须是「干净失败」而不是「半截音频」）
+         * `withTimeoutOrNull` 返回 null ⇒ 不调 onSuccess/onFailure ⇒ finally 里
+         * `callback.done()`。U阅 收到 done 但 `synthesisTargetFiles` 里没有文件 ⇒
+         * `completer.complete(null)` ⇒ 判「本轮没备上」，不记已备、下轮重试。
+         * **绝不会**把半截音频收编成正式缓存（那条路要过 MIN_VALID_AUDIO_BYTES +
+         * isValidAudioFile + 收编复查三道闸，超时路径根本走不到）。
+         * 另外显式回 `ERROR_INVALID_REQUEST(-8)` 让 U阅 走「让路」通道
+         * （不计失败次数，不会累积到「连续 3 次永久跳过」）。
+         */
+        private const val PRELOAD_HARD_TIMEOUT_MS = 12_000L
+
         // pluginId→插件名缓存（声音行尾牌用）：运行期不变，负结果也缓存（空串）
         private val pluginNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
         private val logger = KotlinLogging.logger(TAG)
@@ -808,7 +856,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 确保引擎初始化完成后再合成，避免首次播放等待异步预热
                     awaitReady()
                     // 🛠️ 增加 350 秒总保护（>请求超时上限300秒，给朗读规则处理与重试留足余量）
-                    withTimeoutOrNull(350000L) {
+                    //
+                    // ===== 12-03：预热笔改用 12s 硬上限（见 PRELOAD_HARD_TIMEOUT_MS 注释）=====
+                    // 为什么在这里分流而不是在别处：本方法是**框架串行队列的占位者**——
+                    // `onSynthesizeText` 不返回，框架就不会送下一笔。播放笔要等
+                    // 朗读规则+AI分析+重试，必须留 350s；预热笔只是备货，
+                    // 卡住它等于把后面所有播放笔一起拖死（真机实证 37 秒无声）。
+                    val synthTimeoutMs = if (isPreloadRequest) PRELOAD_HARD_TIMEOUT_MS else 350000L
+                    val synthResult = withTimeoutOrNull(synthTimeoutMs) {
                         mTtsManager?.synthesize(
                             params = SystemParams(
                             text = request.charSequenceText.toString(),
@@ -860,6 +915,37 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         }
                     }?.onFailure {
                         handleSynthesisError(it, callback)
+                    }
+                    // 上面的 `?.onSuccess` / `?.onFailure` 挂在 `withTimeoutOrNull`
+                    // 的**返回值**上，而该返回值已赋给 synthResult（`val synthResult = ...?.onSuccess{...}`）。
+                    // 即：合成成功/失败仍走那两条链；只有**超时**（synthResult==null）
+                    // 会落到下面那个分支。
+                    // ===== 12-03：预热笔超时 ⇒ 回「让路」而不是静默成功 =====
+                    //
+                    // withTimeoutOrNull 返回 null = 超时（或合成被取消）。
+                    // 对预热笔必须显式回 -8（ERROR_INVALID_REQUEST），理由：
+                    //   · U阅 侧 -8 = 「本轮没轮到」，走 preloadYieldIds 通道：
+                    //     不计失败次数（不会累积到「连续 3 次永久跳过」）、不推进、
+                    //     下轮自然重试 —— 正是「这轮被播放挤掉了」该有的语义；
+                    //   · 若什么都不回（只 done），U阅 的 completer 拿 null 判
+                    //     「本轮没备上」，同样不记已备，但日志里看不出原因，
+                    //     下次排障又得重推一遍（本场就是这么花了三轮）；
+                    //   · 绝不能回 SUCCESS：那会让 U阅 以为备好了。
+                    //
+                    // ⚠️ 只在**确实没交付音频**时才回 -8：若音频已写进缓存
+                    //（isAudioOutputted=true，超时点在收尾阶段），回 -8 会让
+                    // U阅 白重备一遍，但下轮会命中缓存直接跳过，无害。
+                    // 保守起见仍按 isAudioOutputted 分流，不制造假让路。
+                    //
+                    // ⚠️ 必须放在 `?.onSuccess/onFailure` **之后**、且用 synthResult 判空：
+                    // 超时那笔根本没走到 onSuccess/onFailure（lambda 没执行完），
+                    // 所以这里不会与它们重复报错。
+                    if (synthResult == null && isPreloadRequest && !isAudioOutputted) {
+                        logger.debug {
+                            "预热超时让路：${synthTimeoutMs}ms 内未出音频，回 -8 不占队列" +
+                                "（第${reqSnapshot.paraIndex + 1}段）"
+                        }
+                        callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
                     }
                 } catch (e: Exception) {
                     // 11-14 用户令（④「合成异常只进 logcat 不落盘」，挂起清单 11-13 记）：
