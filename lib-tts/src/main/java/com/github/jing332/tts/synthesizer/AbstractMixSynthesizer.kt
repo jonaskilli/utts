@@ -433,10 +433,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 本身编译不过，这也是它一直停在「未切」的原因之一。）
             scope.async {
                 // 按段掐①：领到许可后、真正发请求前，发现播放已来 ⇒ 本段放弃
+                //
+                // ===== 12-03（独立复核揪出）：必须 return false，不能 throw =====
+                //
+                // 原来写 `throw CancellationException(...)`，改 async 后有三个问题：
+                //   ① `await()` 会抛 CE ⇒ 被 runCatching 吞掉 ⇒ 本段**不计入 ok**，
+                //      于是「播放到达而正常跳过」被算成**失败**，ok=2/5 会被上层误读成产出不足；
+                //   ② 若 await 前父协程先退出，CE 之外的异常会挂成 Deferred 的未观察异常
+                //      （SupervisorJob 不传播，但会挂账）；
+                //   ③ 语义本来就不是「取消」——本段只是**没轮到**，不是出错。
+                // 改成 `return@withPermit false`：ok 计数准确、无异常挂账、语义直白。
                 gate.withPermit {
                     if (playbackCancelGeneration != 0L) {
                         logger.info { "preload seg-cancelled (播放已到，未开跑段跳过): ${seg.text.take(12)}" }
-                        throw CancellationException("播放到达，未开跑预热段跳过")
+                        return@withPermit false
                     }
                     preloadOne(seg, params)
                 }
