@@ -605,10 +605,30 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 这正是 11-16 那条定案（真机 9.6 秒没声音）要防的事，不能因并发回退。
             //
             // 改为「登记所有在飞的预热 Job，播放来了全掐」。
+            //
+            // ===== 11-29 16:5x：全掐改「按段掐」（真机 15:31–15:41 实测后改版）=====
+            //
+            // ## 数据
+            // 播放每 ~4.5s 来一笔、批 5 段要 25~34s ⇒ 播放笔到达时几乎总有一批在跑，
+            // 整批 cancel 后**已跑一半的段也死掉**：32 笔预热只完成 30 段（0.9 段/批），
+            // U阅 侧缓冲全程 0~6 段，73 次段间衔接 0 次吃缓存（P50 衔接 3.7s）。
+            // 碎片化判据（041 §五.3）<2 段/批 ⇒ 按技术文档 §13.5 改「按段掐」。
+            //
+            // ## 新机制（与 AbstractMixSynthesizer.preloadSegments 同批配套）
+            //   · 自增 `mTtsManager.playbackCancelGeneration`（信号灯）；
+            //   · 预热批里**还没开跑的段**开跑前查信号灯，非 0 即放弃；
+            //   · **已经开跑的段不再取消**——放它跑完（P50 2.8s / P95 7.9s），
+            //     播放笔等它释放插件门，比旧「整批 25~34s」好一个量级；
+            //     旧整批 cancel 只保留在 onStop/destroy（那是要真停）。
+            //
+            // preloadJob 单句柄保留：破窗语义（onStop 取消当前播放）不受影响。
+            mTtsManager?.let { mgr ->
+                if (mgr is com.github.jing332.tts.synthesizer.AbstractMixSynthesizer) {
+                    mgr.playbackCancelGeneration++
+                }
+            }
             preloadJob?.cancel()
             preloadJob = null
-            preloadActiveJobs.forEach { job -> runCatching { job.cancel() } }
-            preloadActiveJobs.clear()
         } else {
             // 预热不打断播放，但仍要保证服务处于前台可运行状态
             reNewWakeLock()
@@ -968,7 +988,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
             // 11-16：两类请求各归各位——
             //   · 播放请求：照旧登记进 synthesizerJob，下一笔请求的破窗才取消得到它；
-            //   · 预热请求：记 preloadJob（兼容单句柄语义）+ preloadActiveJobs（11-29 并发全掐）。
+            //   · 预热请求：记 preloadJob + preloadActiveJobs（11-29 16:5x 起播放到达
+            //     只按段掐〔playbackCancelGeneration〕，本集合仅在 onStop/destroy 全停时取消）。
             if (isPreloadRequest) {
                 preloadJob = newJob
                 preloadActiveJobs.add(newJob)

@@ -403,16 +403,46 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             "preloadSegments: concurrency=$concurrency, segments=${segments.size}"
         }
         val gate = Semaphore(concurrency)
-        return coroutineScope {
-            segments
-                .map { seg ->
-                    async(Dispatchers.IO) {
-                        gate.withPermit { preloadOne(seg, params) }
+        // ===== 11-29 16:5x（真机 15:31–15:41 实测）：协程作用域改 SupervisorJob 独立根 =====
+        //
+        // ## 为什么要换（「按段掐」的地基）
+        // 旧写法 `coroutineScope { segments.map { async {...} } }`：每个 async 子协程
+        // 都挂在本批的 coroutineScope Job 上。服务层掐批（播放笔进 `onSynthesizeText`
+        // 就 `preloadActiveJobs.forEach { cancel() }`）取消的是**整个批 Job**
+        // ⇒ 已在插件里跑了一半的段也被掐死，重头再来。真机数据：播放每 ~4.5s 来一笔、
+        // 批 5 段要 25~34s ⇒ 32 笔预热请求只完成 30 段（0.9 段/批），播放期缓冲恒
+        // 0~6 段、73 次段间衔接 0 次吃缓存——碎片化实锤。
+        //
+        // ## 改法（配合 SystemTtsService 侧的「按段掐」）
+        //   1. 本批改挂 **SupervisorJob 独立根**：批内一段失败/被掐不传染其他段；
+        //   2. 每段开跑前查 `playbackCancelGeneration`（服务层在播放笔到达时自增），
+        //      「还没开跑的段」当场放弃（CancellationException）——这就是按段掐的
+        //      「取消未开始的部分」；
+        //   3. **已经开跑的段不再中途取消**（服务层不再 cancel 批 Job），
+        //      最多让它跑完一段（真机 P50 2.8s / P95 7.9s）——播放笔等它释放插件门，
+        //      比旧「整批 25~34s」好一个量级。
+        //
+        // ⚠️ 服务层配套改动：SystemTtsService 的播放笔到达分支改为
+        // `preloadCancelGeneration++`（不再 forEach cancel），两处必须同批生效。
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val segJobs = segments.map { seg ->
+            scope.launch {
+                // 按段掐①：领到许可后、真正发请求前，发现播放已来 ⇒ 本段放弃
+                gate.withPermit {
+                    if (playbackCancelGeneration != 0L) {
+                        logger.info { "preload seg-cancelled (播放已到，未开跑段跳过): ${seg.text.take(12)}" }
+                        throw CancellationException("播放到达，未开跑预热段跳过")
                     }
+                    preloadOne(seg, params)
                 }
-                .map { it.await() }
-                .count { it }
+            }
         }
+        var ok = 0
+        for (j in segJobs) {
+            runCatching { if (j.await()) ok++ }
+                .onFailure { if (it !is CancellationException) logger.warn { "preload seg error: ${it.message}" } }
+        }
+        return ok
     }
 
     /**
@@ -1200,6 +1230,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
     /** 预热车道并发度。2 = 两笔预热可同时在飞（播放仍为 1，且优先级最高）。 */
     private val preloadLane = Semaphore(2)
+
+    /**
+     * ===== 11-29 16:5x：播放取消代次（「按段掐」的信号灯）=====
+     *
+     * 服务层（SystemTtsService）的播放笔到达时自增；预热段在**开跑前**查它，
+     * 非 0 即放弃——已开跑的段不查（放它跑完，≤3s）。这是「按段掐」取代
+     * 「整批 cancel」的唯一通道；两处必须同批生效，见 preloadSegments 注释。
+     */
+    @Volatile
+    var playbackCancelGeneration: Long = 0L
     // ===== 11-24 00:5x（用户实报「跳段时有时候不能立马出声」）=====
     // 记「上一笔真正拿到合成锁的是谁」：synthesize() 整段持锁，播放请求若排在后面会干等
     //（真机 23:40:39 那笔等了 42s——前一笔卡在插件 30s 超时里）。以前日志里只有时间戳，
