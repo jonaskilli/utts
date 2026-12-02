@@ -27,7 +27,6 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.await
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -427,7 +426,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // `preloadCancelGeneration++`（不再 forEach cancel），两处必须同批生效。
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val segJobs = segments.map { seg ->
-            scope.launch {
+            // 12-03：必须用 async 而非 launch —— launch 返回 Job（无 await），
+            // 下面的 `j.await()` 拿不到返回值，CI 实测报 Unresolved reference 'await'。
+            // async 返回 Deferred<Boolean>，await() 得到 preloadOne 的成功与否，
+            // 正是本函数要统计的 ok 计数。（原提交 814bb9a6 写的就是 launch，
+            // 本身编译不过，这也是它一直停在「未切」的原因之一。）
+            scope.async {
                 // 按段掐①：领到许可后、真正发请求前，发现播放已来 ⇒ 本段放弃
                 gate.withPermit {
                     if (playbackCancelGeneration != 0L) {
