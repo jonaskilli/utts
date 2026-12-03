@@ -1297,7 +1297,36 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 }
             }
 
-            NormalEvent.RequestCountEnded -> logW(getString(R.string.reach_retry_limit))
+            is NormalEvent.RequestCountEnded -> {
+                // 11-30 00:5x：带上下文落盘（书章/reqId/段号）——此前这条事件不带 request，
+                // 服务层走 logW 时 MDC 早已清空 ⇒ 落盘成 `| § |  |  |` 的无主裸行，
+                // 只能沉在页面底部（真机 23:17:2x 有 10 条这样的行）。
+                try {
+                    e.request?.let { req ->
+                        val configId = (req.config.tag as? SystemTtsV2)?.id ?: 0L
+                        org.slf4j.MDC.put("configId", configId.toString())
+                        if (req.roleName.isNotBlank()) org.slf4j.MDC.put("roleName", req.roleName)
+                        if (req.bookName.isNotBlank()) org.slf4j.MDC.put("bookName", req.bookName)
+                        if (req.chapterTitle.isNotBlank())
+                            org.slf4j.MDC.put("chapterTitle", req.chapterTitle)
+                        if (req.reqId.isNotBlank()) org.slf4j.MDC.put("reqId", req.reqId)
+                        if (req.paraIndex >= 0)
+                            org.slf4j.MDC.put("paraIndex", req.paraIndex.toString())
+                        if (req.paraTotal > 0)
+                            org.slf4j.MDC.put("paraTotal", req.paraTotal.toString())
+                    }
+                    logW(getString(R.string.reach_retry_limit))
+                } finally {
+                    // 与「请求音频」行同一套清理口径：逐键摘，不用 clear（防误伤别的上下文）
+                    org.slf4j.MDC.remove("configId")
+                    org.slf4j.MDC.remove("roleName")
+                    org.slf4j.MDC.remove("bookName")
+                    org.slf4j.MDC.remove("chapterTitle")
+                    org.slf4j.MDC.remove("reqId")
+                    org.slf4j.MDC.remove("paraIndex")
+                    org.slf4j.MDC.remove("paraTotal")
+                }
+            }
             is NormalEvent.BgmCurrentPlaying -> {
                 val name = e.source.path.split("/").lastOrNull() ?: e.source.path
                 logI(getString(R.string.current_playing_bgm, "${e.source.volume}, ${name}"))

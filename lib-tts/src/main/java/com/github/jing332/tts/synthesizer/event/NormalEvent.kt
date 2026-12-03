@@ -29,7 +29,13 @@ sealed interface NormalEvent : Event {
         /** 切换到的是性别/中性兜底（而非用户显式备用），日志用词不同 */
         val isFallback: Boolean = false,
     ) : NormalEvent
-    data object RequestCountEnded : NormalEvent
+    // 11-30 00:5x（用户实报「日志一堆乱行」）：补**请求上下文**（bookName/
+    // chapterTitle/reqId/paraIndex）。此前这条事件不带 request，服务层走 logW
+    // 时 MDC 早已清空 ⇒ 落盘成 `| § |  |  |` 的无主裸行，只能沉在页面底部，
+    // 既挂不回卡片也看不出是哪章哪段（真机 23:17:2x 有 10 条这样的行）。
+    data class RequestCountEnded(
+        val request: RequestPayload? = null,
+    ) : NormalEvent
 
     data class BgmCurrentPlaying(val source: BgmSource) : NormalEvent
 }
