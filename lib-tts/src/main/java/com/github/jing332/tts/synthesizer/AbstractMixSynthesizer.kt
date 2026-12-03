@@ -561,9 +561,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             fetchers.forEach { it.join() }
             feeder.join()
         } finally {
-            // 无论正常收尾、致命错误还是外部取消（onStop 破窗），都掐掉 fetcher 与发号
+            // ⚠️ 顺序：先掐 worker（停止继续产生事件），再 flushAll 兜底。
+            // 反过来的话 worker 可能在 flushAll 之后才把事件推进闸门，
+            // 那段日志就永远滞留在缓冲里没人放行（丢行）。
+            // 无论正常收尾、致命错误还是外部取消（onStop 破窗），都掐掉 fetcher 与发号。
             indexCh.close()
             fetcherScope.cancel()
+            // 11-16：兜底——把还没放行的事件按段序全部吐出。
+            // 正常路径下回填循环已把每段 flush 过一遍，这里只剩取消/异常时的残尾。
+            // 12-04 减法复核揪出：删预热时这段兜底被连带删掉，取消时会静默丢日志尾部行。
+            eventGate.flushAll()
         }
     }
 
