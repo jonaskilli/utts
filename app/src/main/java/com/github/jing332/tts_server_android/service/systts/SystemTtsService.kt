@@ -220,11 +220,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         initManager()
     }
 
+    // 12-04（X1 修）：**只完成一次，不再每次 initManager 都重建**。
+    // 旧形态 `mReady = CompletableDeferred()` 会让每一笔在途/新到的合成请求
+    // 在 awaitReady() 处去等「这一次重载跑完」，而 init() 又要抢同一把 mutex，
+    // 于是形成「新请求等 init → init 等旧合成放锁 → 旧合成完成 init 才跑」的串行链。
+    // 实测（12-04 03:39:27）：用户改一次设置，段25 开播被推迟 5.6s。
+    // 语义修正：mReady 表达的是「合成器已构造并完成过首次 init」，重载只是刷新配置，
+    // 不该让调用方重新等一遍。**不需要 onDestroy 复位**——mTtsManager 与 mReady 都是
+    // 实例字段，服务重建即新实例、字段重新初始化，天然一致。
     private var mReady = CompletableDeferred<Unit>()
 
     fun initManager() {
         logger.debug { "initialize or load configruation" }
-        mReady = CompletableDeferred()
         mScope.launch {
             // 🚀 核心初始化同步完成（建好合成器并 init），避免首次播放被 awaitReady 阻塞，
             // 恢复 hunyuan 分支级别的即点即播速度。
@@ -256,7 +263,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             }
 
             mTtsManager!!.init()
-            mReady.complete(Unit)
+            // 已完成过就保持已完成（isCompleted 判据），重载不重置等待信号
+            if (!mReady.isCompleted) mReady.complete(Unit)
 
             // 🚀 预热插件引擎（异步、不阻塞首播）：避免首次播放才现场 eval 大体积插件 JS
             preloadPluginEngines()
@@ -557,10 +565,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             synthesizerJob = mScope.launch(exceptionHandler) {
                 var isAudioOutputted = false
                 try {
-                    // 确保引擎初始化完成后再合成，避免首次播放等待异步预热
-                    awaitReady()
                     // 🛠️ 增加 350 秒总保护（>请求超时上限300秒，给朗读规则处理与重试留足余量）
+                    // 12-04（X1 修）：awaitReady() 原在保护圈**外**——一旦 init 抢不到
+                    // mutex（例如上一笔合成卡死或长段没放锁），这里会无限等下去，
+                    // 下面的 finally 永不执行 ⇒ callback.done() 不调用 ⇒ 客户端队列挂死。
+                    // 把它挪进圈内，让「等初始化」也受同一个总超时约束。
                     withTimeoutOrNull(350000L) {
+                        // 确保引擎初始化完成后再合成，避免首次播放等待异步预热
+                        awaitReady()
                         mTtsManager?.synthesize(
                             params = SystemParams(
                             text = request.charSequenceText.toString(),
