@@ -94,7 +94,6 @@ object ReadCommandFile {
                 put("at", System.currentTimeMillis())
             }
             // tmp + rename：消费方可能正在读，避免读到半截 JSON
-            //（与 SynthesizedAudioCache 的写入口径一致）
             val tmp = File(d, "$FILE_NAME.tmp")
             tmp.writeText(json.toString())
             val ok = tmp.renameTo(file())

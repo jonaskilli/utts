@@ -128,9 +128,8 @@ object SysTtsConfig {
      * 管两件事：①**播放请求**内拆出的多段同时向语音服务请求/解码的路数；
      * ②引擎实例池大小（`poolSizeProvider` 取 max(本值, 2)）。
      *
-     * ⚠️ **不管后台预热**：预热的 3 路并发走独立实现
-     * （`AbstractMixSynthesizer.preloadSegments` 的 concurrency + U阅 `PRELOAD_LANE_COUNT`），
-     * 与本设置无关。旧名「预取」容易让人误以为它就是预热并发，故改名。
+     * 原名「预取」容易让人误以为它是后台预热并发，故 11-30 改名。
+     * 12-04 预热机制已整链删除，本设置现在只服务播放路径（名字与含义已对齐）。
      * 范围 1-8，过高可能触发服务端限流。
      */
     var prefetchConcurrency: Int
