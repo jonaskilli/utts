@@ -262,9 +262,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 textProcessor = mTextProcessor
             }
 
-            mTtsManager!!.init()
-            // 已完成过就保持已完成（isCompleted 判据），重载不重置等待信号
-            if (!mReady.isCompleted) mReady.complete(Unit)
+            try {
+                mTtsManager!!.init()
+            } catch (e: Exception) {
+                // 12-04 复核补：init() 内部多数失败路径是 return@withLock（正常返回），
+                // 但 streamProcessor.init() 等仍可能抛。**必须兜住**——一旦异常逃逸，
+                // 下面那行 complete 就永远不执行，mReady 永久未完成，
+                // 之后每笔合成都会在 awaitReady() 处等满 350s 超时才放行
+                // （不会死锁，因为 awaitReady 已被挪进超时圈内，但听感=每段卡 5 分钟）。
+                logger.error(e) { "initManager: init 抛异常，仍放行等待信号" }
+            } finally {
+                // 无论成功失败都要放行：init 失败时让合成走正常失败路径（有 error 回调、
+                // 有静音占位），比让每笔请求干等 350 秒好得多。
+                if (!mReady.isCompleted) mReady.complete(Unit)
+            }
 
             // 🚀 预热插件引擎（异步、不阻塞首播）：避免首次播放才现场 eval 大体积插件 JS
             preloadPluginEngines()
