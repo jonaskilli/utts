@@ -233,44 +233,46 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     fun initManager() {
         logger.debug { "initialize or load configruation" }
         mScope.launch {
-            // 🚀 核心初始化同步完成（建好合成器并 init），避免首次播放被 awaitReady 阻塞，
-            // 恢复 hunyuan 分支级别的即点即播速度。
-            mTtsManager = mTtsManager ?: MixSynthesizer.global.apply {
-                context.androidContext = appCtx
-                context.event = this@SystemTtsService
-                context.cfg = SynthesizerConfig(
-                    // 修正点：去掉 .value，直接转换为 Long
-                    requestTimeout = { SysTtsConfig.requestTimeout.toLong() },
-                    maxRetryTimes = { SysTtsConfig.maxRetryCount },
-                    retryAppendText = { SysTtsConfig.retryAppendText },
-                    toggleTry = { SysTtsConfig.standbyTriggeredRetryIndex },
-                    streamPlayEnabled = { SysTtsConfig.isStreamPlayModeEnabled },
-                    silenceSkipEnabled = { SysTtsConfig.isSkipSilentAudio },
-                    bgmShuffleEnabled = { SysTtsConfig.isBgmShuffleEnabled },
-                    restartOnMaxRetryMode = { SysTtsConfig.restartOnMaxRetryMode },
-                    audioParams = {
-                        AudioParams(
-                            speed = SysTtsConfig.audioParamsSpeed,
-                            volume = SysTtsConfig.audioParamsVolume,
-                            pitch = SysTtsConfig.audioParamsPitch
-                        )
-                    },
-                    loudnessMaxGain = { SysTtsConfig.loudnessMaxGain },
-                    segmentPauseMs = { SysTtsConfig.segmentPauseMs },
-                    prefetchConcurrency = { SysTtsConfig.prefetchConcurrency }
-                )
-                textProcessor = mTextProcessor
-            }
-
+            // 12-04 复核补（第二刀）：try 必须包住**整个 body**，不能只包 init() 一行。
+            // 原来只包 init()，而上面那段 `MixSynthesizer.global.apply{...}` 构造块一旦抛
+            // （SynthesizerConfig 里的 lambda 捕获、AudioParams 初始化、textProcessor 赋值
+            // 都可能抛），异常会直接逃逸出 launch ⇒ mReady 永不 complete ⇒ 老病复发：
+            // 之后每笔合成在 awaitReady() 处等满 350s（听感=每段卡 5 分钟）。
             try {
+                // 🚀 核心初始化同步完成（建好合成器并 init），避免首次播放被 awaitReady 阻塞，
+                // 恢复 hunyuan 分支级别的即点即播速度。
+                mTtsManager = mTtsManager ?: MixSynthesizer.global.apply {
+                    context.androidContext = appCtx
+                    context.event = this@SystemTtsService
+                    context.cfg = SynthesizerConfig(
+                        // 修正点：去掉 .value，直接转换为 Long
+                        requestTimeout = { SysTtsConfig.requestTimeout.toLong() },
+                        maxRetryTimes = { SysTtsConfig.maxRetryCount },
+                        retryAppendText = { SysTtsConfig.retryAppendText },
+                        toggleTry = { SysTtsConfig.standbyTriggeredRetryIndex },
+                        streamPlayEnabled = { SysTtsConfig.isStreamPlayModeEnabled },
+                        silenceSkipEnabled = { SysTtsConfig.isSkipSilentAudio },
+                        bgmShuffleEnabled = { SysTtsConfig.isBgmShuffleEnabled },
+                        restartOnMaxRetryMode = { SysTtsConfig.restartOnMaxRetryMode },
+                        audioParams = {
+                            AudioParams(
+                                speed = SysTtsConfig.audioParamsSpeed,
+                                volume = SysTtsConfig.audioParamsVolume,
+                                pitch = SysTtsConfig.audioParamsPitch
+                            )
+                        },
+                        loudnessMaxGain = { SysTtsConfig.loudnessMaxGain },
+                        segmentPauseMs = { SysTtsConfig.segmentPauseMs },
+                        prefetchConcurrency = { SysTtsConfig.prefetchConcurrency }
+                    )
+                    textProcessor = mTextProcessor
+                }
+
                 mTtsManager!!.init()
             } catch (e: Exception) {
-                // 12-04 复核补：init() 内部多数失败路径是 return@withLock（正常返回），
-                // 但 streamProcessor.init() 等仍可能抛。**必须兜住**——一旦异常逃逸，
-                // 下面那行 complete 就永远不执行，mReady 永久未完成，
-                // 之后每笔合成都会在 awaitReady() 处等满 350s 超时才放行
-                // （不会死锁，因为 awaitReady 已被挪进超时圈内，但听感=每段卡 5 分钟）。
-                logger.error(e) { "initManager: init 抛异常，仍放行等待信号" }
+                // init() 内部多数失败路径是 return@withLock（正常返回），但
+                // streamProcessor.init() 等仍可能抛；构造块也可能抛。**必须兜住**。
+                logger.error(e) { "initManager: 初始化抛异常，仍放行等待信号" }
             } finally {
                 // 无论成功失败都要放行：init 失败时让合成走正常失败路径（有 error 回调、
                 // 有静音占位），比让每笔请求干等 350 秒好得多。
@@ -278,7 +280,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             }
 
             // 🚀 预热插件引擎（异步、不阻塞首播）：避免首次播放才现场 eval 大体积插件 JS
-            preloadPluginEngines()
+            // 12-04 复核补：它自己也 launch 一层且内部 runCatching，但外层的 fork 仍可能抛
+            // （协程调度层异常），补一层兜底，别让它把 initManager 的收尾带崩。
+            runCatching { preloadPluginEngines() }
+                .onFailure { logger.warn { "initManager: preloadPluginEngines 抛异常 ${it.message}" } }
         }
     }
 
@@ -621,6 +626,21 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         }
                     }?.onFailure {
                         handleSynthesisError(it, callback)
+                    } ?: run {
+                        // 12-04 复核补（第三刀）：withTimeoutOrNull 返回 null 有两个来源——
+                        //   ① 350s 超时；② mTtsManager 为 null（init 彻底失败后兜底没救回来）。
+                        // 两种情况原代码都走「?.onSuccess / ?.onFailure 全跳过」这条死路：
+                        // 既不调 callback.error()、也不打任何日志。后果有两条：
+                        //   · 客户端收不到 error，只能等自己的看门狗（U阅 96s）判死；
+                        //   · UTTS 侧这段**完全日志空白**，真机排障看不出「卡在哪」，
+                        //     只会以为「没收到请求」——11-13 冻结那次就是这么误判的。
+                        // 两种都是明确失败，必须让调用方知道。
+                        if (mTtsManager == null) {
+                            logE("Synthesize aborted: mTtsManager 为 null（初始化失败未恢复）")
+                        } else {
+                            logE("Synthesize timeout: 350s 保护圈超时（awaitReady 或 synthesize 未返回）")
+                        }
+                        callback.error(TextToSpeech.ERROR_SYNTHESIS)
                     }
                 } catch (e: Exception) {
                     // 11-14 用户令（④「合成异常只进 logcat 不落盘」，挂起清单 11-13 记）：
