@@ -274,6 +274,14 @@ internal class DefaultResultProcessor(
                     }
                 }
 
+                // ⚠️ flush() 必须在 setGain/setVolume **之前**（12-06 复核修正）。
+                // 两个处理器的 setGain/setVolume 会置 rampSamplesRemaining = RAMP_SAMPLES（1600），
+                // 而 onFlush() 实现是 `currentGain = targetGain; rampSamplesRemaining = 0`——
+                // 即「立刻到位、取消渐变」。原先顺序是 set 在前、flush 在后，
+                // ⇒ 刚设好的 1600 样本渐变被当场压平，等于 ramp 完全失效，全部硬跳变。
+                // 现在先 flush 清场，再设值，渐变得以保留。
+                p.flush()
+
                 if (needsLoudness) {
                     loudnessAudioProcessor.setGain(loudnessInfo.gain)
                 }
@@ -282,7 +290,6 @@ internal class DefaultResultProcessor(
                     outputVolumeAudioProcessor.setVolume(outputVolume)
                 }
 
-                p.flush()
                 processor = p
             }
 
@@ -382,6 +389,9 @@ internal class DefaultResultProcessor(
                     config = config,
                     chars = chars,
                     voicedSeconds = voicedSeconds,
+                    // 传 reqId：重试会递归回到 requestAndProcess 并重复走到这里，
+                    // 不加这个参数会把同一段音频的测量重复计入加权平均（12-06 复核指出）
+                    reqId = request.reqId,
                 )
                 speedSamplingProcessor.resetStats()
             }

@@ -72,16 +72,16 @@ object LegacyAudioParamsCleaner {
                 }
             }.onFailure { logger.warn(it) { "clean config audioParams failed" } }
 
-            // ── 2. 插件表：audioParams 重置为默认 ──
+            // ── 2. 插件表：只改 audioParams 这一列 ──
+            //
+            // ⚠️ 绝不能用「getAllMeta() 逐条改 + update() 写回」的写法（12-06 复核拦下）：
+            // getAllMeta 的 SQL 里 code 是 `'' AS code`，而 update() 是 @Update 整行 UPDATE，
+            // 生成 SQL 含 code = ? 并绑定实体里的空串 ⇒ **插件 JS 源码会被全部覆盖成空串**。
+            // 这是仓库里有三处警告的旧坑（11-15 实锤：点朗读完全没声音、满屏 Object PluginJS not found），
+            // 只能重装插件恢复。既然本清理只改一列，就用单列 UPDATE，从 SQL 层杜绝碰 code。
             runCatching {
-                val plugins = dbm.pluginDao.getAllMeta()  // 含 audioParams 列且不带 code，轻量
-                val dirty = plugins
-                    .filter { it.audioParams != AudioParams() }
-                    .map { it.copy(audioParams = AudioParams()) }
-                if (dirty.isNotEmpty()) {
-                    dbm.pluginDao.update(*dirty.toTypedArray())
-                    touchedPlugins = dirty.size
-                }
+                dbm.pluginDao.clearAllAudioParams()
+                touchedPlugins = -1   // -1 = 走的是整表单列更新，无逐条计数
             }.onFailure { logger.warn(it) { "clean plugin audioParams failed" } }
 
             // ── 3. 全局：SharedPreferences 三项归 1.0 ──
@@ -101,7 +101,8 @@ object LegacyAudioParamsCleaner {
             pref.edit().putBoolean(MARKER_KEY, true).apply()
             logger.info {
                 "legacy audio params cleaned: configs=$touchedConfigs " +
-                        "plugins=$touchedPlugins global=$touchedGlobal"
+                        "plugins=${if (touchedPlugins == -1) "all-columns" else touchedPlugins} " +
+                        "global=$touchedGlobal"
             }
         }.onFailure {
             logger.warn(it) { "legacy audio params clean aborted" }

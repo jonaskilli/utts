@@ -100,6 +100,9 @@ object SpeakerSpeedManager {
     /** 全学结束后，每多少段抽 1 段继续学 */
     private const val SPARSE_LEARN_INTERVAL = 8
 
+    /** 近期请求去重窗口大小（并发预取下要能记住多笔，单槽不够） */
+    private const val RECENT_REQ_CAPACITY = 16
+
     /** 加权平均的权重上限（等效时间常数约 9 段，与响度均衡一致） */
     private const val MAX_AVERAGE_WEIGHT = 8
 
@@ -129,7 +132,24 @@ object SpeakerSpeedManager {
     private var userSpeedProvider: () -> Float = { 1f }
 
     private val sparseCounters = mutableMapOf<String, Int>()
-    private var lastAnalysisReq: Triple<String, String, Boolean>? = null
+
+    /**
+     * 近期已判过的请求：(reqId → 结论)，容量 [RECENT_REQ_CAPACITY] 的 LRU。
+     *
+     * ⚠️ 原实现是**单槽** `Triple`（12-06 复核发现的问题）：
+     * 预取并发下 A 段判完 → B 段判完覆盖槽位 → A 段重试回来时 reqId 已失配
+     * ⇒ 又推进一次 sparseCounters ⇒ 实际采样率低于设计的 1/8。
+     * 单个槽位只能记住「最近一次」，而并发场景下「最近一次」往往不是「当前这次」。
+     * 改成有界 LRU（LinkedHashMap accessOrder=true）后，重试只要还在窗口内就能命中。
+     */
+    /** 已记录过的请求键（防重试重复计量），与 [recentReqs] 分开维护语义 */
+    private val recordedReqs = LinkedHashSet<String>()
+
+    private val recentReqs = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > RECENT_REQ_CAPACITY
+        }
+    }
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
@@ -191,6 +211,9 @@ object SpeakerSpeedManager {
 
     fun learnedSpeakerCount(): Int = stats().size
 
+    /** 去重键：发音人 + 请求 id（不同发音人的同一 reqId 不应互相命中） */
+    private fun reqKey(speakerKey: String, reqId: String): String = "$speakerKey#$reqId"
+
 
     /**
      * 本段是否需要测量（稀疏采样）。
@@ -203,10 +226,9 @@ object SpeakerSpeedManager {
         if (config == null || !enabledProvider()) return false
         val key = speakerKey(config)
         return synchronized(lock) {
+            // 同一笔请求（含其全部重试）只判一次：查有界 LRU，不是单槽
             if (reqId.isNotEmpty()) {
-                lastAnalysisReq?.let { (lastKey, lastReq, lastResult) ->
-                    if (lastReq == reqId && lastKey == key) return@synchronized lastResult
-                }
+                recentReqs[reqKey(key, reqId)]?.let { return@synchronized it }
             }
             val stat = stats()[key]
             val result = if (stat == null || stat.count < FULL_LEARN_SAMPLES) {
@@ -221,7 +243,7 @@ object SpeakerSpeedManager {
                     false
                 }
             }
-            if (reqId.isNotEmpty()) lastAnalysisReq = Triple(key, reqId, result)
+            if (reqId.isNotEmpty()) recentReqs[reqKey(key, reqId)] = result
             result
         }
     }
@@ -236,16 +258,28 @@ object SpeakerSpeedManager {
         config: TtsConfiguration?,
         chars: Int,
         voicedSeconds: Float,
+        reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
         if (chars < 2 || voicedSeconds <= 0.05f) return
+        val key = speakerKey(config)
+        // 同一笔请求（含重试）只记一次，否则重试会把同一段音频重复计入加权平均
+        if (reqId.isNotEmpty()) {
+            val duplicated = synchronized(lock) { !recordedReqs.add(reqKey(key, reqId)) }
+            if (duplicated) return
+            // 有界：超出容量丢最早的（LinkedHashSet 保插入序）
+            synchronized(lock) {
+                while (recordedReqs.size > RECENT_REQ_CAPACITY) {
+                    recordedReqs.remove(recordedReqs.first())
+                }
+            }
+        }
         val cps = chars / voicedSeconds
         // 物理合理区间外的测量直接丢弃（多为音频异常/静音识别失败）
         if (cps < 1.0f || cps > 20f) {
             logger.debug { "speed measure out of range: cps=$cps chars=$chars dur=$voicedSeconds" }
             return
         }
-        val key = speakerKey(config)
         recordLocked(key, cps, displayNameOf(config))
     }
 
@@ -253,7 +287,8 @@ object SpeakerSpeedManager {
         synchronized(lock) {
             cachedStats = linkedMapOf()
             sparseCounters.clear()
-            lastAnalysisReq = null
+            recentReqs.clear()
+            recordedReqs.clear()
             fileLoaded = true
             deleteFileLocked()
         }

@@ -74,6 +74,28 @@ interface PluginDao {
     @Update
     fun update(vararg data: Plugin)
 
+    /**
+     * 只把插件表的 audioParams 列整体归零（12-06 新增，供 LegacyAudioParamsCleaner 使用）。
+     *
+     * ## 为什么不能用 update() 遍历写回
+     *
+     * `getAllMeta()` / `getAllWithoutCode()` 的 SQL 里 code 是 `'' AS code`（刻意不取大字段，
+     * 避免 CursorWindow OOM）。而 [update] 是 Room 的 `@Update`，**整行 UPDATE**，
+     * 生成 SQL 含 `code = ?` 并绑定 `entity.getCode()`。
+     * ⇒ 把 code='' 的对象丢给 update()，**会把插件 JS 源码覆盖成空串**。
+     *
+     * 这个坑仓库里有三处警告（11-15 实锤过：点朗读完全没声音、满屏 `Object PluginJS not found`），
+     * 见 PluginManagerScreen / SpeechServiceFactory 的注释。本次清理器一度踩中，改为单列 UPDATE 规避。
+     *
+     * ## 为什么用固定字符串 '{}'
+     *
+     * `AudioParams` 是 @Embedded 前的序列化列（TypeConverter 存 JSON），
+     * 空对象默认序列化即 `{}`，与 `AudioParams()` 等价。
+     * 不传参是为了让这条 SQL 只改一列、不碰其余任何字段，语义最窄最安全。
+     */
+    @Query("UPDATE plugin SET audioParams = '{}'")
+    fun clearAllAudioParams()
+
     @Query("SELECT * FROM plugin WHERE pluginId = :pluginId ")
     fun getByPluginId(pluginId: String): Plugin?
 
