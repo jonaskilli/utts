@@ -5,7 +5,21 @@ data class SystemParams(
     val speed: Float = 1f,
     val volume: Float = 1f,
     val pitch: Float = 1f,
-    val requestTimeout: Long = 5000L
+    val requestTimeout: Long = 5000L,
+    // 12-05：调用方随请求带来的书/章（U阅 Bundle 的 book_name/chapter_title，
+    // 与同一个 Bundle 里的 para_index/para_total **同一次采样**）。
+    //
+    // 为什么要它们：RequestPayload 的 paraIndex/paraTotal 来自 Bundle（调用方事实），
+    // 而 bookName/chapterTitle 一直来自**朗读规则解析结果**——两者不同源，
+    // 于是「章名段」（每章第 0 段，正文就是章标题）会被规则沿用成上一章，
+    // 真机 12-05 21:15 实录：026 的章名卡记到 025 名下、每章列表从 2/M 开始。
+    // 本字段非空时由 AbstractMixSynthesizer 覆盖规则值（空串仍用规则值，兼容旧调用方）。
+    //
+    // ⚠️ 与 paraIndex 不同，这里**不新增一路独立参数**：params 会被逐段 copy
+    //（`params.copy(text = segment.text)`），放在 params 上天然跟着每个片段走，
+    // 不必改 synthesize/executeSynthesis/produceSegments 四层签名。
+    val bookName: String = "",
+    val chapterTitle: String = "",
 )
 
 /**

@@ -281,7 +281,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         segmentKey: Int = -1,
     ) {
         val request = RequestPayload(
-            params, config, roleName, failoverFromTag, bookName, chapterTitle,
+            params, config, roleName, failoverFromTag,
+            // 12-05：书/章优先用**调用方随请求带来的那一份**（SystemParams，来自 U阅 Bundle，
+            // 与 paraIndex/paraTotal 同源）；调用方没带（空串）才用朗读规则的解析值。
+            // 为什么必须在这里覆盖而不是在服务层日志：请求行、获取成功子行、取消子行、
+            // 重试/备用递归全都从这一个 RequestPayload 取书章 —— 在服务层按「最新一笔」
+            // 猜，子行与主行必然各写各的（12-05 真机就是 025 的分组里混着 026 的段号）。
+            bookName = params.bookName.ifBlank { bookName },
+            chapterTitle = params.chapterTitle.ifBlank { chapterTitle },
             reqId = reqId.ifEmpty { "r" + System.identityHashCode(params).toString(36) + System.nanoTime().toString(36).takeLast(6) },
             paraIndex = paraIndex,
             paraTotal = paraTotal,

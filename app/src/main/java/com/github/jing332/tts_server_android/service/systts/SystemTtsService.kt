@@ -143,6 +143,23 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         const val PARAM_PARA_TOTAL = "para_total"
 
         /**
+         * 12-05：调用方随 Bundle 带来的书/章（U阅 `synthesizeToFile` 时写，
+         * `doSynthesizeText` 里与 `para_index`/`para_total` **同一次采样**）。
+         *
+         * 为什么要它（真机 12-05 21:15 实锤）：日志行的书/章一直取自**朗读规则
+         * 返回的 book/chapter**，而规则是「解析出来的」——章名段（每章第 0 段，
+         * 正文就是「026 这蛮牛真的很欠」这种标题）解析时会走
+         * `getChapterTitleIfHeading`（只认 `第N章`/序章/楔子…）→ 不命中
+         * → meta/locate 都还停在**上一章** → 沿用上一章，于是日志里
+         * 「026 的章名卡」被记成 025、026 章列表从 2/N 开始、章名卡整体错位一章。
+         *
+         * Bundle 这两个键是调用方自己的事实（它拿它们算缓存键），与段号同源，
+         * 不受规则解析时序影响 ⇒ 有值时优先用，空串时退回规则值（兼容旧调用方）。
+         */
+        const val PARAM_BOOK_NAME = "book_name"
+        const val PARAM_CHAPTER_TITLE = "chapter_title"
+
+        /**
          * 11-15（任务书-U阅批量提交多段）：一次请求带多段并并行合成。
          *
          * 格式：JSON `{"segments":[{"text":"...","paraIndex":12}, ...]}`，
@@ -448,6 +465,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     @Volatile
     internal var currentParaTotal: Int = 0
 
+    // 12-05：本笔请求由**调用方 Bundle**带来的书/章（与 para_index/para_total 同一次采样）。
+    // 用途：随 SystemParams 一路带到 RequestPayload，覆盖朗读规则解析出的书/章
+    //（规则对「章名段」会沿用上一章，见 PARAM_CHAPTER_TITLE 注释）。
+    @Volatile
+    internal var currentBookName: String = ""
+    @Volatile
+    internal var currentChapterTitle: String = ""
+
     /**
      * 11-15（任务书-U阅批量提交多段）：本笔请求携带的批量段列表。
      * null = 单段路径（旧调用方/未启用批量），行为与改动前完全一致。
@@ -551,6 +576,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 只能在这里暂存、由 synthesize 内的 NormalEvent.Request 处理时取用（见 currentPara*）。
         currentParaIndex = request.params.getInt(PARAM_PARA_INDEX, -1)
         currentParaTotal = request.params.getInt(PARAM_PARA_TOTAL, 0)
+        // 12-05：书/章同源快照（与上面两个段号字段同一次读、同一份 Bundle）。
+        // 有值时日志归属一律用它——规则返回值对「章名段」会滞后一章（见 PARAM_CHAPTER_TITLE 注释）。
+        currentBookName = request.params.getString(PARAM_BOOK_NAME)?.trim().orEmpty()
+        currentChapterTitle = request.params.getString(PARAM_CHAPTER_TITLE)?.trim().orEmpty()
         // 11-15：批量段列表（可空）。解析失败按单段路径处理，绝不因此整笔失败。
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
 
@@ -592,7 +621,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         mTtsManager?.synthesize(
                             params = SystemParams(
                             text = request.charSequenceText.toString(),
-                            requestTimeout = SysTtsConfig.requestTimeout.toLong()
+                            requestTimeout = SysTtsConfig.requestTimeout.toLong(),
+                            // 12-05：书/章随 SystemParams 一路带到 RequestPayload
+                            //（与 paraIndex/paraTotal 同源，见 SystemParams 注释）。
+                            // 有值时覆盖朗读规则的解析值——规则对「章名段」会沿用上一章。
+                            bookName = currentBookName,
+                            chapterTitle = currentChapterTitle
                         ),
                             forceConfigId = cfgId,
                             // 11-14：段落位置接力（onSynthesizeText 从 Bundle 读的成员变量）。
@@ -1217,11 +1251,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         if (e.request.roleName.isNotBlank())
                             org.slf4j.MDC.put("roleName", e.request.roleName)
                         // 书/章（v1.7，用户 11-10「日志分小说、分章节」）：同走 MDC 落盘，
-                        // 重启后旧日志行仍按书/章归组。空串不写——老的三种解析格式原样兼容
-                        if (e.request.bookName.isNotBlank())
-                            org.slf4j.MDC.put("bookName", e.request.bookName)
-                        if (e.request.chapterTitle.isNotBlank())
-                            org.slf4j.MDC.put("chapterTitle", e.request.chapterTitle)
+                        // 重启后旧日志行仍按书/章归组。空串不写——老的三种解析格式原样兼容。
+                        // 12-05：`e.request.bookName/chapterTitle` 这一对**已经**在
+                        // AbstractMixSynthesizer 里被 Bundle 值覆盖过（见 SystemParams 注释），
+                        // 所以这里直接用即可：同一条请求的主行/子行/取消行取的是同一份事实。
+                        val logBook = e.request.bookName
+                        val logChapter = e.request.chapterTitle
+                        if (logBook.isNotBlank())
+                            org.slf4j.MDC.put("bookName", logBook)
+                        if (logChapter.isNotBlank())
+                            org.slf4j.MDC.put("chapterTitle", logChapter)
                         // 11-13：请求实例 id 随行落盘。并发两笔时成功/失败子行靠它挂回自己
                         // 那张卡——此前只按顺序就近挂，实测错配（「爷爷，」卡上挂着
                         // 「他说，」的 0.9s/50.7KB），自己的成功行掉成孤立裸行。
@@ -1237,8 +1276,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 11-13：登记在途请求 id —— 被打断时（破窗/onStop）据此补「已取消」子行
                         if (e.request.reqId.isNotBlank()) {
                             currentReqId = e.request.reqId
-                            currentReqBook = e.request.bookName
-                            currentReqChapter = e.request.chapterTitle
+                            currentReqBook = logBook
+                            currentReqChapter = logChapter
                         }
                         logI("请求音频：" + e.request.text())
                         // 降级兜底提示：规则 JS 分析失败会把文本直接投给兜底标签，
