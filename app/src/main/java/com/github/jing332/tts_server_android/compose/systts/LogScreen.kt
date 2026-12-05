@@ -52,10 +52,7 @@ import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -1588,20 +1585,27 @@ internal fun LogScreen(
     // 点章节签跳章：上层可借此同步「当前章」用于筛选联动
     onJumpToChapter: ((book: String, chapter: String) -> Unit)? = null,
     // 11-20「日志栏喇叭」（用户令：像阅读里的喇叭功能）：
-    // 请求卡右侧的喇叭键，点开两个动作——
-    //   ① 重新合成：删掉该段在 U阅 侧的缓存并让 UTTS 跳过合成缓存、重新合成一遍
-    //      （对话重新请求，避免一直听旧音频）；
-    //   ② 从这段开始读：通知 U阅 朗读服务从该段起连续朗读（可跨章）。
-    // 判据：必须有 onSpeakerAction（宿主提供）；书/章/段任一缺失则不画喇叭。
+    // 请求卡右侧的键，**单击/长按各一个动作**。
+    //
+    // ===== 12-06 改版（用户定稿）=====
+    // 旧版：单击=试听、长按=菜单（重新合成/从这段开始读）。
+    // 现改为：
+    //   ① 单击 = **从这段开始朗读**（通知 U阅 朗读服务从该段起连续朗读，可跨章）；
+    //   ② 长按 = **播放本段音频**（旧"试听"动作原样保留，只是从单击挪到长按）；
+    //   ③ 「重新合成」**删除**（用户判断「感觉 UTTS 里这个没用」）。
+    //      （它原本是"删掉该段 wav 缓存后走整链重合成一遍"，是换角色音色后让
+    //       长期缓存跟着变的唯一入口；删掉后换音色要让旧段变声只能清全部音频缓存。
+    //       用户已知悉并选择删除。）
+    // 图标从 🔊 改成 ▶：单击语义已从"试听（不打断朗读）"变成"从这段开始朗读
+    //（会跳段、打断朗读）"，误触代价不同，图形要让行为一眼可辨。
+    //
+    // 判据：必须有 onSpeakerAction（宿主提供）；书/章/段任一缺失则不画键。
     // 段号 paraIndex 是本页唯一可靠的定位依据（日志行由 U阅 的 Bundle 带入）。
-    onSpeakerAction: ((
-        entry: LogEntry,
-        resynthesize: Boolean,
-    ) -> Unit)? = null,
-    // 11-20「试听这一段」：喇叭**单击**动作（照阅读端段落喇叭）。
+    onSpeakerAction: ((entry: LogEntry) -> Unit)? = null,
+    // 12-06：长按＝播放本段音频（原「11-20 试听这一段」）。
     // 有缓存播成品、没缓存现场合成；两条路都用独立播放器，**不打断** U阅 正在进行的朗读。
-    // null=单击退化为打开菜单（只有 onSpeakerAction 的宿主可用）。
-    onAuditionSegment: ((entry: LogEntry) -> Unit)? = null,
+    // null=长按什么都不做（只保留单击的"从这段开始朗读"）。
+    onPlaySegment: ((entry: LogEntry) -> Unit)? = null,
     // 章条右侧「切换章」键（11-11 用户指出「切换书有键、切换章没有」）：
     // 与「切换书」对称——书条右端弹书单，章条右端弹章节列表。
     // 始终传非 null（用户令「始终显示」）：只有一章的书也显示，点了能看见确实只有一章。
@@ -2974,12 +2978,11 @@ internal fun LogScreen(
                                     if (onSpeakerAction != null) {
                                         Box(modifier = Modifier.size(22.dp)) {
                                             if (isSpeakerEligible(head)) {
-                                                var showSpeakerMenu by remember(head) { mutableStateOf(false) }
-                                                // 11-20 修「长按喇叭会触发长按日志多选」：
+                                                // 11-20 修「长按键会触发长按日志多选」：
                                                 // 拖选手势挂列表 Initial 通道、先于子节点拿到事件，
-                                                // 只判「按住 400ms 不动」不看落点——喇叭长按抢不过它。
+                                                // 只判「按住 400ms 不动」不看落点——本键长按抢不过它。
                                                 // 这里把自己的窗口矩形登记给家长（见 speakerHitRects 注释），
-                                                // 长按下指命中即整笔放行，菜单归喇叭自己弹。
+                                                // 长按下指命中即整笔放行，长按动作归本键自己处理。
                                                 DisposableEffect(head) {
                                                     onDispose { speakerHitRects.remove(head) }
                                                 }
@@ -2995,45 +2998,28 @@ internal fun LogScreen(
                                                                 ),
                                                             )
                                                         }
+                                                        // ===== 12-06（用户定稿）：单击/长按对调 =====
+                                                        // 单击 = 从这段开始读（会跳段、打断朗读）
+                                                        // 长按 = 播放本段（原"试听"，不打断朗读）
+                                                        // 「重新合成」已按用户令删除，菜单随之撤掉。
+                                                        // 文案与阅读页对齐：那边单击是「播放该段音频」、
+                                                        // 长按是「从该段开始连续朗读」（ContentTextView.kt）。
                                                         .combinedClickable(
-                                                            onLongClick = { showSpeakerMenu = true },
-                                                            onClickLabel = "试听这一段",
-                                                            onLongClickLabel = "更多操作",
-                                                            onClick = {
-                                                                if (onAuditionSegment != null) {
-                                                                    onAuditionSegment(head)
-                                                                } else {
-                                                                    showSpeakerMenu = true
-                                                                }
-                                                            },
+                                                            onClickLabel = "从这段开始朗读",
+                                                            onLongClickLabel = "播放本段音频",
+                                                            onClick = { onSpeakerAction?.invoke(head) },
+                                                            onLongClick = { onPlaySegment?.invoke(head) },
                                                         ),
                                                     contentAlignment = Alignment.Center,
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Default.VolumeUp,
-                                                        contentDescription = "试听这一段（长按更多）",
+                                                        // ▶ 而非 🔊：单击语义已从「试听」变成「从这段开始读」，
+                                                        // 后者会跳段、打断朗读，误触代价不同，图形要让行为一眼可辨。
+                                                        imageVector = Icons.Default.PlayArrow,
+                                                        contentDescription = "从这段开始朗读（长按播放本段音频）",
                                                         modifier = Modifier.size(15.dp),
                                                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                                                                     .copy(alpha = 0.78f)
-                                                    )
-                                                }
-                                                DropdownMenu(
-                                                    expanded = showSpeakerMenu,
-                                                    onDismissRequest = { showSpeakerMenu = false }
-                                                ) {
-                                                    DropdownMenuItem(
-                                                        text = { Text("重新合成") },
-                                                        onClick = {
-                                                            showSpeakerMenu = false
-                                                            onSpeakerAction?.invoke(head, true)
-                                                        }
-                                                    )
-                                                    DropdownMenuItem(
-                                                        text = { Text("从这段开始读") },
-                                                        onClick = {
-                                                            showSpeakerMenu = false
-                                                            onSpeakerAction?.invoke(head, false)
-                                                        }
                                                     )
                                                 }
                                             }

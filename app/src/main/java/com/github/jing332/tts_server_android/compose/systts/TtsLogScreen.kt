@@ -1049,44 +1049,45 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             onAtBottomChanged = { atListBottom = it },
             // 切过去时强制滚底（见 LogScreen 里 autoScrollToBottom 的注释）
             jumpToLiveTick = jumpToLiveTick,
-            // 11-20「日志栏喇叭」：卡右上喇叭 → 两个动作。
-            // resynthesize=true：先让 U阅 删该段缓存、再读该段原文送合成。
-            //   这样做而不是在本页直接发合成请求：本页拿不到「该段最终的合成文本」
-            //   （规则跑完后会加音效标记、拆句、换角色音色），只有 U阅 重新走一遍
-            //   整链才与正常朗读同源。
-            // resynthesize=false：只写命令文件，由 U阅 从该段起连续朗读。
-            onSpeakerAction = { entry, resynthesize ->
+            // 12-06（用户定稿）：单击=从这段开始朗读，长按=播放本段音频，
+            // 「重新合成」已删（用户判断 UTTS 里没用）。
+            //
+            // 单击：只写命令文件，由 U阅 从该段起连续朗读（可跨章）。
+            // 为什么不在这里直接播：跳页/高亮/跨章续播全在 U阅 的朗读服务里，
+            // UTTS 只知道"要读哪一段"，真正执行必须交回 U阅（见 ReadCommandFile）。
+            //
+            // 文案与阅读页对齐（U阅 ContentTextView.kt）：
+            //   阅读页单击 =「播放该段音频」、长按 =「从该段开始连续朗读」；
+            //   本页手势与它相反（单击=连续朗读），所以文案必须点名动作，
+            //   不能只写「朗读」，否则两边说法打架。
+            onSpeakerAction = { entry ->
                 com.github.jing332.tts_server_android.service.systts.help.ReadCommandFile
                     .writePlayFrom(
                         book = entry.bookName,
                         chapterTitle = entry.chapterTitle,
                         chapterIndex = -1, // 日志行不带章序，由 U阅 按章标题自行解析
                         segIndex = entry.paraIndex,
-                        singleParagraph = resynthesize,
-                        purgeCache = resynthesize,
+                        singleParagraph = false,
+                        purgeCache = false,
                     ).let { ok ->
                         context.toast(
-                            if (ok) {
-                                if (resynthesize) "已请求重新合成该段"
-                                else "已通知从该段开始朗读"
-                            } else {
-                                "操作失败：无法写入朗读命令"
-                            }
+                            if (ok) "已通知从该段开始连续朗读"
+                            else "操作失败：无法写入朗读命令"
                         )
                     }
             },
-            // 11-20「试听这一段」：喇叭单击（照阅读端段落喇叭）。
+            // 长按：播放本段音频（原「试听这一段」动作原样搬过来）。
             // 走 TaggedTtsPreviewPlayer（独立播放器：不触发 BGM、不进朗读队列、
-            // 不落服务日志）。
-            // 与「重新合成」的关键区别：**不打断** U阅 正在进行的朗读。
-            onAuditionSegment = { entry ->
+            // 不落服务日志），**不打断** U阅 正在进行的朗读。
+            onPlaySegment = { entry ->
                 val entity = entry.configId
                     .takeIf { it > 0L }
                     ?.let { com.github.jing332.database.dbm.systemTtsV2.get(it) }
                 val text = com.github.jing332.tts_server_android.compose.systts.boldBodyOf(entry)
                 if (entity == null || text.isBlank()) {
-                    context.toast("无法试听：这条日志找不到对应配置项或正文")
+                    context.toast("无法播放：这条日志找不到对应配置项或正文")
                 } else {
+                    context.toast("播放本段音频")
                     com.github.jing332.tts.TaggedTtsPreviewPlayer.play(context, entity, text)
                 }
             },
