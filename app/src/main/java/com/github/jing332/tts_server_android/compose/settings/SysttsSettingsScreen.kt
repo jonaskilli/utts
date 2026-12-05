@@ -88,6 +88,22 @@ internal fun ColumnScope.SysttsSettingsScreen(
         mutableIntStateOf(SpeakerSpeedManager.learnedSpeakerCount())
     }
 
+    // 整体调节入口（12-06 方案 A）：放在「朗读与播放」**第一项**（用户令「这个要放朗读与播放第一个」）。
+    // 与 ⋮ 菜单打开的是同一个弹窗、同一份配置：听朗读时用 ⋮ 就近调，
+    // 在设置页时也不用退出去，两处等价。
+    var showGlobalAudioParams by remember { mutableStateOf(false) }
+    if (showGlobalAudioParams) {
+        GlobalAudioParamsDialog { showGlobalAudioParams = false }
+    }
+    SettingItem(search, "全局", "音频参数", "整体", "调节", "音量", "语速") {
+        BasePreferenceWidget(
+            onClick = { showGlobalAudioParams = true },
+            icon = { Icon(Icons.Default.Speed, null) },
+            title = { Text(stringResource(R.string.global_audio_params)) },
+            subTitle = { Text(stringResource(R.string.global_audio_params_entry_summary)) },
+        )
+    }
+
     SettingItem(search, "音量对齐", "响度", "loudness", "平衡") {
         SwitchPreference(
             title = { Text(stringResource(R.string.loudness_balance)) },
@@ -152,22 +168,6 @@ internal fun ColumnScope.SysttsSettingsScreen(
             buttonLongSteps = 0.5f,
             icon = { Icon(Icons.Default.Speed, null) },
             label = "%.1f 字/秒".format(speedTarget),
-        )
-    }
-
-    // 整体调节入口（12-06 方案 A）：与 ⋮ 菜单打开的是同一个弹窗、同一份配置。
-    // 用户令「但是这个键你在设置页也加一个」——听朗读时用 ⋮ 就近调，
-    // 在设置页时也不用退出去，两处等价。
-    var showGlobalAudioParams by remember { mutableStateOf(false) }
-    if (showGlobalAudioParams) {
-        GlobalAudioParamsDialog { showGlobalAudioParams = false }
-    }
-    SettingItem(search, "全局", "音频参数", "整体", "调节", "音量", "语速") {
-        BasePreferenceWidget(
-            onClick = { showGlobalAudioParams = true },
-            icon = { Icon(Icons.Default.Speed, null) },
-            title = { Text(stringResource(R.string.global_audio_params)) },
-            subTitle = { Text(stringResource(R.string.global_audio_params_entry_summary)) },
         )
     }
 
