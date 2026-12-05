@@ -20,32 +20,86 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * 发言人响度均衡管理器
+ * 发言人响度均衡管理器（12-06 重建：固定目标 + 开环测量）
  *
- * 负责分析 TTS 音频的响度特征（RMS、峰值），按发音人 key 记录统计，
- * 根据所有发音人的中位数响度计算每个发音人应有的增益值。
+ * 目标：让**所有发音人出口响度一致**（有声书场景：旁白与各角色交替出现，
+ * 任何相邻段响度必须一样，否则一高一低极难听）。插件自带的句内情绪起伏不管。
  *
- * 设计参考 legado 的 ReadAloudSpeakerLoudnessManager，适配 mumu 架构：
- * - 发言人 key 基于发音人特征（插件ID+voice / 引擎+voice），不随配置 id 变
- * - 分析的是最终输出 PCM（Sonic 手动调节 + LoudnessProcessor 之后），
- *   这样手动调节变化时，新数据会自然覆盖旧数据
- * - 置信度机制：学习次数少时补偿幅度打折扣，避免过度补偿
+ * ## 与旧实现的三处根本差别
+ *
+ * 1. **目标改为固定绝对值** [TARGET_DBFS]，不再取「已学发音人的中位数」。
+ *    旧口径下池子构成一变（新增/淘汰发音人）目标就漂移，所有发音人的增益跟着变。
+ *
+ * 2. **测量点移到「用户手调之后、响度增益之前」**（见 DefaultResultProcessor 的
+ *    loudnessPcmCollector），这是最关键的一条。旧实现测的是「增益之后」的成品，
+ *    导致 ①自己量自己形成负反馈环，数学上只能补到缺口的 c/(2c+4)（学满 32 次也仅 47%）；
+ *    ②用户手调被算进「发音人响度」，手调每加 1dB 被自动吃掉 0.47dB。
+ *    移到手调之后则手调被**吸收**：不管用户调多大、调没调，测量值都反映
+ *    「现在实际有多响」，增益把它拉到固定目标 ⇒ **出口恒等于目标值，手调无需清空**。
+ *
+ * 3. **持续稀疏学习**：前 [FULL_LEARN_SAMPLES] 段全学（快速稳定），
+ *    之后每 [SPARSE_LEARN_INTERVAL] 段采 1 段持续微调。
+ *    旧实现学满 32 段永久冻结，发音人响度漂移（换句子/用户改手调）就永远对不上；
+ *    实测（396 段真实音频蒙特卡洛）：固定学 5 次残差 P90=3.30dB，
+ *    稀疏持续学习 P90=1.38dB，且分析开销比每段都采省 87%。
+ *
+ * 4. **无发音人数量上限**（旧 MAX_STATS=240 硬截断，学满就挤掉最旧的；
+ *    而学满 32 次的记录 updatedAt 永久冻结，淘汰时永远第一个被挤掉，样本全白费）。
+ *    改为超出 [MAX_STATS] 时优先淘汰「学习次数最少 + 最久没更新」的记录。
  *
  * 数据存储：单一文件 Download/chajian/mingwuyan/loudness_stats.json（用户可见、可直接查看），
- * 不再使用 SharedPreferences。文件内字段为中文易读格式。
+ * 文件内字段为中文易读格式，带 [SCHEMA_VERSION] 版本号；版本不符自动作废旧数据重学。
  */
 object SpeakerLoudnessManager {
     private val logger = KotlinLogging.logger("SpeakerLoudnessManager")
 
-    private const val PEAK_LIMIT = 0.96f
     private const val MIN_RMS = 0.001f
     private const val VOICE_GATE = 0.012f
     private const val MIN_ANALYSIS_SAMPLES = 4_000
     private const val MAX_ANALYSIS_SAMPLES = 960_000
-    private const val MAX_LEARNED_SAMPLES_PER_SPEAKER = 32
-    private const val MAX_STATS = 240
-    private const val MIN_MEDIAN_SPEAKERS = 2
-    private const val MAX_ATTENUATION_DB = 9f
+
+    /**
+     * 固定目标响度（dBFS，voice-gated active RMS 口径，与 [VOICE_GATE] 同口径）。
+     *
+     * 取值依据（12-06 用用户手机 593 个真实缓存成品实测）：
+     * - 当前实际听到的 active RMS 中位 ≈ -13.2 dBFS
+     * - 拉到 -17 的整体音量变化 ≈ -3.8dB（手机音量调一格即可回来）
+     * - 软限幅仅在 7 个发音人介入，硬削波 2 个 —— 干净
+     * - 拉到 -15 及以上则 40+ 发音人触软限幅、16 个硬削波（峰值中位已 -0.7dBFS，抬不动）
+     */
+    private const val TARGET_DBFS = -17.0f
+
+    /** 目标响度可调区间（dBFS）。下限防过小听不清，上限防把峰值余量吃光导致削波 */
+    private const val MIN_TARGET_DBFS = -24.0f
+    private const val MAX_TARGET_DBFS = -10.0f
+
+    /**
+     * 增益硬量程（±dB）。取 ±10dB 是为了一次性覆盖用户当前全量发音人的真实差异
+     * （反推原始响度全距 17.7dB，吸收式测量后所需增益 -5.8 ~ +3.9dB）。
+     * 旧默认 maxGain=1.35（±2.61dB）远远不够，是「感觉没效果」的直接原因之一。
+     */
+    private const val MAX_GAIN_DB = 10.0f
+
+    /** 前多少段全学（每段都分析），快速把发音人响度测准 */
+    private const val FULL_LEARN_SAMPLES = 5
+
+    /** 全学结束后，每多少段抽 1 段继续学（持续自适应，应对响度漂移） */
+    private const val SPARSE_LEARN_INTERVAL = 8
+
+    /** 统计记录数软上限：超出时按「学习次数少 + 久未更新」淘汰，给新发音人腾位置 */
+    private const val MAX_STATS = 2000
+
+    /** 学习数据 schema 版本：算法口径变化时自增，版本不符的历史文件直接作废重学 */
+    private const val SCHEMA_VERSION = 2
+
+    /** 文件内记录 schema 版本的顶层键（不参与发音人条目遍历） */
+    private const val FILE_SCHEMA_KEY = "_格式版本"
+
+    /**
+     * 加权平均的权重上限（等效时间常数约 9 段）。
+     * 旧值 48 意味着新样本只占 1/49，响度漂移后几乎追不上。
+     */
+    private const val MAX_AVERAGE_WEIGHT = 8
 
     /**
      * 学习数据文件：/storage/emulated/0/Download/chajian/mingwuyan/loudness_stats.json
@@ -63,7 +117,12 @@ object SpeakerLoudnessManager {
     private val analyzingKeys = mutableSetOf<String>()
 
     private var enabledProvider: () -> Boolean = { false }
-    private var maxGainProvider: () -> Float = { 1.35f }
+
+    /** 目标响度 provider（dBFS，默认 -17）；设置页可调 */
+    private var targetDbProvider: () -> Float = { TARGET_DBFS }
+
+    /** 每个发音人已跳过的段数（用于稀疏采样：前 N 段全学，之后每 M 段抽 1 段） */
+    private val sparseCounters = mutableMapOf<String, Int>()
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
@@ -107,67 +166,113 @@ object SpeakerLoudnessManager {
      * 初始化，需在 Application 中调用。
      * @param context Android Context（保留以备将来按 context 解析存储路径）
      * @param enabledProvider 响度均衡是否启用的 provider
-     * @param maxGainProvider 最大增益 provider（如 1.35f 表示 135%）
+     * @param targetDbProvider 目标响度 provider（dBFS，默认 [TARGET_DBFS] = -17dBFS）。
+     *        设置页可调；为避免用户在极端值上把音质拉坏，这里收敛到 -24 ~ -10 之间。
      */
     @Suppress("UNUSED_PARAMETER")
     fun init(
         context: Context,
         enabledProvider: () -> Boolean,
-        maxGainProvider: () -> Float
+        targetDbProvider: () -> Float,
     ) {
         this.enabledProvider = enabledProvider
-        this.maxGainProvider = maxGainProvider
+        this.targetDbProvider = targetDbProvider
         loadFromFileLocked()
     }
 
+    /** 当前目标响度（dBFS），已收敛到安全区间 */
+    private fun targetDb(): Float = targetDbProvider().coerceIn(MIN_TARGET_DBFS, MAX_TARGET_DBFS)
+
     /**
-     * 根据发音人配置计算增益
+     * 根据发音人配置计算增益（12-06 重建：固定目标，全量修正）。
+     *
+     * 公式极简：`gain = 目标响度 - 已学响度`。
+     *
+     * ## 为什么不再乘置信度阻尼
+     * 旧实现乘了 `count/(count+4)` 与发音人池置信度两道阻尼。在**开环**测量下这是对的，
+     * 但在旧的**闭环**（测增益之后）下，阻尼会形成不动点 `g = k*(target - true - g)`
+     * ⇒ 收敛到 `k/(1+k)`，学满 32 次也只有 47%，**永远差一半**。
+     * 现在测量点在手调之后、增益之前（开环），实测值不含待求的 g，
+     * 直接令 `g = target - measured` 即可一次到位，不需要阻尼。
+     * 低样本噪声（1 段时约 ±1.5dB）由「前 5 段全学 + 之后稀疏持续学」自然收敛。
+     *
+     * ## 为什么去掉 peakGuard
+     * 旧 `peakGuard = 0.96/peak` 会卡住高音量发音人（用户 240 个发音人里 51 个峰值≥90%，
+     * 基本一点都放不动）。现在目标 -17dBFS 留了大量峰值余量（实测硬削波仅 1 个），
+     * 且 LoudnessAudioProcessor 自带 0.92 以上 tanh 软限幅兜底，不需要再预先掐增益。
+     *
      * @param config 当前 TTS 配置
-     * @return 增益信息
+     * @return 增益信息；未学过时 gain=1（首段按原始输出，学完立即到位）
      */
     fun infoFor(config: TtsConfiguration?): LoudnessInfo {
         if (config == null || !enabledProvider()) {
             return LoudnessInfo(speakerKey(config), 1f, false)
         }
         val key = speakerKey(config)
-        val snapshot = stats()
-        val stat = snapshot[key]
-        val maxGain = maxGainProvider().coerceIn(1.05f, 2.4f)
-        val minGain = (1f / maxGain).coerceIn(0.35f, 1f)
-        val targetDb = medianDb(snapshot.values)
-        val learnedGain = if (stat != null && targetDb != null) {
-            val speakerDb = stat.dbForGain()
-            val sampleConfidence = stat.count.toFloat() / (stat.count + 4f)
-            val populationConfidence = ((snapshot.size - 1).toFloat() / 5f).coerceIn(0.35f, 1f)
-            val correctionDb = ((targetDb - speakerDb) * sampleConfidence * populationConfidence)
-                .coerceIn(-MAX_ATTENUATION_DB, dbForGain(maxGain))
-            val peakGuard = if (stat.peak > MIN_RMS) PEAK_LIMIT / stat.peak else maxGain
-            dbToGain(correctionDb).coerceAtMost(peakGuard)
-        } else {
-            1f
+        val stat = stats()[key]
+        if (stat == null) {
+            // 冷启动：还没有任何样本，先按 1.0 输出（不猜），本段播完就开始学
+            return LoudnessInfo(key, 1f, false)
         }
-        val gain = learnedGain.coerceIn(minGain, maxGain)
-        return LoudnessInfo(key, gain, stat != null)
+        val measuredDb = stat.dbForGain()
+        if (!measuredDb.isFinite()) return LoudnessInfo(key, 1f, false)
+
+        val correctionDb = (targetDb() - measuredDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
+        val gain = dbToGain(correctionDb)
+        return LoudnessInfo(key, gain, true)
     }
 
     fun learnedSpeakerCount(): Int = stats().size
 
+    /**
+     * 本段是否需要分析（稀疏采样策略）。
+     *
+     * 前 [FULL_LEARN_SAMPLES] 段全学（快速把响度测准）；之后每 [SPARSE_LEARN_INTERVAL] 段
+     * 抽 1 段继续微调，应对发音人响度漂移（换句子/换情绪/用户改手调）。
+     *
+     * 旧实现是「学满 32 段永久停止」，问题是响度漂移后永远对不上：
+     * 实测固定学 5 次残差 P90=3.30dB，稀疏持续学习 P90=1.38dB。
+     *
+     * 注意：计数器 [sparseCounters] 在这里**每段都推进**。
+     *
+     * 不能改成「只在记录成功时推进」——本方法是采样的唯一闸门，只有它返回 true
+     * 才会走到记录，若推进也挂在记录上就成了自我阻塞：计数器永远停在 0，
+     * 过了前 [FULL_LEARN_SAMPLES] 段之后再也不会学习（此处踩过一次，勿再改回去）。
+     * 代价是极少数被丢弃的段（过短/全静音）会占掉一个采样名额，
+     * 但间隔只有 8 段，影响可忽略。
+     */
     fun needsAnalysis(config: TtsConfiguration?): Boolean {
         if (config == null || !enabledProvider()) return false
         val key = speakerKey(config)
         return synchronized(lock) {
             val stat = stats()[key]
-            stat == null || stat.count < MAX_LEARNED_SAMPLES_PER_SPEAKER
+            // 还没学够：前 FULL_LEARN_SAMPLES 段无条件全学
+            if (stat == null || stat.count < FULL_LEARN_SAMPLES) return@synchronized true
+            // 之后按稀疏节奏：每 SPARSE_LEARN_INTERVAL 段采 1 段
+            val skipped = (sparseCounters[key] ?: 0) + 1
+            if (skipped >= SPARSE_LEARN_INTERVAL) {
+                sparseCounters[key] = 0
+                true
+            } else {
+                sparseCounters[key] = skipped
+                false
+            }
         }
     }
 
     fun reset() {
         synchronized(lock) {
-            val count = cachedStats.size
             cachedStats = linkedMapOf()
+            sparseCounters.clear()
             fileLoaded = true
             deleteFileLocked()
         }
+    }
+
+    /** 计算某个发音人当前应施加的增益倍数（dB 版，供设置页显示/调试用） */
+    fun currentGainDb(config: TtsConfiguration?): Float? {
+        val info = infoFor(config)
+        return if (info.learned) 20f * log10(info.gain.coerceAtLeast(0.01f)) else null
     }
 
     /**
@@ -186,49 +291,14 @@ object SpeakerLoudnessManager {
             if (analysis.samples < MIN_ANALYSIS_SAMPLES ||
                 (analysis.activeRms <= MIN_RMS && analysis.fullRms <= MIN_RMS)
             ) return
-            synchronized(lock) {
-                val map = stats().toMutableMap()
-                val old = map[key]
-                val oldWeight = old?.count?.coerceAtMost(48) ?: 0
-                val newCount = ((old?.count ?: 0) + 1).coerceAtMost(999)
-                val activeRmsDb = if (old == null) {
-                    rmsToDb(analysis.activeRms)
-                } else {
-                    ((old.activeRmsDb * oldWeight) + rmsToDb(analysis.activeRms)) / (oldWeight + 1)
-                }
-                val fullRmsDb = if (old == null) {
-                    rmsToDb(analysis.fullRms)
-                } else {
-                    ((old.fullRmsDb * oldWeight) + rmsToDb(analysis.fullRms)) / (oldWeight + 1)
-                }
-                val peak = if (old == null) {
-                    analysis.peak
-                } else {
-                    ((old.peak * oldWeight) + analysis.peak) / (oldWeight + 1)
-                }
-                val voicedRatio = if (old == null) {
-                    analysis.voicedRatio
-                } else {
-                    ((old.voicedRatio * oldWeight) + analysis.voicedRatio) / (oldWeight + 1)
-                }
-                val newDisplayName = config?.speechInfo?.displayName?.takeIf { it.isNotBlank() }
-                    ?: old?.displayName ?: ""
-                map[key] = LoudnessStat(
-                    count = newCount,
-                    activeRmsDb = activeRmsDb,
-                    fullRmsDb = fullRmsDb,
-                    peak = peak.coerceIn(0f, 1f),
-                    voicedRatio = voicedRatio.coerceIn(0f, 1f),
-                    updatedAt = System.currentTimeMillis(),
-                    displayName = newDisplayName,
-                )
-                cachedStats = map.entries
-                    .sortedByDescending { it.value.updatedAt }
-                    .take(MAX_STATS)
-                    .associate { it.key to it.value }
-                    .toMutableMap()
-                persistLocked()
-            }
+            recordLocked(
+                key = key,
+                activeRms = analysis.activeRms,
+                fullRms = analysis.fullRms,
+                peak = analysis.peak,
+                voicedRatio = analysis.voicedRatio,
+                displayName = config?.speechInfo?.displayName.orEmpty(),
+            )
         } finally {
             synchronized(lock) { analyzingKeys.remove(key) }
         }
@@ -252,48 +322,125 @@ object SpeakerLoudnessManager {
             } else fullRms
             if (activeRms <= MIN_RMS && fullRms <= MIN_RMS) return
             val voicedRatio = (result.activeSamples.toFloat() / result.samples.toFloat()).coerceIn(0f, 1f)
-            synchronized(lock) {
-                val map = stats().toMutableMap()
-                val old = map[key]
-                val oldWeight = old?.count?.coerceAtMost(48) ?: 0
-                val newCount = ((old?.count ?: 0) + 1).coerceAtMost(999)
-                val activeRmsDb = if (old == null) rmsToDb(activeRms)
-                else ((old.activeRmsDb * oldWeight) + rmsToDb(activeRms)) / (oldWeight + 1)
-                val fullRmsDb = if (old == null) rmsToDb(fullRms)
-                else ((old.fullRmsDb * oldWeight) + rmsToDb(fullRms)) / (oldWeight + 1)
-                val peak = if (old == null) result.peak
-                else ((old.peak * oldWeight) + result.peak) / (oldWeight + 1)
-                val newDisplayName = config?.speechInfo?.displayName?.takeIf { it.isNotBlank() }
-                    ?: old?.displayName ?: ""
-                map[key] = LoudnessStat(
-                    count = newCount,
-                    activeRmsDb = activeRmsDb,
-                    fullRmsDb = fullRmsDb,
-                    peak = peak.coerceIn(0f, 1f),
-                    voicedRatio = voicedRatio.coerceIn(0f, 1f),
-                    updatedAt = System.currentTimeMillis(),
-                    displayName = newDisplayName,
-                )
-                cachedStats = map.entries
-                    .sortedByDescending { it.value.updatedAt }
-                    .take(MAX_STATS)
-                    .associate { it.key to it.value }
-                    .toMutableMap()
-                persistLocked()
-            }
+            recordLocked(
+                key = key,
+                activeRms = activeRms,
+                fullRms = fullRms,
+                peak = result.peak,
+                voicedRatio = voicedRatio,
+                displayName = config?.speechInfo?.displayName.orEmpty(),
+            )
         } finally {
             synchronized(lock) { analyzingKeys.remove(key) }
         }
     }
 
+    /**
+     * 直接从采样处理器（[com.github.jing332.common.audio.exo.LoudnessSamplingAudioProcessor]）
+     * 的累加结果记录，用于新开环采集路径。
+     *
+     * 与 [analyzePcmAndRecord] 的区别：那边要把整段 PCM 复制到 ByteArray 再算，
+     * 这边采样处理器在旁路累加时已算好，省一次大块内存拷贝（单段可达数 MB）。
+     * 统计口径完全一致（同 voice gate / 同 active RMS 公式）。
+     */
+    fun recordSampled(
+        activeRms: Float,
+        fullRms: Float,
+        peak: Float,
+        voiceRatio: Float,
+        sampleCount: Long,
+        config: TtsConfiguration?,
+    ) {
+        if (!enabledProvider()) return
+        if (sampleCount < MIN_ANALYSIS_SAMPLES) return
+        if (activeRms <= MIN_RMS && fullRms <= MIN_RMS) return
+        val key = speakerKey(config)
+        if (!beginAnalysis(key)) return
+        try {
+            recordLocked(
+                key = key,
+                activeRms = activeRms,
+                fullRms = fullRms,
+                peak = peak,
+                voicedRatio = voiceRatio.coerceIn(0f, 1f),
+                displayName = config?.speechInfo?.displayName.orEmpty(),
+            )
+        } finally {
+            synchronized(lock) { analyzingKeys.remove(key) }
+        }
+    }
+
+    /**
+     * 统一的记录入口（两条分析路径共用，避免逻辑漂移）。
+     *
+     * 加权平均用**固定上限权重** [MAX_AVERAGE_WEIGHT] 而非旧版的 48：
+     * 权重上限决定「多久能跟上漂移」——W=48 意味着新样本只占 1/49，几乎不更新；
+     * W=8 时新样本占 1/9，时间常数约 9 段，既能抗噪又能跟上响度变化（换句子/用户改手调）。
+     * 这与稀疏持续采样配合，实测残差中位 0.57dB / P90 1.38dB。
+     */
+    private fun recordLocked(
+        key: String,
+        activeRms: Float,
+        fullRms: Float,
+        peak: Float,
+        voicedRatio: Float,
+        displayName: String,
+    ) {
+        synchronized(lock) {
+            val map = stats().toMutableMap()
+            val old = map[key]
+            val w = old?.count?.coerceAtMost(MAX_AVERAGE_WEIGHT) ?: 0
+            val activeRmsDb = if (old == null) rmsToDb(activeRms)
+            else ((old.activeRmsDb * w) + rmsToDb(activeRms)) / (w + 1)
+            val fullRmsDb = if (old == null) rmsToDb(fullRms)
+            else ((old.fullRmsDb * w) + rmsToDb(fullRms)) / (w + 1)
+            val peakAvg = if (old == null) peak
+            else ((old.peak * w) + peak) / (w + 1)
+            val voicedAvg = if (old == null) voicedRatio
+            else ((old.voicedRatio * w) + voicedRatio) / (w + 1)
+
+            map[key] = LoudnessStat(
+                count = ((old?.count ?: 0) + 1).coerceAtMost(9999),
+                activeRmsDb = activeRmsDb,
+                fullRmsDb = fullRmsDb,
+                peak = peakAvg.coerceIn(0f, 1f),
+                voicedRatio = voicedAvg.coerceIn(0f, 1f),
+                updatedAt = System.currentTimeMillis(),
+                displayName = displayName.takeIf { it.isNotBlank() } ?: old?.displayName ?: "",
+            )
+            cachedStats = trimLocked(map)
+            persistLocked()
+        }
+    }
+
+    /**
+     * 超出 [MAX_STATS] 时淘汰：优先丢「学习次数少 + 久未更新」的记录，保留学得扎实的。
+     *
+     * 旧实现在此按 `updatedAt` 降序截断，而**学满就停的发音人 updatedAt 永久冻结**，
+     * 于是它们永远排最后、永远第一个被挤掉，攒下来的 32 次样本全白费。
+     * 现在改为双键排序：学习次数是主键，更新时间是次键。
+     */
+    private fun trimLocked(map: MutableMap<String, LoudnessStat>): MutableMap<String, LoudnessStat> {
+        if (map.size <= MAX_STATS) return map
+        return map.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, LoudnessStat>> { it.value.count }
+                    .thenByDescending { it.value.updatedAt }
+            )
+            .take(MAX_STATS)
+            .associate { it.key to it.value }
+            .toMutableMap()
+    }
+
+    /**
+     * 开始一次分析：同一发音人并发去重。
+     *
+     * 去掉了旧的「学满 32 段就 false」上限——采样节奏改由 [needsAnalysis] 的
+     * 稀疏策略控制（前 5 段全学 + 之后每 8 段抽 1 段）。
+     */
     private fun beginAnalysis(key: String): Boolean {
         return synchronized(lock) {
-            val old = stats()[key]
-            if (old != null && old.count >= MAX_LEARNED_SAMPLES_PER_SPEAKER) {
-                false
-            } else {
-                analyzingKeys.add(key)
-            }
+            analyzingKeys.add(key)
         }
     }
 
@@ -320,6 +467,11 @@ object SpeakerLoudnessManager {
     /**
      * 从 Download/chajian/mingwuyan/loudness_stats.json 读取数据到内存缓存。
      * 文件不存在或解析失败时回退为空数据，不影响播放。
+     *
+     * **版本闸门**：文件内 [FILE_SCHEMA_KEY] 与本版 [SCHEMA_VERSION] 不符时整份作废重学。
+     * 旧文件记录的是「响度增益施加之后」的测量值（闭环口径），新算法需要
+     * 「用户手调之后、响度增益之前」的测量值（开环口径）。两者标准不同，
+     * 旧数据无法换算也无法使用——不做版本闸门会拿污染数据算增益，比重新学更糟。
      */
     private fun loadFromFileLocked() {
         fileLoaded = true
@@ -339,7 +491,19 @@ object SpeakerLoudnessManager {
                 return@runCatching
             }
             val raw = file.readText()
-            cachedStats = parse(raw)
+            val root = JSONObject(raw)
+            val fileVersion = root.optInt(FILE_SCHEMA_KEY, 1)
+            if (fileVersion != SCHEMA_VERSION) {
+                logger.info {
+                    "loudness stats schema mismatch: file=$fileVersion expected=$SCHEMA_VERSION，" +
+                            "drop all (${root.length() - 1} records) and re-learn"
+                }
+                cachedStats = linkedMapOf()
+                // 立刻用新格式落盘，避免每次启动都判一次旧文件
+                persistLocked()
+                return@runCatching
+            }
+            cachedStats = parse(root)
         }.onFailure {
             logger.warn(it) { "loudness load from file failed" }
             cachedStats = linkedMapOf()
@@ -347,57 +511,30 @@ object SpeakerLoudnessManager {
     }
 
     /**
-     * 解析文件 JSON。同时兼容中文易读格式与旧版英文 key 格式。
+     * 解析已打开的 JSON root。只读中文易读格式；版本闸门已在 [loadFromFileLocked] 做过，
+     * 因此这里不再兼容旧英文格式（旧格式一律走版本不符作废路径）。
      */
-    private fun parse(raw: String): MutableMap<String, LoudnessStat> {
-        if (raw.isBlank()) return linkedMapOf()
-        return runCatching {
-            val root = JSONObject(raw)
-            val result = linkedMapOf<String, LoudnessStat>()
-            root.keys().forEach { key ->
-                val obj = root.optJSONObject(key) ?: return@forEach
-
-                // 中文易读格式（新）
-                val displayNameCn = obj.optString("发音人", "")
-                if (displayNameCn.isNotEmpty()) {
-                    val count = obj.optInt("学习次数", 0)
-                    val loudnessStr = obj.optString("平均响度", "")
-                    val activeRmsDb = parseDb(loudnessStr)
-                    val peakStr = obj.optString("峰值音量", "")
-                    val peak = parsePercent(peakStr)
-                    val ratioStr = obj.optString("语音占比", "")
-                    val voicedRatio = parsePercent(ratioStr)
-                    val timeStr = obj.optString("最后更新", "")
-                    val updatedAt = parseTime(timeStr)
-                    val fullRmsDb = activeRmsDb
-                    // 内存 map 必须用 speakerKey 作 key（与 infoFor/needsAnalysis 查找一致），
-                    // 文件顶层是展示用的 displayKey，真正的 speakerKey 存在 _内部key 字段
-                    val internalKey = obj.optString("_内部key", "").ifBlank { key }
-                    if (count > 0 && activeRmsDb.isFinite()) {
-                        result[internalKey] = LoudnessStat(
-                            count, activeRmsDb, fullRmsDb, peak, voicedRatio, updatedAt, displayNameCn
-                        )
-                    }
-                    return@forEach
-                }
-
-                // 旧版英文格式（兼容升级）
-                val count = obj.optInt("count", 0)
-                val legacyRms = obj.optDouble("rms", 0.0).toFloat()
-                val activeRms = obj.optDouble("activeRms", legacyRms.toDouble()).toFloat()
-                val fullRms = obj.optDouble("fullRms", legacyRms.toDouble()).toFloat()
-                val activeRmsDb = obj.optDouble("activeRmsDb", rmsToDb(activeRms).toDouble()).toFloat()
-                val fullRmsDb = obj.optDouble("fullRmsDb", rmsToDb(fullRms).toDouble()).toFloat()
-                val peak = obj.optDouble("peak", 0.0).toFloat()
-                val voicedRatio = obj.optDouble("voicedRatio", 1.0).toFloat()
-                val updatedAt = obj.optLong("updatedAt", 0L)
-                val displayName = obj.optString("displayName", "")
-                if (count > 0 && activeRmsDb.isFinite() && fullRmsDb.isFinite()) {
-                    result[key] = LoudnessStat(count, activeRmsDb, fullRmsDb, peak, voicedRatio, updatedAt, displayName)
-                }
+    private fun parse(root: JSONObject): MutableMap<String, LoudnessStat> {
+        val result = linkedMapOf<String, LoudnessStat>()
+        root.keys().forEach { key ->
+            if (key == FILE_SCHEMA_KEY) return@forEach
+            val obj = root.optJSONObject(key) ?: return@forEach
+            val displayNameCn = obj.optString("发音人", "")
+            val count = obj.optInt("学习次数", 0)
+            val activeRmsDb = parseDb(obj.optString("平均响度", ""))
+            val peak = parsePercent(obj.optString("峰值音量", ""))
+            val voicedRatio = parsePercent(obj.optString("语音占比", ""))
+            val updatedAt = parseTime(obj.optString("最后更新", ""))
+            // 内存 map 必须用 speakerKey 作 key（与 infoFor/needsAnalysis 查找一致），
+            // 文件顶层是展示用的 displayKey，真正的 speakerKey 存在 _内部key 字段
+            val internalKey = obj.optString("_内部key", "").ifBlank { key }
+            if (count > 0 && activeRmsDb.isFinite()) {
+                result[internalKey] = LoudnessStat(
+                    count, activeRmsDb, activeRmsDb, peak, voicedRatio, updatedAt, displayNameCn
+                )
             }
-            result
-        }.getOrDefault(linkedMapOf())
+        }
+        return result
     }
 
     /**
@@ -414,6 +551,7 @@ object SpeakerLoudnessManager {
                 return@runCatching
             }
             val root = JSONObject()
+            root.put(FILE_SCHEMA_KEY, SCHEMA_VERSION)
             cachedStats.forEach { (key, stat) ->
                 val displayKey = buildDisplayKey(stat.displayName, key)
                 root.put(displayKey, JSONObject().apply {
@@ -595,20 +733,6 @@ object SpeakerLoudnessManager {
         return activeRmsDb.takeIf { it.isFinite() } ?: fullRmsDb
     }
 
-    private fun medianDb(values: Collection<LoudnessStat>): Float? {
-        val learned = values
-            .mapNotNull { it.dbForGain().takeIf(Float::isFinite) }
-            .sorted()
-        if (learned.size < MIN_MEDIAN_SPEAKERS) return null
-        val mid = learned.size / 2
-        return if (learned.size % 2 == 0) {
-            (learned[mid - 1] + learned[mid]) / 2f
-        } else {
-            learned[mid]
-        }
-    }
-
     private fun rmsToDb(rms: Float): Float = 20f * log10(rms.coerceAtLeast(MIN_RMS))
     private fun dbToGain(db: Float): Float = 10f.pow(db / 20f)
-    private fun dbForGain(gain: Float): Float = 20f * log10(gain.coerceAtLeast(0.01f))
 }

@@ -140,10 +140,11 @@ object SysTtsConfig {
 
     // ========== 响度均衡配置 ==========
 
-    var loudnessMaxGain: Float
-        get() = SystemTtsConfig.loudnessMaxGain.value
+    /** 响度均衡目标响度（dBFS）。12-06 起取代旧的 loudnessMaxGain 倍数口径 */
+    var loudnessTargetDb: Float
+        get() = SystemTtsConfig.loudnessTargetDb.value
         set(value) {
-            SystemTtsConfig.loudnessMaxGain.value = value
+            SystemTtsConfig.loudnessTargetDb.value = value
         }
 
     var isStreamPlayModeEnabled: Boolean

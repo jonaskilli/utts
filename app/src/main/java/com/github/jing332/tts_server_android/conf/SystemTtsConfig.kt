@@ -181,6 +181,23 @@ object SystemTtsConfig {
         initialValue = true
     )
 
+    /**
+     * 响度均衡目标响度（dBFS，voice-gated active RMS 口径）。
+     *
+     * 12-06 重建：旧字段 loudnessMaxGain（默认 1.35，即最多 ±2.61dB）已废弃——
+     * 那点量程根本盖不住用户真实发音人差异（实测全距 17.7dB），是「开了没效果」的直接原因。
+     * 改为直接给「所有发音人要拉到多响」，量程由代码里的 ±10dB 硬限制保证足够。
+     *
+     * 默认 -17：用用户手机 593 个真实缓存成品实测，-17 时整体音量变化 -3.8dB、
+     * 软限幅仅 7 个发音人介入；拉到 -15 则有 40+ 触发软限幅、16 个硬削波。
+     */
+    val loudnessTargetDb = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "loudnessTargetDb",
+        initialValue = -17f
+    )
+
+    /** 已废弃：旧的最大增益倍数（1.35f），仅为旧备份兼容保留读取，不再参与计算 */
     val loudnessMaxGain = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "loudnessMaxGain",

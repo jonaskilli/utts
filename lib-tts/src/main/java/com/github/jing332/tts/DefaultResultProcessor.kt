@@ -113,6 +113,14 @@ internal class DefaultResultProcessor(
     private val skipAudioProcessor by lazy { silenceSkippingAudioProcessor() }
     private val loudnessAudioProcessor by lazy { LoudnessAudioProcessor() }
 
+    /**
+     * 开环响度采样器（12-06）：纯旁路，插在 Sonic 之后、响度增益之前。
+     * 只在需要学习的那一段入管线；共享实例同样受 [processMutex] 串行保护。
+     */
+    private val loudnessSamplingProcessor by lazy {
+        com.github.jing332.common.audio.exo.LoudnessSamplingAudioProcessor()
+    }
+
     // 11-13 S4 死锁根修：预取并发下 N 个 fetcher 同时进入 processStream，而本类是
     // 进程级单例（MixSynthesizer.global → streamProcessor 单例），内部的
     // ExoAudioDecoder / sonic / skip / loudness 处理器全是共享实例——
@@ -171,16 +179,21 @@ internal class DefaultResultProcessor(
 
             // 管线推迟到拿到真实输入采样率后再装配（解码路径在首段 PCM 输出前就会回调真实格式）
             var processor: AudioProcessingPipeline? = null
-            fun ensurePipeline() {
+            fun ensurePipeline(attachSampler: Boolean = false) {
                 if (processor != null) return
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
                 // 注意：Sonic 的 rate 是"变速变调"参数（时长与音调一起变），不能拿来当重采样器——
                 // 采样率转换交给末尾的线性插值重采样器（时长音调不变），否则语速/音调错误
                 // 多声道音源先降混为单声道（向系统声明的是单声道），其余处理器只处理单声道
+                //
+                // 采集点位置（12-06 关键）：必须夹在 Sonic（用户手调）之后、
+                // LoudnessAudioProcessor（自动增益）之前——理由见上面 handle() 前的注释。
                 val pipelines = listOf(
                     if (inputChannelCount > 1) DownmixAudioProcessor() else null,
                     if (context.cfg.silenceSkipEnabled()) skipAudioProcessor else null,
                     if (needsSonic) sonicAudioProcessor else null,
+                    // ↓ 开环采集点：量「手调之后、增益之前」的真实响度
+                    if (attachSampler) loudnessSamplingProcessor else null,
                     if (needsLoudness) loudnessAudioProcessor else null,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
@@ -213,43 +226,42 @@ internal class DefaultResultProcessor(
             }
 
 
-            // 响度学习：收集最终输出 PCM 用于分析
+            // 响度学习（12-06 重建）：采集点必须在「用户手调之后、响度增益之前」
+            //
+            // 旧实现把采集放在 handle() 里读 processor.output —— 那是管线**最末端**、
+            // 增益已经加过的成品。两个后果：
+            //   ① 自己量自己 → 负反馈环，理论收敛上限 c/(2c+4)（学满 32 段也仅 47%），
+            //      永远差一半，这是「开了均衡还得全靠手调」的主因；
+            //   ② 用户手调也被算进「发音人响度」→ 手调每加 1dB 被自动吃掉 0.47dB。
+            // 现在改为在管线里 Sonic 之后、LoudnessAudioProcessor 之前插一个纯旁路
+            // 采样处理器：量到的是「手调之后实际有多响」，增益把它拉到固定目标，
+            // 手调被吸收 ⇒ 出口恒等于目标值，手调无需清空、随时改都生效。
             val needsLoudnessAnalysis = SpeakerLoudnessManager.needsAnalysis(config)
-            val loudnessPcmCollector = if (needsLoudnessAnalysis) {
-                java.io.ByteArrayOutputStream()
-            } else null
+            if (needsLoudnessAnalysis) loudnessSamplingProcessor.reset()
+            var samplerAttached = false
 
             fun handle(pcm: ByteBuffer?) {
-                ensurePipeline()
+                val attachSampler = needsLoudnessAnalysis && !samplerAttached
+                if (attachSampler) samplerAttached = true
+                if (attachSampler) {
+                    // 采样器只在需要学习的这一段入管线，其余时候零开销
+                    ensurePipeline(attachSampler = true)
+                } else {
+                    ensurePipeline()
+                }
                 val p = processor
                 if (p == null) {
-                    if (pcm != null) {
-                        if (loudnessPcmCollector != null) {
-                            val dup = pcm.duplicate()
-                            while (dup.hasRemaining()) loudnessPcmCollector.write(dup.get().toInt())
-                        }
-                        callback.receive(pcm)
-                    }
+                    if (pcm != null) callback.receive(pcm)
                     return
                 }
 
                 if (pcm == null) {
                     p.queueEndOfStream()
-                    val out = p.output
-                    if (loudnessPcmCollector != null && out.hasRemaining()) {
-                        val dup = out.duplicate()
-                        while (dup.hasRemaining()) loudnessPcmCollector.write(dup.get().toInt())
-                    }
-                    callback.receive(out)
+                    callback.receive(p.output)
                 } else {
                     while (pcm.hasRemaining()) {
                         p.queueInput(pcm)
-                        val out = p.output
-                        if (loudnessPcmCollector != null && out.hasRemaining()) {
-                            val dup = out.duplicate()
-                            while (dup.hasRemaining()) loudnessPcmCollector.write(dup.get().toInt())
-                        }
-                        callback.receive(out)
+                        callback.receive(p.output)
                     }
                 }
             }
@@ -278,10 +290,18 @@ internal class DefaultResultProcessor(
                     Err(StreamProcessorError.AudioDecoding(e))
             }
 
-            // 异步分析最终输出 PCM 的响度
-            if (loudnessPcmCollector != null && loudnessPcmCollector.size() > 0) {
-                val pcmBytes = loudnessPcmCollector.toByteArray()
-                SpeakerLoudnessManager.analyzePcmAndRecord(pcmBytes, config)
+            // 记录响度：采样器在管线中已算好累加值（手调后、增益前），这里只取结果。
+            // 不再复制整段 PCM（旧实现用 ByteArrayOutputStream 攒下数 MB 再分析）。
+            if (samplerAttached) {
+                SpeakerLoudnessManager.recordSampled(
+                    activeRms = loudnessSamplingProcessor.activeRms(),
+                    fullRms = loudnessSamplingProcessor.fullRms(),
+                    peak = loudnessSamplingProcessor.peakAmplitude(),
+                    voiceRatio = loudnessSamplingProcessor.voicedRatio(),
+                    sampleCount = loudnessSamplingProcessor.sampleCount(),
+                    config = config,
+                )
+                loudnessSamplingProcessor.reset()
             }
 
         } catch (e: CancellationException) {

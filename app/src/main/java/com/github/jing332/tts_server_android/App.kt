@@ -126,11 +126,11 @@ class App : Application() {
         }
         AsyncCircleImageSettings.interceptor = AsyncImageInterceptor
 
-        // 初始化响度均衡管理器
+        // 初始化响度均衡管理器（12-06 重建：固定目标 + 开环测量 + 稀疏持续学习）
         SpeakerLoudnessManager.init(
             context = this,
             enabledProvider = { SystemTtsConfig.isLoudnessEnabled.value },
-            maxGainProvider = { SystemTtsConfig.loudnessMaxGain.value }
+            targetDbProvider = { SystemTtsConfig.loudnessTargetDb.value }
         )
 
         SingletonImageLoader.setUnsafe(

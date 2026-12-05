@@ -278,7 +278,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 pitch = SysTtsConfig.audioParamsPitch
                             )
                         },
-                        loudnessMaxGain = { SysTtsConfig.loudnessMaxGain },
+                        loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
                         segmentPauseMs = { SysTtsConfig.segmentPauseMs },
                         prefetchConcurrency = { SysTtsConfig.prefetchConcurrency }
                     )

@@ -65,6 +65,25 @@ internal fun ColumnScope.SysttsSettingsScreen(
     }
 
     var learnedCount by remember { mutableIntStateOf(SpeakerLoudnessManager.learnedSpeakerCount()) }
+
+    // 目标响度（12-06 重建）：旧版只暴露「重置」按钮，用户看不到也调不了目标，
+    // 因此对「均衡到底在干什么」完全没有感知。这里把目标响度做成可调滑杆。
+    var targetDb by remember { SystemTtsConfig.loudnessTargetDb }
+    val targetLabel = "${targetDb.fastRoundToInt()} dB"
+    SettingItem(search, "目标", "响度", "均衡", "loudness", "target") {
+        SliderPreference(
+            title = { Text(stringResource(R.string.loudness_target)) },
+            subTitle = { Text(stringResource(R.string.loudness_target_summary)) },
+            value = targetDb,
+            onValueChange = { targetDb = it.fastRoundToInt().toFloat() },
+            valueRange = -24f..-10f,
+            steps = 13,
+            buttonSteps = 1f,
+            buttonLongSteps = 2f,
+            icon = { Icon(Icons.Default.Audiotrack, null) },
+            label = targetLabel,
+        )
+    }
     var showResetLoudnessDialog by remember { mutableStateOf(false) }
     if (showResetLoudnessDialog) {
         AlertDialog(

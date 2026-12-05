@@ -32,6 +32,7 @@ data class SynthesizerConfig(
     // 整包型插件(豆包/千问 ByteArray)无加速但安全；HTTP 流式插件(Fish等)下载在锁外，真并行。
     var prefetchConcurrency: ValueProvider<Int> = { 1 },
 
-    // 响度均衡：始终开启，无需用户配置
-    var loudnessMaxGain: ValueProvider<Float> = { 1.35f },
+    // 响度均衡目标响度（dBFS）：12-06 起由设置页给出，取代旧的 loudnessMaxGain 倍数口径。
+    // 不在此处读取管理器内部常量，保持「设置层给值、算法层收敛」的单向依赖。
+    var loudnessTargetDb: ValueProvider<Float> = { -17f },
 )

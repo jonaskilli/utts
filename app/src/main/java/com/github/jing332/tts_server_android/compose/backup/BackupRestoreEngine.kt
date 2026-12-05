@@ -531,7 +531,7 @@ internal class BackupRestoreEngine(
                 "isWakeLockEnabled", "isForegroundServiceEnabled", "isReplaceEnabled", "isSplitEnabled",
                 "requestTimeout", "maxRetryCount", "standbyTriggeredRetryIndex", "maxEmptyAudioRetryCount",
                 "isSkipSilentText", "isStreamPlayModeEnabled", "isExoDecoderEnabled", "isSilenceSkipAudio",
-                "segmentPauseMs", "prefetchConcurrency", "isLoudnessEnabled", "loudnessMaxGain", "isKeepAliveEnabled",
+                "segmentPauseMs", "prefetchConcurrency", "isLoudnessEnabled", "loudnessMaxGain", "loudnessTargetDb", "isKeepAliveEnabled",
                 "isAccessibilityKeepAliveEnabled", "isNotificationKeepAliveEnabled", "isAlarmKeepAliveEnabled",
                 "isAutoStartEnabled", "isNetworkKeepAliveEnabled", "isPixelKeepAliveEnabled",
                 "restartOnMaxRetryMode", "timeoutWatchdogSeconds",
