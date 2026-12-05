@@ -236,15 +236,19 @@ internal fun Item(
                     ),
                 )
 
-                HtmlText(
-                    text = params,
-                    // 11-10 十一改（用户令「就参照以前 hunyuan 分支的来改」）：
-                    // onSurfaceVariant → onBackground，与上方 desc 同级。
-                    // 混元分支的 desc 与 params 都是 onBackground——两者同属「卡的正文信息」，
-                    // 不该分两档灰。此前 params 被压成 onSurfaceVariant（中灰），
-                    // 造成同一张卡里正文两种深浅。
-                    style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onBackground),
-                )
+                // 参数行（12-06 二稿）：formatString 在「带音频头」时返回空串，
+                // 这种零信息文案不再占一行高度；只有裸 PCM 的「PCM N Hz」才渲染。
+                if (params.isNotEmpty()) {
+                    HtmlText(
+                        text = params,
+                        // 11-10 十一改（用户令「就参照以前 hunyuan 分支的来改」）：
+                        // onSurfaceVariant → onBackground，与上方 desc 同级。
+                        // 混元分支的 desc 与 params 都是 onBackground——两者同属「卡的正文信息」，
+                        // 不该分两档灰。此前 params 被压成 onSurfaceVariant（中灰），
+                        // 造成同一张卡里正文两种深浅。
+                        style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onBackground),
+                    )
+                }
             }
 
             val limitLen by remember { AppConfig.limitTagLength }
