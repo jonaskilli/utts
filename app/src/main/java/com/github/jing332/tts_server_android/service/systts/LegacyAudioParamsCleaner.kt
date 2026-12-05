@@ -1,0 +1,110 @@
+package com.github.jing332.tts_server_android.service.systts
+
+import android.content.Context
+import com.github.jing332.database.dbm
+import com.github.jing332.database.entities.systts.AudioParams
+import com.github.jing332.database.entities.systts.TtsConfigurationDTO
+import com.github.jing332.tts_server_android.app
+import com.github.jing332.tts_server_android.conf.SysTtsConfig
+import io.github.oshai.kotlinlogging.KotlinLogging
+
+/**
+ * 一次性清理：把旧的三层音频参数手调数据全部归零（12-06 用户令「清完吧」）。
+ *
+ * ## 为什么需要它
+ *
+ * 12-06 音频参数重构后，语速/音量/音高改由「均衡自动拉平 + 总调节」决定，
+ * 代码已**完全不读** `AudioParams`（见 DefaultResultProcessor / ResolvedTtsPlayback 注释）。
+ * 但用户库里仍然保留着当年手调出来的值，分布在三处：
+ *
+ * 1. `system_tts_v2.config`（JSON 里的 audioParams）—— 配置列表每条一份
+ * 2. `plugin.audioParams` —— 插件级
+ * 3. `SharedPreferences("systts")` 的 audioParamsSpeed/Volume/Pitch —— 全局
+ *
+ * 这些值已不参与计算，属于纯脏数据。留着不仅占地方，更会让人在导出/备份/
+ * 看旧界面时误以为设置还在生效。
+ *
+ * ## 为什么不做成 Room 迁移
+ *
+ * 迁移（Migration）里改数据风险高：一旦写错会影响所有用户的开库流程，且无法单独重放。
+ * 这里做成**启动时一次性任务**，用 [MARKER_PREF]/[MARKER_KEY] 标记已执行，
+ * 幂等、可单独排查、失败不影响开库。
+ *
+ * ## 为什么标记单独存在另一个 SharedPreferences
+ *
+ * 标记值不该混进 `systts` 那套业务配置里（那套由 DataSaver 管理，只适合存类型化状态）。
+ * 用独立的 [MARKER_PREF] 存一个布尔值，语义清楚、不会污染业务配置、也不怕以后重置配置被带走。
+ */
+object LegacyAudioParamsCleaner {
+    private val logger = KotlinLogging.logger("LegacyAudioParamsCleaner")
+
+    /** 标记专用 SharedPreferences 名 */
+    private const val MARKER_PREF = "migration_flags"
+
+    /** 执行标记：存在即表示已清理过，避免每次启动都全表扫描 */
+    private const val MARKER_KEY = "legacyAudioParamsCleaned"
+
+    /**
+     * 执行清理（已执行过则直接返回）。
+     *
+     * 调用时机：App 启动、DB 就绪之后。任何一步失败都只记日志、不抛异常——
+     * 清理是锦上添花，绝不能挡住启动。
+     */
+    fun runOnce() {
+        val pref = (app as Context).getSharedPreferences(MARKER_PREF, 0)
+        if (pref.getBoolean(MARKER_KEY, false)) return
+
+        var touchedConfigs = 0
+        var touchedPlugins = 0
+        var touchedGlobal = false
+        runCatching {
+            // ── 1. 配置列表：把每条 config 里的 audioParams 重置为默认 ──
+            runCatching {
+                val all = dbm.systemTtsV2.getAllGroupWithTts().flatMap { it.list }
+                val dirty = all.mapNotNull { item ->
+                    val dto = item.config as? TtsConfigurationDTO ?: return@mapNotNull null
+                    if (dto.audioParams == AudioParams()) return@mapNotNull null
+                    item.apply { config = dto.copy(audioParams = AudioParams()) }
+                }
+                if (dirty.isNotEmpty()) {
+                    dbm.systemTtsV2.update(*dirty.toTypedArray())
+                    touchedConfigs = dirty.size
+                }
+            }.onFailure { logger.warn(it) { "clean config audioParams failed" } }
+
+            // ── 2. 插件表：audioParams 重置为默认 ──
+            runCatching {
+                val plugins = dbm.pluginDao.getAllMeta()  // 含 audioParams 列且不带 code，轻量
+                val dirty = plugins
+                    .filter { it.audioParams != AudioParams() }
+                    .map { it.copy(audioParams = AudioParams()) }
+                if (dirty.isNotEmpty()) {
+                    dbm.pluginDao.update(*dirty.toTypedArray())
+                    touchedPlugins = dirty.size
+                }
+            }.onFailure { logger.warn(it) { "clean plugin audioParams failed" } }
+
+            // ── 3. 全局：SharedPreferences 三项归 1.0 ──
+            runCatching {
+                val needReset = SysTtsConfig.audioParamsSpeed != 1f ||
+                        SysTtsConfig.audioParamsVolume != 1f ||
+                        SysTtsConfig.audioParamsPitch != 1f
+                if (needReset) {
+                    SysTtsConfig.audioParamsSpeed = 1f
+                    SysTtsConfig.audioParamsVolume = 1f
+                    SysTtsConfig.audioParamsPitch = 1f
+                    touchedGlobal = true
+                }
+            }.onFailure { logger.warn(it) { "clean global audioParams failed" } }
+
+            // 无论是否有脏数据都打标记：避免每次启动都全表扫一遍
+            pref.edit().putBoolean(MARKER_KEY, true).apply()
+            logger.info {
+                "legacy audio params cleaned: configs=$touchedConfigs " +
+                        "plugins=$touchedPlugins global=$touchedGlobal"
+            }
+        }.onFailure {
+            logger.warn(it) { "legacy audio params clean aborted" }
+        }
+    }
+}

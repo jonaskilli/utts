@@ -164,6 +164,16 @@ class App : Application() {
                 }
             }
 
+            // 12-06 一次性清理：旧三层音频参数手调数据全部归零（用户令「清完吧」）。
+            // 重构后代码已不读 audioParams，但库里仍残留当年调过的值，
+            // 分布在配置项 JSON / 插件表 / 全局 SharedPreferences 三处。
+            // 幂等（带标记只跑一次），失败只记日志不阻塞启动。
+            runCatching {
+                com.drake.net.utils.withIO {
+                    com.github.jing332.tts_server_android.service.systts.LegacyAudioParamsCleaner.runOnce()
+                }
+            }
+
             HanlpManager.initDir(
                 context.getExternalFilesDir("hanlp")?.absolutePath
                     ?: "/data/data/$packageName/files/hanlp"
