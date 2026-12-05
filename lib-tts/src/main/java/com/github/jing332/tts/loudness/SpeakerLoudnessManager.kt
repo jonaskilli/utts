@@ -497,7 +497,19 @@ object SpeakerLoudnessManager {
     private fun loadFromFileLocked() {
         fileLoaded = true
         runCatching {
-            val file = File(FILE_BASE_DIR, FILE_DIR_NAME + "/" + FILE_NAME)
+            val dir = File(FILE_BASE_DIR, FILE_DIR_NAME)
+            val file = File(dir, FILE_NAME)
+            // 清理历史遗留的 .v{N}.bak 备份（12-06 用户令口径变更：旧版本数据直接作废不保留）。
+            // 早期版本曾把不兼容的旧数据改名成 loudness_stats.json.v1.bak 留在原地，
+            // 对用户只是占地方、还会让人误以为「旧的 240 条还在」。这里顺手清掉，
+            // 已升级过、目录里还躺着备份的设备下次启动即可自愈（幂等，无备份时零开销）。
+            runCatching {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith("$FILE_NAME.v") && f.name.endsWith(".bak")) {
+                        if (f.delete()) logger.info { "stale loudness backup removed: ${f.name}" }
+                    }
+                }
+            }.onFailure { logger.warn(it) { "stale loudness backup cleanup failed" } }
             if (!file.exists()) {
                 // 一次性迁移：旧版放在 chajian 根目录，搬进 mingwuyan 子目录避免学习数据丢失
                 if (legacyFile.exists()) {
@@ -517,17 +529,17 @@ object SpeakerLoudnessManager {
             if (fileVersion != SCHEMA_VERSION) {
                 logger.info {
                     "loudness stats schema mismatch: file=$fileVersion expected=$SCHEMA_VERSION，" +
-                            "backup and re-learn (${root.length() - 1} records)"
+                            "discard and re-learn (${root.length() - 1} records)"
                 }
-                // 备份而非删除：旧数据口径不同不能再用，但它是用户的数据，
-                // 万一将来要考古/回滚，原地删除就永远找不回来了。
+                // 直接作废，不留 .bak 备份。
+                // 12-06 用户令：「旧 240 条备份要删除」——口径数据跨版本后算法不同，
+                // 备份既不能回灌也不能参与计算，只会躺在用户可见目录里让人以为数据还在。
+                // （曾短暂实现为「改名成 .v{N}.bak 保留」，已被此决定推翻。）
                 runCatching {
-                    val backup = File(file.parentFile, "$FILE_NAME.v${fileVersion}.bak")
-                    if (backup.exists()) backup.delete()
-                    if (file.renameTo(backup)) {
-                        logger.info { "loudness stats backed up to ${backup.absolutePath}" }
+                    if (file.exists() && file.delete()) {
+                        logger.info { "loudness stats discarded: ${file.absolutePath}" }
                     }
-                }.onFailure { logger.warn(it) { "loudness stats backup failed" } }
+                }.onFailure { logger.warn(it) { "loudness stats discard failed" } }
                 cachedStats = linkedMapOf()
                 return@runCatching
             }

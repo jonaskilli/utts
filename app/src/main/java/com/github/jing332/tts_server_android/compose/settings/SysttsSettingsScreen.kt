@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastRoundToInt
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.github.jing332.compose.widgets.TextFieldDialog
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.conf.AppConfig
@@ -64,7 +68,28 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
-    var learnedCount by remember { mutableIntStateOf(SpeakerLoudnessManager.learnedSpeakerCount()) }
+    // 已学习发音人数：**必须随页面恢复刷新**。
+    // 12-06 用户报「一直显示 240，感觉没变动」——除了旧版 MAX_STATS=240 撞上限这个真因外，
+    // 显示层还有个独立毛病：以前是 `remember { mutableIntStateOf(...) }` 无 key，
+    // 整页只在本 Composable **首次组合**时读一次。而边听边学时数据一直在后台变，
+    // 用户停在设置页看到的永远是进来那一刻的旧值（旧值还可能正好是 240，更坐实"不刷新"）。
+    // 做法照抄 EnabledCountBadge.kt 的 AutoEnabledCountBadge：ON_RESUME 时 reloadKey++ 重读。
+    // 不用 LaunchedEffect(Unit)：它同样只在首次组合跑一次，解决不了这个问题。
+    var learnedReloadKey by remember { mutableIntStateOf(0) }
+    var learnedFirstResume by remember { mutableStateOf(true) }
+    val learnedLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(learnedLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (learnedFirstResume) learnedFirstResume = false else learnedReloadKey++
+            }
+        }
+        learnedLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { learnedLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    var learnedCount by remember(learnedReloadKey) {
+        mutableIntStateOf(SpeakerLoudnessManager.learnedSpeakerCount())
+    }
 
     // 目标响度（12-06 重建）：旧版只暴露「重置」按钮，用户看不到也调不了目标，
     // 因此对「均衡到底在干什么」完全没有感知。这里把目标响度做成可调滑杆。
