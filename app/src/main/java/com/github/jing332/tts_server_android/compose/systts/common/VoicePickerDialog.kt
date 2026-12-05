@@ -91,7 +91,6 @@ import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.SharedViewModel
 import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
 import com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDimensionSection
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
@@ -276,7 +275,6 @@ fun VoicePickerDialog(
     // 面板分段：0=更换发音人 1=音频参数。提升到容器之前声明——底部动作行也要读它
     //（09-09 CI 教训：content 槽内声明的局部状态对 buttons 槽不可见；09-14 改全屏后虽不再有
     //  buttons 槽，但顶栏/底栏/正文三处仍共用它，保持这个「先声明后用」的位置）
-    var panelTab by remember(entity.id) { mutableStateOf(0) }
 
     // ===== 本地编辑草稿：各维度「应用」才落库 =====
     var displayName by remember(entity.id) { mutableStateOf(entity.displayName) }
@@ -769,189 +767,187 @@ fun VoicePickerDialog(
                         }
                         // 确认键挪进标题行（拍板方案 A）：底栏贴面板底缘，Dialog 窗口
                         // 拿不到导航栏 insets，两轮修复（窗口真实可用高定高 / 20dp 保底间隙）都压不住
-                        // 「确认键被裁」，顶部锚定结构性免疫。仅换声区显示（音频参数各块自带
-                        // 重置/应用，不需要统一确认）；✕ / 点遮罩=取消，原底部「取消」不再重复出现
-                        if (panelTab == 0) {
-                            TextButton(
-                                onClick = {
-                                    val selected = pendingVoice
-                                    if (selected == null) {
-                                        // 11-23：静默出口留痕。只切分类不点候选行，确认键
-                                        // 只弹一句提示就 return，不写盘——事后无从判定是它。
-                                        CharacterRecordsFile.traceVoiceNoop(
-                                            "未选中音色（只切了分类、没点候选行）",
-                                            bindingKey,
-                                            boundVoice,
-                                            "mode=${if (isBindingMode) "binding" else "apply"} tab=$panelTab",
-                                        )
-                                        Toast.makeText(
-                                            context,
-                                            context.getString(R.string.voice_picker_need_pick),
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        return@TextButton
-                                    }
-                                    if (addMode && inputName.isBlank()) {
-                                        CharacterRecordsFile.traceVoiceNoop(
-                                            "新增/释放角色但名字为空",
-                                            inputName,
-                                            boundVoice,
-                                            "selected=$selected",
-                                        )
-                                        Toast.makeText(
-                                            context,
-                                            context.getString(R.string.voice_picker_need_name),
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        return@TextButton
-                                    }
-                                    // 锚点配置项已被删且同标签再无配置项：非绑定分支要写回该配置项，
-                                    // 落库会打空（更新不存在的行=静默无操作，却弹「已应用」）——拦住并说清。
-                                    // 绑定/添加分支改写 characterRecords 里的角色记录，不依赖锚点，照常放行。
-                                    if (anchorMissing && !isBindingMode && !addMode) {
-                                        CharacterRecordsFile.traceVoiceNoop(
-                                            "锚点配置项已删、无同标签配置（非绑定分支拒写）",
-                                            bindingKey,
-                                            boundVoice,
-                                            "selected=$selected",
-                                        )
-                                        Toast.makeText(
-                                            context,
-                                            context.getString(R.string.voice_picker_anchor_deleted),
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        return@TextButton
-                                    }
-                                    when {
-                                        // 添加角色 / 释放并固定：都要在 characterRecords.json 里落一条
-                                        // voice=所选 tag id 的记录，成功后自动关弹窗。
-                                        // - 添加：addCharacter 建新记录，同名已存在返回 false（确认键已拦空名）
-                                        // - 释放并固定：releaseAndFix 先把该名字从原角色解绑、
-                                        //   再另立门户写记录；名字已定（不显示输入框），用户只需选发音人
-                                        addMode -> {
-                                            val n = inputName.trim()
-                                            val isRelease = releaseOwnerName.isNotBlank()
-                                            // 发音人显示名口径与弹窗头部/候选行一致（同 tag 的启用配置项名）：
-                                            // 不在 Toast 里抛 tag id（文案一律走 R.string 三处同写，
-                                            // 这里原来硬编码中文、且原样打印 tag id）
-                                            val shown = enabledConfigEntityByTag(selected)?.displayName ?: selected
-                                            scope.launch {
-                                                val ok = withIO {
-                                                    if (isRelease) CharacterRecordsFile.releaseAndFix(
-                                                        effectiveRuleId, releaseOwnerName, n, selected,
-                                                    ) else CharacterRecordsFile.addCharacter(
-                                                        effectiveRuleId, n, selected,
-                                                    )
-                                                }
-                                                if (!ok) {
-                                                    CharacterRecordsFile.traceVoiceNoop(
-                                                        if (isRelease) "释放并固定失败（releaseAndFix=false）"
-                                                        else "新增角色失败（addCharacter=false，同名已存在？）",
-                                                        n,
-                                                        boundVoice,
-                                                        "selected=$selected",
-                                                    )
-                                                }
-                                                if (ok) {
-                                                    onChanged?.invoke("applied", selected)
-                                                    onDismissRequest()
-                                                }
-                                                pendingVoice = null
-                                                Toast.makeText(
-                                                    context,
-                                                    when {
-                                                        // 释放成功=「已释放并固定：名，发音人：X」
-                                                        ok && isRelease -> context.getString(
-                                                            R.string.role_release_fixed_toast, n, shown,
-                                                        )
-                                                        // 新增成功=「角色卡（名）已换为 X」
-                                                        ok -> context.getString(R.string.role_add_char_ok, n, shown)
-                                                        // 释放失败（原角色/名字对不上）=通用失败；新增失败=角色名已存在
-                                                        isRelease -> context.getString(R.string.role_list_failed)
-                                                        else -> context.getString(R.string.role_add_char_exists, n, shown)
-                                                    },
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            }
-                                        }
-                                        isBindingMode -> {
-                                        // 绑定模式：改写 characterRecords.json（与角色管理同文件同字段）；
-                                        // groupBindingKeys 非空=整组换声（内置角色列表组头入口，逐个 rebind 组内角色）
-                                        // 选的还是当前绑定的那条：原来静默 return（看着像点了没反应），
-                                        // 改给一句 Toast 说明——角色卡第一行自带 ✓，很容易点到它
-                                        if (selected == boundVoice) {
-                                            CharacterRecordsFile.traceVoiceNoop(
-                                                "所选即当前绑定（点到带 ✓ 的那条）",
-                                                bindingKey,
-                                                boundVoice,
-                                                "selected=$selected",
-                                            )
-                                            pendingVoice = null
-                                            Toast.makeText(
-                                                context,
-                                                context.getString(R.string.voice_picker_same_voice),
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                            return@TextButton
-                                        }
-                                        val targets = if (groupBindingKeys.isNotEmpty()) groupBindingKeys else listOf(bindingKey)
+                        // 「确认键被裁」，顶部锚定结构性免疫。✕ / 点遮罩=取消，
+                        // 原底部「取消」不再重复出现。分段已删（12-06）：确认键恒显示。
+                        TextButton(
+                            onClick = {
+                                val selected = pendingVoice
+                                if (selected == null) {
+                                    // 11-23：静默出口留痕。只切分类不点候选行，确认键
+                                    // 只弹一句提示就 return，不写盘——事后无从判定是它。
+                                    CharacterRecordsFile.traceVoiceNoop(
+                                        "未选中音色（只切了分类、没点候选行）",
+                                        bindingKey,
+                                        boundVoice,
+                                        "mode=${if (isBindingMode) "binding" else "apply"}",
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.voice_picker_need_pick),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@TextButton
+                                }
+                                if (addMode && inputName.isBlank()) {
+                                    CharacterRecordsFile.traceVoiceNoop(
+                                        "新增/释放角色但名字为空",
+                                        inputName,
+                                        boundVoice,
+                                        "selected=$selected",
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.voice_picker_need_name),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@TextButton
+                                }
+                                // 锚点配置项已被删且同标签再无配置项：非绑定分支要写回该配置项，
+                                // 落库会打空（更新不存在的行=静默无操作，却弹「已应用」）——拦住并说清。
+                                // 绑定/添加分支改写 characterRecords 里的角色记录，不依赖锚点，照常放行。
+                                if (anchorMissing && !isBindingMode && !addMode) {
+                                    CharacterRecordsFile.traceVoiceNoop(
+                                        "锚点配置项已删、无同标签配置（非绑定分支拒写）",
+                                        bindingKey,
+                                        boundVoice,
+                                        "selected=$selected",
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.voice_picker_anchor_deleted),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@TextButton
+                                }
+                                when {
+                                    // 添加角色 / 释放并固定：都要在 characterRecords.json 里落一条
+                                    // voice=所选 tag id 的记录，成功后自动关弹窗。
+                                    // - 添加：addCharacter 建新记录，同名已存在返回 false（确认键已拦空名）
+                                    // - 释放并固定：releaseAndFix 先把该名字从原角色解绑、
+                                    //   再另立门户写记录；名字已定（不显示输入框），用户只需选发音人
+                                    addMode -> {
+                                        val n = inputName.trim()
+                                        val isRelease = releaseOwnerName.isNotBlank()
+                                        // 发音人显示名口径与弹窗头部/候选行一致（同 tag 的启用配置项名）：
+                                        // 不在 Toast 里抛 tag id（文案一律走 R.string 三处同写，
+                                        // 这里原来硬编码中文、且原样打印 tag id）
+                                        val shown = enabledConfigEntityByTag(selected)?.displayName ?: selected
                                         scope.launch {
-                                            var okCount = 0
-                                            withIO {
-                                                targets.forEach { name ->
-                                                    if (CharacterRecordsFile.rebind(
-                                                            effectiveRuleId, name, selected,
-                                                        )
-                                                    ) okCount++
-                                                }
+                                            val ok = withIO {
+                                                if (isRelease) CharacterRecordsFile.releaseAndFix(
+                                                    effectiveRuleId, releaseOwnerName, n, selected,
+                                                ) else CharacterRecordsFile.addCharacter(
+                                                    effectiveRuleId, n, selected,
+                                                )
                                             }
-                                            val ok = okCount > 0
                                             if (!ok) {
-                                                // 11-23：rebind 全灭的静默出口——角色名在文件里
-                                                // 定位不到（改名/合并后过期）或规则目录/文件缺失。
-                                                // 以前只有一句 Toast，debug.log 里零痕迹。
                                                 CharacterRecordsFile.traceVoiceNoop(
-                                                    "rebind 返回 false（角色定位不到/规则文件缺失）",
-                                                    bindingKey,
+                                                    if (isRelease) "释放并固定失败（releaseAndFix=false）"
+                                                    else "新增角色失败（addCharacter=false，同名已存在？）",
+                                                    n,
                                                     boundVoice,
-                                                    "selected=$selected targets=${targets.size} okCount=$okCount",
+                                                    "selected=$selected",
                                                 )
                                             }
                                             if (ok) {
-                                                boundVoice = selected
                                                 onChanged?.invoke("applied", selected)
-                                                // 用户 09-17：确认成功即关面板。原来的「确认后不关」
-                                                // 是日志快捷面板时代（ed5a2c2 抽类时行为零变化带来的）
-                                                // ——那会儿是「边看日志边连着改声」，现在换声是主入口，
-                                                // 改完该退出去看角色列表/主列表
                                                 onDismissRequest()
                                             }
                                             pendingVoice = null
                                             Toast.makeText(
                                                 context,
                                                 when {
-                                                    !ok -> context.getString(R.string.log_panel_rebind_failed)
-                                                    targets.size > 1 -> "已将 ${okCount}/${targets.size} 个角色换为 " +
-                                                        (if (isLocalSoundSlot) localSoundSlotLabel(selected) else selected)
-                                                    else -> "已将「$bindingKey」的发音人换为 " +
-                                                        (if (isLocalSoundSlot) localSoundSlotLabel(selected) else selected)
+                                                    // 释放成功=「已释放并固定：名，发音人：X」
+                                                    ok && isRelease -> context.getString(
+                                                        R.string.role_release_fixed_toast, n, shown,
+                                                    )
+                                                    // 新增成功=「角色卡（名）已换为 X」
+                                                    ok -> context.getString(R.string.role_add_char_ok, n, shown)
+                                                    // 释放失败（原角色/名字对不上）=通用失败；新增失败=角色名已存在
+                                                    isRelease -> context.getString(R.string.role_list_failed)
+                                                    else -> context.getString(R.string.role_add_char_exists, n, shown)
                                                 },
                                                 Toast.LENGTH_SHORT,
                                             ).show()
                                         }
-                                        }
-                                        else -> {
-                                            // 旁白/其他：写配置项 voice
-                                            applyVoice(selected)
-                                            pendingVoice = null
-                                        }
                                     }
-                                },
-                            ) {
-                                // ⚠️ 不用 enabled 灰键（「选了角色无法确认」）：灰键说不出为
-                                // 什么是灰的，键在又按不动更像坏了。恒可点 + 前置条件各给一句 Toast；
-                                Text(stringResource(R.string.confirm))
-                            }
+                                    isBindingMode -> {
+                                    // 绑定模式：改写 characterRecords.json（与角色管理同文件同字段）；
+                                    // groupBindingKeys 非空=整组换声（内置角色列表组头入口，逐个 rebind 组内角色）
+                                    // 选的还是当前绑定的那条：原来静默 return（看着像点了没反应），
+                                    // 改给一句 Toast 说明——角色卡第一行自带 ✓，很容易点到它
+                                    if (selected == boundVoice) {
+                                        CharacterRecordsFile.traceVoiceNoop(
+                                            "所选即当前绑定（点到带 ✓ 的那条）",
+                                            bindingKey,
+                                            boundVoice,
+                                            "selected=$selected",
+                                        )
+                                        pendingVoice = null
+                                        Toast.makeText(
+                                            context,
+                                            context.getString(R.string.voice_picker_same_voice),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        return@TextButton
+                                    }
+                                    val targets = if (groupBindingKeys.isNotEmpty()) groupBindingKeys else listOf(bindingKey)
+                                    scope.launch {
+                                        var okCount = 0
+                                        withIO {
+                                            targets.forEach { name ->
+                                                if (CharacterRecordsFile.rebind(
+                                                        effectiveRuleId, name, selected,
+                                                    )
+                                                ) okCount++
+                                            }
+                                        }
+                                        val ok = okCount > 0
+                                        if (!ok) {
+                                            // 11-23：rebind 全灭的静默出口——角色名在文件里
+                                            // 定位不到（改名/合并后过期）或规则目录/文件缺失。
+                                            // 以前只有一句 Toast，debug.log 里零痕迹。
+                                            CharacterRecordsFile.traceVoiceNoop(
+                                                "rebind 返回 false（角色定位不到/规则文件缺失）",
+                                                bindingKey,
+                                                boundVoice,
+                                                "selected=$selected targets=${targets.size} okCount=$okCount",
+                                            )
+                                        }
+                                        if (ok) {
+                                            boundVoice = selected
+                                            onChanged?.invoke("applied", selected)
+                                            // 用户 09-17：确认成功即关面板。原来的「确认后不关」
+                                            // 是日志快捷面板时代（ed5a2c2 抽类时行为零变化带来的）
+                                            // ——那会儿是「边看日志边连着改声」，现在换声是主入口，
+                                            // 改完该退出去看角色列表/主列表
+                                            onDismissRequest()
+                                        }
+                                        pendingVoice = null
+                                        Toast.makeText(
+                                            context,
+                                            when {
+                                                !ok -> context.getString(R.string.log_panel_rebind_failed)
+                                                targets.size > 1 -> "已将 ${okCount}/${targets.size} 个角色换为 " +
+                                                    (if (isLocalSoundSlot) localSoundSlotLabel(selected) else selected)
+                                                else -> "已将「$bindingKey」的发音人换为 " +
+                                                    (if (isLocalSoundSlot) localSoundSlotLabel(selected) else selected)
+                                            },
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                    }
+                                    else -> {
+                                        // 旁白/其他：写配置项 voice
+                                        applyVoice(selected)
+                                        pendingVoice = null
+                                    }
+                                }
+                            },
+                        ) {
+                            // ⚠️ 不用 enabled 灰键（「选了角色无法确认」）：灰键说不出为
+                            // 什么是灰的，键在又按不动更像坏了。恒可点 + 前置条件各给一句 Toast；
+                            Text(stringResource(R.string.confirm))
                         }
                         // 关闭键：全屏对话框规范里导航位只用 ✕（不用 ←，← 会暗示「保存后返回」）；
                         // 底部面板同理——关闭走 ✕ / 点遮罩，不设「返回」语义。
@@ -1421,15 +1417,11 @@ fun VoicePickerDialog(
                         iconSize = 20.dp,
                     )
                     } // ===== 第一行结束（显示名 + 标记 emoji，恒一行）=====
-                    // ===== 第二行：插件名（左） … 终值（右）=====
-                    // 11-11 定稿：按钮组已上移到第一行右端，本行只剩「插件名 左 / 终值 右」，
-                    // 中间由 Spacer(weight) 撑开，构成真正的两端分开。
-                    // 沿革：23 改时本行是「插件名（左）+ 🎲▶⋮（右）」；后来先试「插件名+终值+按钮」
-                    // 三段，发现终值会夹在插件名和按钮之间、两端分不开，故把按钮移到第一行。
+                    // ===== 第二行：插件名 =====
+                    // 12-06（用户令「全部都要删」）：原「终值（右）」撤除后本行只剩插件名，
+                    // 不再需要 Spacer(weight) 撑两端（右侧已无内容）。
                     Row(
-                        // 11-11 用户令「插件名和下方更换发音人那一行行间距有点大」：
-                        // 原本这里 6dp + 顶部块 Column 底 7dp + 分段 top 8dp = 21dp（三层叠加）。
-                        // 现在本行只留上 4dp（与名字行分开），底部归零，间距交给下面统一控制。
+                        // 只留上 4dp 与名字行分开；12-06 分段撤除后下方间距由内容区统一控制。
                         Modifier.fillMaxWidth().padding(top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1446,71 +1438,18 @@ fun VoicePickerDialog(
                             )
                         }
                     }
-                    // 终值计算（原在下方独占行时声明，现随终值上移到第二行）
-                    val finalSpeed = speed * pluginSpeed * globalSpeed
-                    val finalVolume = volume * pluginVolume * globalVolume
-                    val finalPitch = pitch * pluginPitch * globalPitch
-                    // 用户令「按钮就放显示名+emoji 那一行的右侧，靠右放」：按钮组已上移到
-                    // 第一行右端；本行只剩「插件名（左） … 终值（右）」，这才真正两端分开。
-                    Spacer(Modifier.weight(1f))
-                    // 终值：12sp 主题绿，贴本行右缘（与第一行的 ⋮ 同一条右线）。
-                    // 原字号 bodyMedium(14sp)，两端分开后中间空出约 116dp，右端若仍 14sp 会过重；
-                    // 12sp 与插件名 11sp 差一档，主次仍在。
-                    if (!addMode) {
-                        Text(
-                            text = stringResource(
-                                R.string.audio_params_final,
-                                finalSpeed.toParamText(),
-                                finalVolume.toParamText(),
-                                finalPitch.toParamText(),
-                            ),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            // 11-11 用户令「最终的音频参数应该不超过三个点菜单，要跟它对齐」：
-                            // ⋮ 的盒贴内容区右缘，图标在盒里居中，字形右缘距内容区右缘
-                            // = (盒 − 图标)/2。**只要盒与图标保持 4dp 差，这个量就恒为 2dp**：
-                            //   面板 24/20 → 2dp；旧版 16/12 → 2dp；角色列表 18/14 → 2dp。
-                            // 所以 11-11 把 ⋮ 放大后这里**无需改动**，仍是 2dp（勿因改了 ⋮ 尺寸
-                            // 就顺手改这里——差值没变，改了反而不齐）。
-                            // 实测印证：旧版终值右缘 1193px、⋮ 字形右缘 1192px，差 1px。
-                            modifier = Modifier.padding(end = 2.dp),
-                        )
-                    }
-                    } // ===== 第二行结束（插件名 + 终值）=====
+                    // 12-06（用户令「全部都要删」）：原「最终：语速x，音量x，音高x」终值行撤除，
+                    // 连它的 Spacer 占位一并删掉（右侧已无内容，留着只是一段空白）。
+                    // 三层手调已无消费方；真实效果由「统一层」按发音人自动补偿，音高恒 1.0。
+                    } // ===== 第二行 Row 结束（只剩插件名）=====
                 } // ===== Column 结束（顶部固定两行）=====
-            }
-
-            // 终值行已并入第二行右端（11-11 用户令：插件名与终值合并一行、两端分开），
-            // 原先独占一行的终值 Text 与其变量声明一并删除，计算随之上移到第二行之前。
+            } // 顶部块 Column 结束
             } // if (!addMode) 顶部块收尾
 
-            // 分段两区（用户 09-11 下午「完全 MD3 版」终裁：官方 SegmentedButton 全 app 统一）：
-            // 0=更换发音人 1=音频参数；当前发音人+终值两区共用，固定在分段之上。
-            // 09-11 晚：官方 SegmentedButton 不支持"宽度随文字收缩"（文字被压成省略号），
-            // 撤 equalWidth=false，随组件默认均分撑满
-            SoftSegmentedTextToggle(
-                options = listOf("更换发音人", "音频参数"),
-                selectedIndex = panelTab,
-                onSelect = { panelTab = it },
-                modifier = Modifier
-                    // 11-11 用户令（实拍圈出两处）「我标出来的行间距要再缩点」：
-                    // 这两处原来一头松一头紧——上文到分段 12dp、分段到分类行 10dp，
-                    // 再加上分段框/分类框各自的描边留白，肉眼间隙是 21dp 与 14dp，上宽下窄。
-                    // 统一收到 8dp：两处肉眼间隙都约 12~13dp，节奏拉平，也整体更紧。
-                    // ⚠️ 数值依据（同屏实测，3.5px/dp，用搜索框 196px÷56dp 标定）：
-                    //    改前 终值文字底 581 → 分段框顶 654 = 73px = 21dp
-                    //        分段框底 793 → 分类行顶 843 = 50px = 14dp
-                    //    改后预期两处各 −14px ≈ 16dp / 10dp，视觉接近等距。
-                    .padding(top = 8.dp)
-                    .align(Alignment.CenterHorizontally),
-                // 11-10 用户令「更换发音人里面那个填充色统一为 C 方案」：
-                // 选中态底由官方默认 secondaryContainer（B 档 #D6F1DF）换成全站统一填充色
-                // （C 档 #DAF2E2，见 softFillBarColor）。描边/文字/勾选图标仍是官方默认。
-                selectedContainerColor = softFillBarColor(),
-            )
-
-            if (panelTab == 0 && source != null) {
+            // 12-06：原「更换发音人 | 音频参数」两段式分段已撤除——
+            // 音频参数区整体下线，只剩一区不需要切换器。
+            // 换声区直接铺开（原来靠前端分段切，现在恒为这一区）。
+            if (source != null) {
                 // 分类口径/候选池/分类下拉数据/谓词均由上方「绑定模式数据准备」统一提供
                 // （10-06 上移：顶部「一键换」与「换分类即随机」共用；此处不再重复声明）
                 if (isBindingMode) {
@@ -1934,51 +1873,12 @@ fun VoicePickerDialog(
                 }
             }
 
-            // ===== 音频参数大区（分段第二区；用户 09-10 改按维度：一次调一个维度的三层）=====
-            if (panelTab == 1) {
-                // 左右 4dp 已上移到整个内容 Column（用户 09-11：全面板统一 16dp）；
-                // 底部无按钮行，补 4dp 底边距与左右一致收尾。
-                // 09-14 晚重构：外层内容 Column 不再整体滚动，本段必须自己吃满剩余高度并自带内滚，
-                // 否则内容一长就被裁掉（原来靠外层那层 scroll 兜着）
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 4.dp)
-                ) {
-                    // 顶部那条 HorizontalDivider 已撤（用户 09-10 晚）：第二级换成软槽分段后，
-                    // 分割线与"两区切换 + 软槽"的层次重复，撤掉更干净
-                    // 三层现值总览行已撤（用户 09-10 ④）：顶部终值行足够，每维三层滑杆同屏可见；
-                    // 按作用域分段（本项→插件→全局，共用组件；0919 由「按维度」调换而来），
-                    // 滑杆行=该层 语速/音量/音高，接管判定已废除（0910）：三层恒显示可调。
-                    // 第一段标签传「配置项」：面板语境下「本项」指角色绑定的那条配置项（用户 0919）
-                    val targetDto = paramsTarget.config as? TtsConfigurationDTO
-                    val hasPluginLayer = (targetDto?.source as? PluginTtsSource) != null
-                    AudioParamsDimensionSection(
-                        hasPluginLayer = hasPluginLayer,
-                        firstScopeLabel = stringResource(R.string.audio_params_tag_config_item),
-                        cfgSpeed = speed, onCfgSpeed = { speed = it; cfgDirty = true },
-                        cfgVolume = volume, onCfgVolume = { volume = it; cfgDirty = true },
-                        cfgPitch = pitch, onCfgPitch = { pitch = it; cfgDirty = true },
-                        pluginSpeed = pluginSpeed, onPluginSpeed = { pluginSpeed = it; pluginDirty = true },
-                        pluginVolume = pluginVolume, onPluginVolume = { pluginVolume = it; pluginDirty = true },
-                        pluginPitch = pluginPitch, onPluginPitch = { pluginPitch = it; pluginDirty = true },
-                        globalSpeed = globalSpeed, onGlobalSpeed = { globalSpeed = it; globalDirty = true },
-                        globalVolume = globalVolume, onGlobalVolume = { globalVolume = it; globalDirty = true },
-                        globalPitch = globalPitch, onGlobalPitch = { globalPitch = it; globalDirty = true },
-                        isDirty = { when (it) { 0 -> cfgDirty; 1 -> pluginDirty; else -> globalDirty } },
-                        onResetScope = { layer ->
-                            when (layer) {
-                                0 -> { speed = 1f; volume = 1f; pitch = 1f }
-                                1 -> { pluginSpeed = 1f; pluginVolume = 1f; pluginPitch = 1f }
-                                else -> { globalSpeed = 1f; globalVolume = 1f; globalPitch = 1f }
-                            }
-                        },
-                        onApplyScope = { applyScope(it) },
-                    )
-                }
-            }
+            // 12-06（用户令「全部都要删」）：三层音频参数（配置项/插件/全局 × 语速/音量/音高）
+            // 在本面板整体撤除。这些值已无任何消费方：真实语速/音量由「统一层」按发音人
+            // 各自补偿（SpeakerSpeedManager / SpeakerLoudnessManager），音高恒 1.0，
+            // 见 DefaultResultProcessor「不再读 config.audioParams」处的说明。
+            // 保留 if 外壳与空 Column：面板分段逻辑仍存在（只剩一区），结构改动最小。
+            // 音频参数区已整体下线（12-06 用户令「全部都要删」），此处不再渲染任何内容
             } // 内容 Column 收尾（本区不滚：只有候选列表/音频参数段自带内滚）
             // 底部「取消/确定」动作行已删（拍板方案 A）：确认键挪进标题行——
             // 底栏贴面板底缘，Dialog 窗口拿不到导航栏 insets（navigationBarsPadding=0），

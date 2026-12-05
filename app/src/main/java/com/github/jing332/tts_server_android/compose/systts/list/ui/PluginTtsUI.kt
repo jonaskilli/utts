@@ -60,12 +60,9 @@ import com.github.jing332.tts_server_android.compose.systts.common.VoicePickerDi
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AuditionTextField
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.isLocalSoundTagName
 import com.github.jing332.tts_server_android.conf.AppConfig
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDimRows
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDraft
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.BasicInfoEditScreen
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.SaveActionHandler
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.SectionCard
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.withAudioParams
 import com.github.jing332.tts_server_android.constant.SpeechTarget
 import com.github.jing332.tts_server_android.ui.view.AppDialogs.displayErrorDialog
 import kotlinx.coroutines.Dispatchers
@@ -205,11 +202,10 @@ class PluginTtsUI : IConfigUI() {
         var showVoiceCatalog by remember { mutableStateOf(false) }
 
         var auditionSystts by remember { mutableStateOf<SystemTtsV2?>(null) }
-        // 音频参数三层草稿快照（AudioParamsDimRows 上报）：🎧 试听带未应用草稿（用户 09-17）
-        var audioDraft by remember { mutableStateOf<AudioParamsDraft?>(null) }
-        // 本次试听是否带草稿：只有「🎧 试听文本行」入口带（用户 09-17 定：切走即剥离）——
-        // 行内 🎧、长按试听都是"试别的音色"，参数应走库值
-        var auditionWithDraft by remember { mutableStateOf(false) }
+        // 12-06（用户令「全部都要删」）：三层音频参数滑杆下线，草稿快照随之删除
+        //（唯一来源是 AudioParamsDimRows 上报，现已无来源）。试听恒走库值。
+        // 12-06：auditionWithDraft 一并删除——它只控制「试听是否带草稿」，
+        // 草稿来源（三层滑杆）已下线，该标志不再有任何效果。
         // 当前试听对应的发音人ID
         var auditionVoiceId by remember { mutableStateOf<Any?>(null) }
         // 批量试听分类入库整链已迁出（10-05 用户令：搬到插件管理页「按插件音色分类入库」，
@@ -219,20 +215,14 @@ class PluginTtsUI : IConfigUI() {
         // 本地音效配置（tagName=本地音效N）用专用试听文本，与全局文本互不影响（用户 09-13）
         val isLocalSound = isLocalSoundTagName((systts.config as TtsConfigurationDTO).speechRule.tagName)
         if (auditionSystts != null) {
-            val d = if (auditionWithDraft) audioDraft else null
             AuditionDialog(
-                // 配置层草稿拼进实体；插件/全局两层走 override（null=读库值）。
-                // 草稿只在「🎧 试听文本行」入口生效：上一个/下一个/行内试听切到别的音色即剥离
-                systts = if (d != null) auditionSystts!!.withAudioParams(d.config) else auditionSystts!!,
+                systts = auditionSystts!!,
                 text = if (isLocalSound) AppConfig.localSoundSampleText.value else AppConfig.testSampleText.value,
-                pluginParamsOverride = d?.plugin,
-                globalParamsOverride = d?.global,
                 engine = if (plugin == null) null else vm.service(),
                 voiceId = auditionVoiceId,
             ) {
                 auditionSystts = null
                 auditionVoiceId = null
-                auditionWithDraft = false
             }
         } // if (auditionSystts != null)
 
@@ -249,7 +239,6 @@ class PluginTtsUI : IConfigUI() {
                 onDismissRequest = { showVoiceCatalog = false },
                 onAudition = { item ->
                     // 与行内 🎧 同源：试该音色、不带草稿。广场音色不在 vm.voices 里
-                    auditionWithDraft = false
                     auditionVoiceId = item.id
                     auditionSystts = systts.copy(
                         displayName = item.name,
@@ -322,21 +311,15 @@ class PluginTtsUI : IConfigUI() {
                                 .padding(top = 8.dp),
                             // 🎧 试听文本行=唯一带草稿的入口（用户 09-17：调完滑杆点这里听草稿效果）
                             onAudition = {
-                                auditionWithDraft = true
                                 auditionSystts = systts
                             },
                             isLocalSound = isLocalSound,
                         )
-                        AudioParamsDimRows(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                // 同步让 12dp，与试听文本行/其它字段一条边（用户 09-10 晚）
-                                .padding(horizontal = 12.dp)
-                                .padding(top = 4.dp),
-                            systemTts = systts,
-                            onSysttsChange = onSysttsChange,
-                            onDraftChange = { audioDraft = it },
-                        )
+                        //
+                        // 12-06（用户令「全部都要删」）：三层音频参数滑杆区撤除。
+                        // 值已无消费方（真实语速/音量由统一层按发音人补偿，音高恒 1.0），
+                        // 见 DefaultResultProcessor「不再读 config.audioParams」处说明。
+                        //
                     }
                 }
 
@@ -402,7 +385,6 @@ class PluginTtsUI : IConfigUI() {
                             // 切换插件：清空跨插件残留状态（试听）
                             auditionSystts = null
                             auditionVoiceId = null
-                            auditionWithDraft = false
                             vm.voices.clear()
                             vm.locales.clear()
                             // 显示名跟随新插件名；非角色管理类插件需退出仅界面模式，否则编辑区被隐藏且无法恢复
@@ -524,7 +506,6 @@ class PluginTtsUI : IConfigUI() {
                                 },
                             onEntryLongClick = { voice, name ->
                                 // 长按试听=试该音色，不带草稿（用户 09-17）
-                                auditionWithDraft = false
                                 auditionSystts = systts.copy(
                                     displayName = name,
                                     config = (systts.config as TtsConfigurationDTO).copy(
@@ -537,7 +518,6 @@ class PluginTtsUI : IConfigUI() {
                                     onHighlight()
                                     auditionVoiceId = voice
                                     // 音色行内 🎧=试该音色，不带草稿（用户 09-17）
-                                    auditionWithDraft = false
                                     auditionSystts = systts.copy(
                                         displayName = name,
                                         config = (systts.config as TtsConfigurationDTO).copy(

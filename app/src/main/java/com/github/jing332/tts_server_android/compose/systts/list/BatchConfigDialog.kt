@@ -191,8 +191,9 @@ fun BatchConfigDialog(
     val targetPluginId = (targetPluginKey as? String)?.takeIf { it != "none" }
     // 分区标签走资源字符串（中文在 values-zh、英文在 values-en），不再硬编码中文。
     // 顺序（用户 09-17 定）：启用/停用排在「删除配置项」之前，破坏性的删除仍垫底
+    // 12-06（用户令「全部都要删」）：原首项「音频参数」已撤除，索引从 0 起重新对应：
+    // 0=采样率 1=更换插件 2=启用/停用 3=删除配置项
     val tabTitles = listOf(
-        stringResource(R.string.batch_cfg_tab_audio_params),
         stringResource(R.string.batch_cfg_sample_rate),
         stringResource(R.string.batch_cfg_tab_change_plugin),
         stringResource(R.string.batch_cfg_tab_enable_items),
@@ -244,47 +245,17 @@ fun BatchConfigDialog(
                     },
                     pluginOptions = pluginOptions,
                     pluginItemCounts = pluginItemCounts,
-                    restricted = tab == 2 || tab == 4,
+                    restricted = tab == 1 || tab == 3,
                 )
 
                 when (tab) {
-                    // ── 1. 音频参数：层分段（配置项 / 插件）+ 该层 语速/音量/音高 三滑杆 ──
-                    0 -> {
-                        // 层分段（配置项 / 插件）：照配置项音频参数弹窗的软槽分段胶囊，只去掉「全局」层
-                        SoftSegmentedTextToggle(
-                            options = listOf(
-                                stringResource(R.string.batch_cfg_layer_config),
-                                stringResource(R.string.audio_params_tag_plugin),
-                            ),
-                            selectedIndex = layer,
-                            onSelect = { layer = it },
-                            modifier = Modifier.padding(top = 8.dp),
-                            // 11-10：选中态底统一 C 档（全站同一种浅绿）
-                            selectedContainerColor = softFillBarColor(),
-                        )
-                        val dims = audioParamsDimNames
-                        // 左缩进 8dp、行距 4dp：与配置项弹窗的维度内容同规格。
-                        // 层已由上方分段表达，滑杆标签只标维度与当前值
-                        Column(
-                            Modifier.padding(top = 8.dp, start = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (layer == 0) {
-                                LayerSlider(dims[0], speed ?: 1f) { speed = it.toScale(2) }
-                                LayerSlider(dims[1], volume ?: 1f) { volume = it.toScale(2) }
-                                LayerSlider(dims[2], pitch ?: 1f) { pitch = it.toScale(2) }
-                            } else {
-                                LayerSlider(dims[0], pluginSpeed ?: 1f) { pluginSpeed = it.toScale(2) }
-                                LayerSlider(dims[1], pluginVolume ?: 1f) { pluginVolume = it.toScale(2) }
-                                LayerSlider(dims[2], pluginPitch ?: 1f) { pluginPitch = it.toScale(2) }
-                            }
-                        }
-                        // 「未拖动的参数保持原值」提示行已删（用户 09-13，独占一行）：
-                        // 未拖动即不提交、保持原值，由上面 Float? 草稿状态保证，不再单独出提示
-                    }
+                    // 12-06（用户令「全部都要删」）：原「音频参数」页（配置项/插件两层 ×
+                    // 语速/音量/音高 三滑杆）整体撤除。这些值已无消费方——真实语速/音量由
+                    // 「统一层」按发音人各自补偿，音高恒 1.0（见 DefaultResultProcessor 注释）。
+                    // 现在本页不再有这一分支；tab 索引整体前移见下方 tabTitles。
 
                     // ── 2. 采样率 ──
-                    1 -> {
+                    0 -> {
                         val rateValues: List<Any> = listOf("none", "auto") + sampleRateOptions
                         AppSpinner(
                             modifier = Modifier.fillMaxWidth(),
@@ -300,7 +271,7 @@ fun BatchConfigDialog(
                     }
 
                     // ── 3. 更换插件 ──
-                    2 -> AppSpinner(
+                    1 -> AppSpinner(
                         modifier = Modifier.fillMaxWidth(),
                         labelText = stringResource(R.string.batch_cfg_change_plugin_to),
                         value = targetPluginKey,
@@ -313,7 +284,7 @@ fun BatchConfigDialog(
                     // ── 4. 启用/停用：分组折叠清单，组头带「启用 / 停用」──
                     // 用户 09-17 晚：与删除页同一套版式（分组 → 项名），组头也能整组启停；
                     // 页脚的 启用N项/停用N项 作用范围为整批（含本地TTS项，范围=「全部」即整池）
-                    3 -> GroupedEntryList(
+                    2 -> GroupedEntryList(
                         buckets = enableBuckets,
                         expandedGroups = expandedGroups,
                         onToggleExpand = { groupLabel ->
@@ -373,34 +344,8 @@ fun BatchConfigDialog(
                 }
                 // 每页只干一件事，页脚主操作各归其位（用户 09-13 拆页的初衷）
                 when (tab) {
-                    // 音频参数：重置（当前层 语速/音量/音高 三个草稿设回 1.00）+ 确定
-                    0 -> {
-                        TextButton(onClick = {
-                            // 与"拖动过才算改动"互补：没拖过是保持原值，点重置才是恢复默认；
-                            // 只重置当前层（与配置项弹窗按维度重置同口径），仍需点「确定」才落库
-                            if (layer == 0) {
-                                speed = 1f; volume = 1f; pitch = 1f
-                            } else {
-                                pluginSpeed = 1f; pluginVolume = 1f; pluginPitch = 1f
-                            }
-                        }) {
-                            Text(stringResource(R.string.reset))
-                        }
-                        TextButton(onClick = {
-                            // 插件三参写作用域内涉及的全部插件（去重后逐只写；范围=「全部」时
-                            // 即范围内全部插件），见 ListManagerViewModel.updateAudioParamsBatch
-                            onApplyParams(
-                                pluginId.takeIf { it.isNotEmpty() },
-                                speed, volume, pitch,
-                                pluginSpeed, pluginVolume, pluginPitch,
-                            )
-                        }) {
-                            Text(stringResource(R.string.confirm))
-                        }
-                    }
-
                     // 采样率：确定
-                    1 -> TextButton(
+                    0 -> TextButton(
                         onClick = {
                             onApplySampleRate(
                                 pluginId.takeIf { it.isNotEmpty() },
@@ -417,7 +362,7 @@ fun BatchConfigDialog(
 
                     // 更换插件：确定（未选目标插件、或插件范围还是空时禁用——
                     // 范围空=「全部」全量改写 1344 项的风险：必须先选具体插件）
-                    2 -> TextButton(
+                    1 -> TextButton(
                         onClick = {
                             targetPluginId?.let {
                                 onApplySource(pluginId.takeIf { it.isNotEmpty() }, it)
@@ -431,7 +376,7 @@ fun BatchConfigDialog(
                     // 启用/停用：启用 N 项 / 停用 N 项（整批=groupLabel null；N=范围内匹配项数，
                     // 与「删除全部 N 项」同口径）。组头另有按分组的启停，两处都走同一回调。
                     // 启停可逆，范围允许「全部」，不像删除页必须锁定具体插件
-                    3 -> {
+                    2 -> {
                         val n = scopeEntries.size
                         TextButton(
                             onClick = {

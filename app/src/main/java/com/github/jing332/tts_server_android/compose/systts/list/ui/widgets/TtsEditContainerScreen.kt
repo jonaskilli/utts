@@ -52,8 +52,9 @@ fun TtsEditContainerScreen(
     // 标签态此前只有 正文（规则脚本/标签）+ 基本信息，比朗读全部态少了试听文本与音频参数区，现在两边一致。
     // 试听走 AuditionDialog；音频参数改为值行+就地展开（AudioParamsDimRows），编辑页不再需要弹窗入口。
     var auditionSystts by remember { mutableStateOf<SystemTtsV2?>(null) }
-    // 音频参数三层草稿快照（AudioParamsDimRows 上报）：🎧 试听带未应用草稿（用户 09-17）
-    var audioDraft by remember { mutableStateOf<AudioParamsDraft?>(null) }
+    // 12-06（用户令「全部都要删」）：三层音频参数滑杆已下线，原来的 audioDraft 草稿快照
+    // 随之删除——它的唯一来源是 AudioParamsDimRows 的上报，现已无来源。
+    // 试听因此恒走库值（这正是期望行为：参数已由统一层自动补偿）。
 
     // 本地音效配置（tagName=本地音效N）用专用试听文本，与全局文本互不影响（用户 09-13）。
     // ⚠️ 必须 as? 安全转换：BGM 等非 TTS 配置没有 speechRule，无条件强转会在
@@ -64,13 +65,9 @@ fun TtsEditContainerScreen(
             ?: false
 
     auditionSystts?.let { target ->
-        val d = audioDraft
         AuditionDialog(
-            // 配置层草稿拼进实体；插件/全局两层走 override（null=读库值）
-            systts = if (d != null) target.withAudioParams(d.config) else target,
+            systts = target,
             text = if (isLocalSound) AppConfig.localSoundSampleText.value else AppConfig.testSampleText.value,
-            pluginParamsOverride = d?.plugin,
-            globalParamsOverride = d?.global,
         ) { auditionSystts = null }
     }
 
@@ -104,15 +101,11 @@ fun TtsEditContainerScreen(
                             onAudition = { auditionSystts = systts },
                             isLocalSound = isLocalSound,
                         )
-                        AudioParamsDimRows(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                                .padding(top = 4.dp),
-                            systemTts = systts,
-                            onSysttsChange = onSysttsChange,
-                            onDraftChange = { audioDraft = it },
-                        )
+                        //
+                        // 12-06（用户令「全部都要删」）：三层音频参数滑杆区撤除。
+                        // 值已无消费方（真实语速/音量由统一层按发音人补偿，音高恒 1.0），
+                        // 见 DefaultResultProcessor「不再读 config.audioParams」处说明。
+                        //
                     }
                 )
             },
