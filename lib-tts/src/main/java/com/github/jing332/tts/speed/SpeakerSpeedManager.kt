@@ -191,6 +191,7 @@ object SpeakerSpeedManager {
 
     fun learnedSpeakerCount(): Int = stats().size
 
+
     /**
      * 本段是否需要测量（稀疏采样）。
      *
