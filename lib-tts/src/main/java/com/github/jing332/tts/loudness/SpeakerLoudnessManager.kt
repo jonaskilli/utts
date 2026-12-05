@@ -114,6 +114,14 @@ object SpeakerLoudnessManager {
     /** 统计记录数软上限：超出时按「学习次数少 + 久未更新」淘汰，给新发音人腾位置 */
     private const val MAX_STATS = 2000
 
+    /**
+     * 同插件均值预热需要的最少兄弟样本数。
+     *
+     * 取 2：同插件音色基准实测极差仅 1.1 dB，2 个样本的均值已足够稳；
+     * 取 3 会让「某插件只有 2 个音色已学」时永远不预热，而那种情况恰恰最需要先验。
+     */
+    private const val WARMUP_MIN_SIBLINGS = 2
+
     /** 学习数据 schema 版本：算法口径变化时自增，版本不符的历史文件直接作废重学 */
     private const val SCHEMA_VERSION = 2
 
@@ -232,8 +240,26 @@ object SpeakerLoudnessManager {
      * 基本一点都放不动）。现在目标 -17dBFS 留了大量峰值余量（实测硬削波仅 1 个），
      * 且 LoudnessAudioProcessor 自带 0.92 以上 tanh 软限幅兜底，不需要再预先掐增益。
      *
+     * ## 同插件均值预热（12-06 三稿，治「每个新发音人都从 1.0 重头学」）
+     *
+     * 真正的冷启动（该发音人一条样本都没有）原来直接给 gain=1.0（不猜），
+     * 于是新发音人的**头 5 段是原始音量**，用户听感就是「换了音色又要重新校对一遍」。
+     *
+     * 现在的做法：先用**同插件其它发音人的已学均值**当先验，算一个初始增益；
+     * 之后照旧按自己的测量值持续学习覆盖。预热不改变学习节奏，只是把第一段的起点调近。
+     *
+     * 依据（真机实测，不是推测）：同插件音色的基准确实接近——
+     * 讯飞配音插件下 3 个音色 active RMS 分别为 -13.8 / -13.0 / -14.1 dB，
+     * **插件内极差仅 1.1 dB**（跨插件极差则有 13.4 dB）。所以用插件均值作起点，
+     * 最坏也只差 1.1 dB，远比「一律 1.0」准（后者对 -26.4 dB 的发音人要差 11 dB 以上）。
+     *
+     * 安全约束：
+     * - 只有**同插件已学发音人 ≥ [WARMUP_MIN_SIBLINGS] 个**才预热，单个样本不算「均值」。
+     * - 预热同样受 [MAX_GAIN_DB] 量程约束，不会因先验而超量放大。
+     * - 局部/系统 TTS 不走插件分组（[speakerKey] 前缀不是 plugin|），行为不变。
+     *
      * @param config 当前 TTS 配置
-     * @return 增益信息；未学过时 gain=1（首段按原始输出，学完立即到位）
+     * @return 增益信息；learned=false 表示用的是先验（或完全没有先验时按 1.0）
      */
     fun infoFor(config: TtsConfiguration?): LoudnessInfo {
         if (config == null || !enabledProvider()) {
@@ -242,8 +268,15 @@ object SpeakerLoudnessManager {
         val key = speakerKey(config)
         val stat = stats()[key]
         if (stat == null) {
-            // 冷启动：还没有任何样本，先按 1.0 输出（不猜），本段播完就开始学
-            return LoudnessInfo(key, 1f, false)
+            // 冷启动：该发音人还没有任何样本。
+            // 先用同插件已学发音人的均值作先验（见上方「同插件均值预热」注释），
+            // 没有足够兄弟样本时才退回 1.0（不猜）。本段播完就开始按自己的真实值学习。
+            val priorDb = siblingLoudnessPriorDb(key)
+            if (priorDb == null || !priorDb.isFinite()) {
+                return LoudnessInfo(key, 1f, false)
+            }
+            val warmupDb = (targetDb() - priorDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
+            return LoudnessInfo(key, dbToGain(warmupDb), false)
         }
         val measuredDb = stat.dbForGain()
         if (!measuredDb.isFinite()) return LoudnessInfo(key, 1f, false)
@@ -251,6 +284,34 @@ object SpeakerLoudnessManager {
         val correctionDb = (targetDb() - measuredDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
         val gain = dbToGain(correctionDb)
         return LoudnessInfo(key, gain, true)
+    }
+
+    /**
+     * 同插件已学发音人的响度均值（dBFS）；不足 [WARMUP_MIN_SIBLINGS] 个时返回 null。
+     *
+     * 只对插件型发音人生效（key 形如 `plugin|插件ID|发音人ID`），
+     * 本地/系统 TTS 返回 null（行为与改动前一致）。
+     *
+     * 实现细节：按 key 前缀 `plugin|<pluginId>|` 聚合，**排除自己**——
+     * 冷启动时自己不可能已在表里，但保留排除逻辑可防未来有人在半学状态下复用。
+     * 用算术平均而非中位数：同插件音色差异实测仅 1.1 dB，样本通常只有 2~4 个，
+     * 均值对小数样本更稳（中位数在 2 个样本时等于两者中点，没有额外收益）。
+     */
+    private fun siblingLoudnessPriorDb(key: String): Float? {
+        if (!key.startsWith("plugin|")) return null
+        val prefix = key.substringBeforeLast('|') + "|"
+        var sum = 0f
+        var n = 0
+        // 用显式 for 而不是 forEach + return@forEach：后者依赖标签的隐式作用域，
+        // 在本仓历史上出过「以为跳过一项、实际直接返回整个函数」的误读，显式循环不留歧义。
+        for ((k, v) in stats()) {
+            if (k == key || !k.startsWith(prefix)) continue
+            val db = v.dbForGain()
+            if (!db.isFinite()) continue
+            sum += db
+            n++
+        }
+        return if (n >= WARMUP_MIN_SIBLINGS) sum / n else null
     }
 
     fun learnedSpeakerCount(): Int = stats().size

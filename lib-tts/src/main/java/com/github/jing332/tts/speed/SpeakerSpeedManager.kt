@@ -139,6 +139,14 @@ object SpeakerSpeedManager {
     /** 学习数据 schema 版本。**2 = 相对门限口径**（12-06 二稿），1 的数据全部作废 */
     private const val SCHEMA_VERSION = 2
 
+    /**
+     * 同插件均值预热需要的最少兄弟样本数（与 SpeakerLoudnessManager 同值）。
+     *
+     * 取 2：同插件音色语速实测极差仅 0.96 字/秒，2 个样本的均值已足够稳；
+     * 取 3 会让「某插件只有 2 个音色已学」时永远不预热，而那种情况恰恰最需要先验。
+     */
+    private const val WARMUP_MIN_SIBLINGS = 2
+
     private const val FILE_SCHEMA_KEY = "_格式版本"
 
     private const val FILE_BASE_DIR = "/storage/emulated/0/Download/chajian"
@@ -220,7 +228,9 @@ object SpeakerSpeedManager {
      * - 拉平增益 = 目标语速 / 已学语速，夹在 [MIN_GAIN, MAX_GAIN]
      * - 用户总调节直接相乘，**不夹**（它是用户显式要的，夹了反而不跟手）
      *
-     * 未学过（冷启动）时只返回用户总调节——先按基准播一段，学完立即到位。
+     * 未学过（冷启动）时**先用同插件已学音色的均值作先验**（12-06 三稿），
+     * 让新音色第一段就接近到位，而不是按原始语速播 5 段；
+     * 拿不到先验（同插件已学不足 2 个 / 非插件型）才只返回用户总调节。
      */
     fun speedFor(config: TtsConfiguration?): SpeedInfo {
         if (config == null || !enabledProvider()) {
@@ -230,10 +240,45 @@ object SpeakerSpeedManager {
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
         if (stat == null || stat.charsPerSec <= 0f) {
-            return SpeedInfo(key, user, false)
+            // 冷启动：该发音人还没学过。
+            // 与响度同款先验（12-06 三稿）：同插件其它音色的基准通常接近，先用它们的均值
+            // 算一个初始拉平增益，避免新音色头 5 段按原始语速播、让用户觉得「每次都要重新校对」。
+            // 之后照旧按自己的测量值持续学习覆盖。详见 [siblingCpsPrior]。
+            val priorCps = siblingCpsPrior(key)
+            if (priorCps == null || priorCps <= 0f) {
+                return SpeedInfo(key, user, false)
+            }
+            val warmup = (targetCharsPerSec() / priorCps).coerceIn(MIN_GAIN, MAX_GAIN)
+            return SpeedInfo(key, warmup * user, false)
         }
         val flatten = (targetCharsPerSec() / stat.charsPerSec).coerceIn(MIN_GAIN, MAX_GAIN)
         return SpeedInfo(key, flatten * user, true)
+    }
+
+    /**
+     * 同插件已学发音人的语速均值（字/秒）；不足 [WARMUP_MIN_SIBLINGS] 个时返回 null。
+     *
+     * 依据（真机实测）：讯飞配音插件下 3 个音色实测 7.67 / 7.86 / 6.90 字/秒，
+     * **插件内极差仅 0.96 字/秒**（约 13%），而跨插件能到 3 倍以上。
+     * 所以同插件均值是个好先验：取 7.67 作起点，最多偏 0.77（10%），
+     * 远好于「一律不猜」（对 12.98 的发音人会偏 150% 以上）。
+     *
+     * 只对插件型发音人生效；本地/系统 TTS 返回 null，行为与改动前一致。
+     */
+    private fun siblingCpsPrior(key: String): Float? {
+        if (!key.startsWith("plugin|")) return null
+        val prefix = key.substringBeforeLast('|') + "|"
+        var sum = 0f
+        var n = 0
+        // 用显式 for 而不是 forEach + return@forEach：后者依赖标签的隐式作用域，
+        // 在本仓历史上出过「以为跳过一项、实际直接返回整个函数」的误读，显式循环不留歧义。
+        for ((k, v) in stats()) {
+            if (k == key || !k.startsWith(prefix)) continue
+            if (v.charsPerSec <= 0f) continue
+            sum += v.charsPerSec
+            n++
+        }
+        return if (n >= WARMUP_MIN_SIBLINGS) sum / n else null
     }
 
     fun learnedSpeakerCount(): Int = stats().size
