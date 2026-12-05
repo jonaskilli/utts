@@ -46,6 +46,8 @@ import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.localPlaybackParamsFor
+import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.resolveTtsPlayback
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speech.EngineState
@@ -198,21 +200,34 @@ fun AuditionDialog(
                         ) + if (paramsInfo.isNotEmpty()) "\n$paramsInfo" else ""
                     }
 
-                    // Same app-side routing as DefaultResultProcessor: providers that own a
-                    // dimension receive it during synthesis; all remaining plugin dimensions are
-                    // applied once here. Local engines already applied their final values.
+                    // 与 DefaultResultProcessor 的三层补偿严格同源（12-06 用户令「同源吧」）。
+                    //
+                    // 这里曾经只施加响度增益，漏了两项，导致「试听听到的」和「实际朗读听到的」
+                    // 不一致——用户拿试听判断统一语速效果时会被误导：
+                    //   · 语速统一（SpeakerSpeedManager）：缺它 ⇒ 试听放的是发音人**原始语速**，
+                    //     而朗读放的是拉平后的速度（千嶂这类差 3 倍以上，差别非常明显）；
+                    //   · 总音量（SpeakerOutputVolumeManager）：缺它 ⇒「全局音频参数」里的
+                    //     整体音量在试听里听不到，调了像没生效。
+                    // 现在三项齐全，与朗读管线完全一致：语速 = localParams.speed × 拉平增益×总调节，
+                    // 音量 = localParams.volume × 响度增益 × 总音量，音高恒 1.0。
+                    //
+                    // 注意 localPlaybackParamsFor 在 12-06 重构后恒返回默认值（三元手调已作废），
+                    // 保留它的乘法只是与朗读管线保持同一形态，不引入任何旧手调值。
                     val localParams = localPlaybackParamsFor(config)
                     val loudnessGain = SpeakerLoudnessManager.infoFor(config).gain
-                    val localVolume = (localParams.volume * loudnessGain).coerceIn(0f, 1f)
+                    val speedInfo = SpeakerSpeedManager.speedFor(config)
+                    val outputVolume = SpeakerOutputVolumeManager.currentVolume()
+                    val localVolume = (localParams.volume * loudnessGain * outputVolume).coerceIn(0f, 1f)
+                    val localSpeed = localParams.speed * speedInfo.speed
 
                     if (config.shouldDecode() && !declaredPcm)
-                        audioPlayer.play(audio, localParams.speed, localVolume, localParams.pitch)
+                        audioPlayer.play(audio, localSpeed, localVolume, localParams.pitch)
                     else
                         // 裸 PCM(声明或配置):AudioPlayer 会按采样率包 WAV 头/直通 AudioTrack
                         audioPlayer.play(
                             audio,
                             if (declaredPcm) bridgePcmFormat!!.sampleRate else config.audioFormat.sampleRate,
-                            localParams.speed, localVolume, localParams.pitch
+                            localSpeed, localVolume, localParams.pitch
                         )
                 }
                 withContext(Dispatchers.Main) {
