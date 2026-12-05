@@ -104,7 +104,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
-    SettingItem(search, "音量对齐", "响度", "loudness", "平衡") {
+    SettingItem(search, "音量统一", "响度", "loudness", "统一") {
         SwitchPreference(
             title = { Text(stringResource(R.string.loudness_balance)) },
             subTitle = { Text(stringResource(R.string.loudness_balance_summary, learnedCount)) },
@@ -118,7 +118,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
     // 因此对「均衡到底在干什么」完全没有感知。这里把目标响度做成可调滑杆。
     var targetDb by remember { SystemTtsConfig.loudnessTargetDb }
     val targetLabel = "${targetDb.fastRoundToInt()} dB"
-    SettingItem(search, "目标", "响度", "均衡", "loudness", "target") {
+    SettingItem(search, "音量统一到", "响度", "均衡", "loudness", "target") {
         SliderPreference(
             title = { Text(stringResource(R.string.loudness_target)) },
             subTitle = { Text(stringResource(R.string.loudness_target_summary)) },
@@ -143,7 +143,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
     // 这里的语速对齐先给每个发音人**各自不同**的增益把差异消掉，
     // 再在 ⋮ 的「全局音频参数」里整体调快慢。两层相乘，互不干扰。
     var speedBalanceEnabled by remember { SystemTtsConfig.isSpeedBalanceEnabled }
-    SettingItem(search, "语速对齐", "speed", "均衡", "对齐", "语速") {
+    SettingItem(search, "语速统一", "speed", "均衡", "统一", "语速") {
         SwitchPreference(
             title = { Text(stringResource(R.string.speed_balance)) },
             subTitle = { Text(stringResource(R.string.speed_balance_summary, speedLearnedCount)) },
@@ -155,7 +155,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
 
     // 对齐目标（字/秒）
     var speedTarget by remember { SystemTtsConfig.speedTargetCharsPerSec }
-    SettingItem(search, "目标", "语速", "对齐", "speed", "target") {
+    SettingItem(search, "语速统一到", "语速", "均衡", "speed", "target") {
         SliderPreference(
             title = { Text(stringResource(R.string.speed_target)) },
             subTitle = { Text(stringResource(R.string.speed_target_summary)) },
