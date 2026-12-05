@@ -82,13 +82,12 @@ class DefaultTtsRequester(
             }
         }
 
-        // 合并 TtsConfiguration.audioParams 到 SystemParams
-        // 确保 TtsRepository 中计算的最终音频参数被使用
-        val mergedParams = params.copy(
-            speed = tts.audioParams.speed,
-            volume = tts.audioParams.volume,
-            pitch = tts.audioParams.pitch
-        )
+        // 12-06 重构：不再把 config.audioParams 合进 SystemParams。
+        // 旧代码在这里把三层手调结果传给引擎侧，使插件/本地引擎自己变速；
+        // 新模型下语速必须由本机 Sonic 在拿到音频后按发音人逐个补偿（均衡要测量），
+        // 若在请求阶段就让引擎变速，测到的语速会含引擎变速量，拉平就会自我抵消。
+        // 因此引擎侧恒收 1.0，真正的变速在 DefaultResultProcessor 的管线里做。
+        val mergedParams = params
 
         return if (engine.isSyncPlay(tts.source)) {
             Ok(

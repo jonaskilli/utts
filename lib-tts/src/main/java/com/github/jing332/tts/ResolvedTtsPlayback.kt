@@ -51,17 +51,10 @@ data class ResolvedTtsPlayback(
 fun localPlaybackParamsFor(configuration: TtsConfiguration): AudioParams {
     val source = configuration.source as? PluginTtsSource
         ?: return AudioParams()
-    val route = parameterRoute(
-        pluginId = source.pluginId,
-        legacySpeed = configuration.pluginHandlesSpeed,
-        legacyVolume = configuration.pluginHandlesVolume,
-        legacyPitch = configuration.pluginHandlesPitch,
-    )
-    return configuration.audioParams.copy(
-        speed = if (route.pluginSpeed) 1f else configuration.audioParams.speed,
-        volume = if (route.pluginVolume) 1f else configuration.audioParams.volume,
-        pitch = if (route.pluginPitch) 1f else configuration.audioParams.pitch,
-    )
+    // 12-06 重构：本机处理参数不再来自配置项/插件的手调值——
+    // 语速由 SpeakerSpeedManager 拉平、音量由均衡+总音量接管、音高恒 1.0，
+    // 因此这里恒返回默认值。保留 AudioParams 返回类型只为兼容调用方签名。
+    return AudioParams()
 }
 
 /**

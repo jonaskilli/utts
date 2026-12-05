@@ -1,6 +1,7 @@
 package com.github.jing332.tts
 
 import com.github.jing332.database.dbm
+import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.BgmConfiguration
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
@@ -21,11 +22,13 @@ internal class TtsRepository(
      */
     override fun getTts(id: Long): TtsConfiguration? {
         val systts = dbm.systemTtsV2.get(id) ?: return null
-        return resolveTtsPlayback(systts, context.cfg.audioParams())?.configuration
+        // 12-06 重构：全局音频参数不再参与解析（三层手调模型作废），传默认值即可
+        return resolveTtsPlayback(systts, AudioParams())?.configuration
     }
 
     override fun getAllTts(): Map<Long, TtsConfiguration> {
-        val globalParams = context.cfg.audioParams()
+        // 12-06 重构：全局音频参数不再参与解析，见 resolveTtsPlayback 注释
+        val globalParams = AudioParams()
         val groups = dbm.systemTtsV2.getAllGroupWithTts()
         val allItems = groups.flatMap { it.list }
 
