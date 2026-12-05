@@ -235,9 +235,15 @@ internal class DefaultResultProcessor(
                 // 「这个发音人本身说得多快」，而 Sonic 的变速会把测量值污染成
                 // 「变速之后的速度」——那样拉平增益就会被学进自己，形成自我抵消。
                 // 放最前端天然开环：下游施加任何变速都不影响这里量到的原始语速。
+                // ⚠️ 语速采集器必须排在 DownmixAudioProcessor **之后**（12-06 自查修正）。
+                // 它按「每 2 字节一个样本」计数，隐含单声道假设。若排在降混之前而输入是立体声，
+                // 每帧 4 字节会被当成 2 个样本 ⇒ 时长算成真实值的 2 倍 ⇒ 字/秒只得真值一半
+                // ⇒ 增益 2 倍 ⇒ 实际播放变 2 倍速，且学到的错值会自我固化。
+                // 降混只改声道数、不改时长，所以放在它之后测得的仍是不含任何变速的原始语速，
+                // 开环性完全不受影响。
                 val pipelines = listOf(
-                    if (attachSpeedSampler) speedSamplingProcessor else null,
                     if (inputChannelCount > 1) DownmixAudioProcessor() else null,
+                    if (attachSpeedSampler) speedSamplingProcessor else null,
                     if (context.cfg.silenceSkipEnabled()) skipAudioProcessor else null,
                     if (needsSonic) sonicAudioProcessor else null,
                     // ↓ 开环采集点：量「手调之后、增益之前」的真实响度

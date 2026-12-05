@@ -17,6 +17,13 @@ class DefaultTtsRequester(
     private val logger = KotlinLogging.logger("DefaultTtsRequester")
 
     /**
+     * 已提示过「同步播放不支持音频统一」的发音人 key（12-06）。
+     * 仅用于日志去重：同步播放路径拿不到 PCM，统一功能物理上无法生效，
+     * 但这条限制要让排障时能查到，又不能逐段刷屏。
+     */
+    private val syncPlayWarned = mutableSetOf<String>()
+
+    /**
      * 11-22 11:0x：把失败的真实异常原文打进 debug.log。
      *
      * ## 为什么必须加
@@ -90,6 +97,21 @@ class DefaultTtsRequester(
         val mergedParams = params
 
         return if (engine.isSyncPlay(tts.source)) {
+            // 12-06 复核发现：同步播放型（本地 TTS 默认开启「直接播放」）由引擎自己
+            // 把音频写进系统播放器，**本程序拿不到任何 PCM**，因此：
+            //   · 响度统一（SpeakerLoudnessManager）无法测量、无法施加
+            //   · 语速统一（SpeakerSpeedManager）同理
+            //   · 总音量（OutputVolumeAudioProcessor）也不在链路上
+            // 这是路径决定的物理限制，不是 bug——但不能静默：否则用户会看到
+            // 「有的发音人能统一、这个完全没反应」而毫无线索。
+            // 这里打一条可检索的日志，排障时能立刻对上号。
+            // 只对每个发音人提示一次，避免逐段刷屏
+            if (syncPlayWarned.add(tts.source.getKey())) {
+                logger.info {
+                    "sync-play path (直接播放): 响度/语速统一与总音量在此路径不可用 " +
+                            "engine=${tts.source.javaClass.simpleName} key=${tts.source.getKey()}"
+                }
+            }
             Ok(
                 ITtsRequester.Response(
                     callback = ITtsRequester.ISyncPlayCallback {
