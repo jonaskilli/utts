@@ -57,7 +57,7 @@ class LoudnessSamplingAudioProcessor : BaseAudioProcessor() {
     @Volatile
     private var activeSamples = 0L
 
-    fun reset() {
+    fun resetStats() {
         synchronized(this) {
             fullSumSquares = 0.0
             activeSumSquares = 0.0
@@ -147,11 +147,11 @@ class LoudnessSamplingAudioProcessor : BaseAudioProcessor() {
      *
      * AudioProcessingPipeline.flush() 会在数据流过之后也可能被调用（seek/格式变更等），
      * 若在此清空就会把已累加的样本丢掉。复位时机统一由调用方在**段首**显式
-     * [reset]（DefaultResultProcessor 在 processStream 开始时调用）。
+     * [resetStats]（DefaultResultProcessor 在 processStream 开始时调用）。
      */
     override fun onReset() {
         super.onReset()
-        reset()
+        resetStats()
     }
 
     /** 语音活动占比 = 语音样本数 / 总样本数（0~1），与旧统计口径一致 */

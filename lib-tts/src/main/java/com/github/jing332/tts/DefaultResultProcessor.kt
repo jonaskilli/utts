@@ -237,7 +237,7 @@ internal class DefaultResultProcessor(
             // 采样处理器：量到的是「手调之后实际有多响」，增益把它拉到固定目标，
             // 手调被吸收 ⇒ 出口恒等于目标值，手调无需清空、随时改都生效。
             val needsLoudnessAnalysis = SpeakerLoudnessManager.needsAnalysis(config)
-            if (needsLoudnessAnalysis) loudnessSamplingProcessor.reset()
+            if (needsLoudnessAnalysis) loudnessSamplingProcessor.resetStats()
             var samplerAttached = false
 
             fun handle(pcm: ByteBuffer?) {
@@ -301,7 +301,7 @@ internal class DefaultResultProcessor(
                     sampleCount = loudnessSamplingProcessor.sampleCount(),
                     config = config,
                 )
-                loudnessSamplingProcessor.reset()
+                loudnessSamplingProcessor.resetStats()
             }
 
         } catch (e: CancellationException) {
