@@ -236,7 +236,7 @@ internal class DefaultResultProcessor(
             // 现在改为在管线里 Sonic 之后、LoudnessAudioProcessor 之前插一个纯旁路
             // 采样处理器：量到的是「手调之后实际有多响」，增益把它拉到固定目标，
             // 手调被吸收 ⇒ 出口恒等于目标值，手调无需清空、随时改都生效。
-            val needsLoudnessAnalysis = SpeakerLoudnessManager.needsAnalysis(config)
+            val needsLoudnessAnalysis = SpeakerLoudnessManager.needsAnalysis(config, request.reqId)
             if (needsLoudnessAnalysis) loudnessSamplingProcessor.resetStats()
             var samplerAttached = false
 

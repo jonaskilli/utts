@@ -124,6 +124,12 @@ object SpeakerLoudnessManager {
     /** 每个发音人已跳过的段数（用于稀疏采样：前 N 段全学，之后每 M 段抽 1 段） */
     private val sparseCounters = mutableMapOf<String, Int>()
 
+    /**
+     * 上次判过的请求：(发音人key, reqId, 结论)。
+     * 用于「同一笔请求的多次重试只判一次」，见 [needsAnalysis] 注释。
+     */
+    private var lastAnalysisReq: Triple<String, String, Boolean>? = null
+
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
     data class LoudnessInfo(
@@ -233,30 +239,44 @@ object SpeakerLoudnessManager {
      * 旧实现是「学满 32 段永久停止」，问题是响度漂移后永远对不上：
      * 实测固定学 5 次残差 P90=3.30dB，稀疏持续学习 P90=1.38dB。
      *
-     * 注意：计数器 [sparseCounters] 在这里**每段都推进**。
+     * ## 计数器为什么用 reqId 去重
+     * 本方法在 `AbstractMixSynthesizer.requestAndProcess` 里**每次调用都会执行**，
+     * 而失败重试（`retry()`）是递归回到 `requestAndProcess` 的，`reqId` 原样透传
+     * （见 `RequestPayload.reqId` 注释）。若不按 reqId 去重，同一次「请求音频」
+     * 重试 3 次就会把稀疏计数器推进 3 格，实际采样率远低于 1/8。
+     * ⇒ 每段只推进一次：记住上次判过的 reqId，同一个直接返回上次结论。
      *
-     * 不能改成「只在记录成功时推进」——本方法是采样的唯一闸门，只有它返回 true
-     * 才会走到记录，若推进也挂在记录上就成了自我阻塞：计数器永远停在 0，
-     * 过了前 [FULL_LEARN_SAMPLES] 段之后再也不会学习（此处踩过一次，勿再改回去）。
-     * 代价是极少数被丢弃的段（过短/全静音）会占掉一个采样名额，
-     * 但间隔只有 8 段，影响可忽略。
+     * 注意：计数器必须在这里推进，**不能改成"记录成功才推进"**——本方法是采样唯一闸门，
+     * 只有它返回 true 才会走到记录，把推进挂在记录上就自我阻塞（计数器永远停 0，
+     * 过了前 5 段之后再也不会学）。本轮真踩过这个坑，勿再改回去。
      */
-    fun needsAnalysis(config: TtsConfiguration?): Boolean {
+    fun needsAnalysis(config: TtsConfiguration?, reqId: String = ""): Boolean {
         if (config == null || !enabledProvider()) return false
         val key = speakerKey(config)
         return synchronized(lock) {
+            // 同一笔请求（含其全部重试）只判一次
+            if (reqId.isNotEmpty()) {
+                lastAnalysisReq?.let { (lastKey, lastReq, lastResult) ->
+                    if (lastReq == reqId && lastKey == key) return@synchronized lastResult
+                }
+            }
             val stat = stats()[key]
-            // 还没学够：前 FULL_LEARN_SAMPLES 段无条件全学
-            if (stat == null || stat.count < FULL_LEARN_SAMPLES) return@synchronized true
-            // 之后按稀疏节奏：每 SPARSE_LEARN_INTERVAL 段采 1 段
-            val skipped = (sparseCounters[key] ?: 0) + 1
-            if (skipped >= SPARSE_LEARN_INTERVAL) {
-                sparseCounters[key] = 0
+            val result = if (stat == null || stat.count < FULL_LEARN_SAMPLES) {
+                // 还没学够：前 FULL_LEARN_SAMPLES 段无条件全学
                 true
             } else {
-                sparseCounters[key] = skipped
-                false
+                // 之后按稀疏节奏：每 SPARSE_LEARN_INTERVAL 段采 1 段
+                val skipped = (sparseCounters[key] ?: 0) + 1
+                if (skipped >= SPARSE_LEARN_INTERVAL) {
+                    sparseCounters[key] = 0
+                    true
+                } else {
+                    sparseCounters[key] = skipped
+                    false
+                }
             }
+            if (reqId.isNotEmpty()) lastAnalysisReq = Triple(key, reqId, result)
+            result
         }
     }
 
@@ -264,6 +284,7 @@ object SpeakerLoudnessManager {
         synchronized(lock) {
             cachedStats = linkedMapOf()
             sparseCounters.clear()
+            lastAnalysisReq = null
             fileLoaded = true
             deleteFileLocked()
         }
@@ -496,11 +517,18 @@ object SpeakerLoudnessManager {
             if (fileVersion != SCHEMA_VERSION) {
                 logger.info {
                     "loudness stats schema mismatch: file=$fileVersion expected=$SCHEMA_VERSION，" +
-                            "drop all (${root.length() - 1} records) and re-learn"
+                            "backup and re-learn (${root.length() - 1} records)"
                 }
+                // 备份而非删除：旧数据口径不同不能再用，但它是用户的数据，
+                // 万一将来要考古/回滚，原地删除就永远找不回来了。
+                runCatching {
+                    val backup = File(file.parentFile, "$FILE_NAME.v${fileVersion}.bak")
+                    if (backup.exists()) backup.delete()
+                    if (file.renameTo(backup)) {
+                        logger.info { "loudness stats backed up to ${backup.absolutePath}" }
+                    }
+                }.onFailure { logger.warn(it) { "loudness stats backup failed" } }
                 cachedStats = linkedMapOf()
-                // 立刻用新格式落盘，避免每次启动都判一次旧文件
-                persistLocked()
                 return@runCatching
             }
             cachedStats = parse(root)
