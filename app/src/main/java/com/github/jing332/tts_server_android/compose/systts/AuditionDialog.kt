@@ -86,13 +86,11 @@ fun AuditionDialog(
 
     // 与实际朗读同源：三层叠加(插件×配置×全局)并共享插件/本机参数路由，
     // 试听听到的即为真实播放效果，分组/子分组仅组织列表、不参与倍率。
+    // 12-06 重构：三层手调作废后全局参数已无消费方（resolveTtsPlayback 恒返回默认值），
+    // 不再读 SysTtsConfig 的旧全局三项，避免让人误以为它们还生效。
     config: TtsConfiguration = resolveTtsPlayback(
         systts,
-        globalParamsOverride ?: AudioParams(
-            speed = SysTtsConfig.audioParamsSpeed,
-            volume = SysTtsConfig.audioParamsVolume,
-            pitch = SysTtsConfig.audioParamsPitch
-        ),
+        globalParamsOverride ?: AudioParams(),
         pluginParamsOverride = pluginParamsOverride,
     )?.configuration ?: (systts.config as TtsConfigurationDTO).toVO(),
     engine: TextToSpeechProvider<TextToSpeechSource>? = null,
@@ -151,12 +149,8 @@ fun AuditionDialog(
                 if (e.state != EngineState.Initialized) e.onInit()
                 val resolvedProviderParams = resolveTtsPlayback(
                     systts,
-                    // 与 config 默认值同源：草稿 override 带入，引擎合成参数跟终值行显示一致
-                    globalParamsOverride ?: AudioParams(
-                        speed = SysTtsConfig.audioParamsSpeed,
-                        volume = SysTtsConfig.audioParamsVolume,
-                        pitch = SysTtsConfig.audioParamsPitch
-                    ),
+                    // 与 config 默认值同源（12-06：全局三项已无消费方，不再读）
+                    globalParamsOverride ?: AudioParams(),
                     pluginParamsOverride = pluginParamsOverride,
                 )?.providerParams(text, SysTtsConfig.requestTimeout.toLong()) ?: SystemParams(
                     text = text,

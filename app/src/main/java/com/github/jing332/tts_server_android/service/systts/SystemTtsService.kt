@@ -271,13 +271,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         silenceSkipEnabled = { SysTtsConfig.isSkipSilentAudio },
                         bgmShuffleEnabled = { SysTtsConfig.isBgmShuffleEnabled },
                         restartOnMaxRetryMode = { SysTtsConfig.restartOnMaxRetryMode },
-                        audioParams = {
-                            AudioParams(
-                                speed = SysTtsConfig.audioParamsSpeed,
-                                volume = SysTtsConfig.audioParamsVolume,
-                                pitch = SysTtsConfig.audioParamsPitch
-                            )
-                        },
+                        // 12-06 重构：三层手调作废后，audioParams provider 已无消费方
+                        // （TtsRepository → resolveTtsPlayback 恒返回默认 AudioParams()）。
+                        // 不再读旧全局三项，避免"设置看起来还在生效"的错觉。
+                        audioParams = { AudioParams() },
                         loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
                         segmentPauseMs = { SysTtsConfig.segmentPauseMs },
                         prefetchConcurrency = { SysTtsConfig.prefetchConcurrency }

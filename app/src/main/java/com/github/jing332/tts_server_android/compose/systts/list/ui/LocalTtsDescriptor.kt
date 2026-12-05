@@ -2,13 +2,9 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
-import com.github.jing332.common.utils.toParamText
-import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
-import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.LocalTtsSource
 import com.github.jing332.tts_server_android.R
-import com.github.jing332.tts_server_android.conf.SysTtsConfig
 
 class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     TtsItemDescriptor<LocalTtsSource>(systemTts.config) {
@@ -22,21 +18,14 @@ class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     // 本地 TTS 无插件层，终值 = 本条 × 全局（与 resolveTtsPlayback 同款：FOLLOW=0f 视为 1f）。
     override val desc: String
         get() {
-            val config = systemTts.config as TtsConfigurationDTO
-            val p = config.audioParams
-
-            val paramsLine = context.getString(
-                R.string.audio_params_final,
-                (p.speed.neutralIfFollow() * SysTtsConfig.audioParamsSpeed.neutralIfFollow()).toParamText(),
-                (p.volume.neutralIfFollow() * SysTtsConfig.audioParamsVolume.neutralIfFollow()).toParamText(),
-                (p.pitch.neutralIfFollow() * SysTtsConfig.audioParamsPitch.neutralIfFollow()).toParamText(),
-            )
+            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积——
+            // 那三层已无任何消费方（resolveTtsPlayback 恒返回默认值），显示乘积会误导用户
+            // 以为「最终：语速1.00」就是实际效果，而真实语速/音量由统一层按发音人各自补偿。
+            // 改为一句话说明，指向真正决定效果的地方。
+            val paramsLine = context.getString(R.string.audio_params_unified_note)
 
             return source.voice.limitLength(20, "…") + "<br>$paramsLine"
         }
-
-    /** FOLLOW(0f) 在乘算中等价于 1f（与 resolveTtsPlayback 一致） */
-    private fun Float.neutralIfFollow(): Float = if (this == AudioParams.FOLLOW) 1f else this
 
 
     override val bottom: String

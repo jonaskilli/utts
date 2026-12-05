@@ -2,7 +2,6 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
-import com.github.jing332.common.utils.toParamText
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
@@ -47,33 +46,10 @@ class PluginDescriptor(
     // 终值=配置×插件×全局（pluginHandles 路由只在弹窗 applyDim 生效，卡片只展示已知层）。
     override val desc: String
         get() {
-            val p = cfg.audioParams
-            val pluginId = (cfg.source as? PluginTtsSource)?.pluginId
-            val pluginParams = pluginId?.let {
-                synchronized(pluginParamsCache) {
-                    // 轻量元数据查询：列表滚动首次命中逐插件触发，SELECT * 会把 5MB+ JS 读进 CursorWindow
-                    pluginParamsCache.getOrPut(it) {
-                        dbm.pluginDao.getMetaByPluginId(it)?.audioParams ?: AudioParams()
-                    }
-                }
-            }
-            val pluginSpeed = pluginParams?.speed ?: 1f
-            val pluginVolume = pluginParams?.volume ?: 1f
-            val pluginPitch = pluginParams?.pitch ?: 1f
-            val globalSpeed = com.github.jing332.tts_server_android.conf.SysTtsConfig.audioParamsSpeed
-            val globalVolume = com.github.jing332.tts_server_android.conf.SysTtsConfig.audioParamsVolume
-            val globalPitch = com.github.jing332.tts_server_android.conf.SysTtsConfig.audioParamsPitch
-
-            // 与音频参数弹窗/日志快捷面板/编辑页内嵌终值行**完全统一**（用户 09-10 二稿 B 案）：
-            // 「最终：」前缀 + 全角逗号分隔 + 按实际精度显示（1.00→1.0、0.97→0.97）+ 不加粗；
-            // 卡片原「管道分隔+数字加粗」的差异化样式撤除，四处处处同款一眼可辨。
-            // 值恒为 配置×插件×全局 乘积（尊重 pluginHandles 路由由 resolve 侧处理）
-            val paramsLine = context.getString(
-                R.string.audio_params_final,
-                (p.speed * pluginSpeed * globalSpeed).toParamText(),
-                (p.volume * pluginVolume * globalVolume).toParamText(),
-                (p.pitch * pluginPitch * globalPitch).toParamText(),
-            )
+            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积（同 LocalTtsDescriptor）。
+            // 那三层已无消费方（resolveTtsPlayback 恒返回默认 AudioParams()），
+            // 显示乘积会让人误以为手调仍生效。连带不再需要查插件 audioParams 元数据（省一次轻量查询）。
+            val paramsLine = context.getString(R.string.audio_params_unified_note)
 
             return source.voice.limitLength(20, "…") + "<br>$paramsLine"
         }

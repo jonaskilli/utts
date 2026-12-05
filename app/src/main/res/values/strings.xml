@@ -412,7 +412,9 @@
     <string name="format_error">格式错误</string>
     <string name="systts_log_text_handle_failed">文本处理失败: %1$s</string>
     <string name="audio_params">音频参数</string>
+    <!-- 12-06 重构后卡片不再显示三层乘积（已无消费方）；保留旧键仅为兼容历史备份导入 -->
     <string name="audio_params_final">最终：语速%1$s，音量%2$s，音高%3$s</string>
+    <string name="audio_params_unified_note">语速与音量已自动统一，见设置 → 全局音频参数</string>
     <string name="audio_params_tag_config">本项</string>
     <string name="audio_params_tag_config_item">配置项</string>
     <string name="audio_params_tag_plugin">插件</string>

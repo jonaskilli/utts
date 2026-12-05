@@ -7,7 +7,6 @@ import android.content.Intent
 import android.os.Process 
 import com.github.jing332.compose.widgets.AsyncCircleImageSettings
 import com.github.jing332.database.entities.systts.SystemTtsV2
-import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts_server_android.conf.SystemTtsForwarderConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
@@ -18,7 +17,6 @@ import com.github.jing332.tts_server_android.service.forwarder.system.SysTtsForw
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
-import com.github.jing332.tts.TtsPreviewConfig
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.annotation.DelicateCoilApi
@@ -119,13 +117,11 @@ class App : Application() {
         }
 
         SystemTtsV2.Converters.json = AppConst.jsonBuilder
-        TtsPreviewConfig.globalAudioParamsProvider = {
-            AudioParams(
-                speed = SysTtsConfig.audioParamsSpeed,
-                volume = SysTtsConfig.audioParamsVolume,
-                pitch = SysTtsConfig.audioParamsPitch,
-            )
-        }
+        // 12-06 重构：三层手调模型作废后，全局音频参数（audioParamsSpeed/Volume/Pitch）
+        // 已无任何消费方——resolveTtsPlayback 恒返回默认 AudioParams()，本 provider 的值
+        // 一路传下去也不会被使用。保留赋值只会让读代码的人以为"全局语速还生效"。
+        // 故不再注入真实值，改用库默认（恒 AudioParams()）。
+        // 旧值本身由 LegacyAudioParamsCleaner 在启动时清零，双保险。
         AsyncCircleImageSettings.interceptor = AsyncImageInterceptor
 
         // 初始化响度均衡管理器（12-06 重建：固定目标 + 开环测量 + 稀疏持续学习）
