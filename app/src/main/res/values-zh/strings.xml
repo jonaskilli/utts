@@ -340,7 +340,6 @@
     <string name="systts_log_text_handle_failed">文本处理失败: %1$s</string>
     <string name="audio_params">音频参数</string>
     <string name="label_speed">速度：</string>
-    <string name="audio_params_settings">全局音频参数</string>
     <string name="unknown">未知</string>
     <string name="plugin_vars">插件变量</string>
     <string name="plugin_set_vars">设置变量</string>
@@ -638,7 +637,6 @@
 
     <!-- 批量配置操作弹窗（BatchConfigDialog） -->
     <string name="batch_cfg_title">批量配置操作</string>
-    <string name="batch_cfg_tab_audio_params">音频参数</string>
     <string name="batch_cfg_tab_change_plugin">更换插件</string>
     <string name="batch_cfg_tab_delete_items">删除配置项</string>
     <string name="batch_cfg_sample_rate">采样率</string>
@@ -646,7 +644,6 @@
     <string name="batch_cfg_all_plugins">全部</string>
     <string name="batch_cfg_keep_unchanged">不修改</string>
     <string name="batch_cfg_change_plugin_to">更换插件为</string>
-    <string name="batch_cfg_layer_config">配置项</string>
     <string name="batch_cfg_tab_enable_items">启用/停用</string>
     <string name="batch_cfg_enable">启用</string>
     <string name="batch_cfg_disable">停用</string>
@@ -867,7 +864,6 @@
     <string name="role_key_pool_group_tail">%1$s · *尾%2$s</string>
     <string name="role_key_pool_detail">详情</string>
     <string name="role_key_pool_collapse">收起</string>
-    <string name="audio_params_tag_config_item">配置项</string>
     <string name="role_key_pool_remove_n">移出启用池(%1$d)</string>
     <string name="role_key_pool_removed_one">已移出【%1$s】，密钥保留在密钥管理</string>
     <string name="role_key_pool_removed_batch">已移出 %1$d 把，密钥保留在密钥管理</string>
