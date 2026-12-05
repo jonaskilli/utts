@@ -73,26 +73,19 @@ import com.drake.net.utils.withMain
 import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.common.utils.limitByDisplayWidth
 import com.github.jing332.tts_server_android.compose.TruncatedAnnotatedText
-import com.github.jing332.tts_server_android.compose.systts.role.softFillBarColor
 import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
 import com.github.jing332.common.utils.limitDisplayLength
-import com.github.jing332.common.utils.toParamText
 import com.github.jing332.compose.widgets.AppSelectionDialog
 import com.github.jing332.database.dbm
-import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.PreviewState
-import com.github.jing332.tts_server_android.compose.systts.role.genderDotColor
 import com.github.jing332.tts.TaggedTtsPreviewPlayer
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.SharedViewModel
-import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
-import com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
 import com.github.jing332.tts_server_android.conf.AppConfig
-import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 import com.github.jing332.tts_server_android.service.systts.help.CharacterRecordsFile
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
@@ -134,7 +127,7 @@ import com.github.jing332.database.entities.systts.SpeechRuleIds
  * - [更换发音人] 绑定模式=分类下拉(含全部，带N项)+搜索+候选列表；旁白模式=只读分类框+同标签全量候选；
  *   行内试听 ▶/…/■ 状态机参照角色管理v10；换声两段式：点行=暂存(●)，底部「确认」落库；
  *   候选行 ⋮ 菜单=发音人标记(❤️🚶😈，voice_marks.json 与角色管理同源) + 删除配置项。
- * - [音频参数]（09-10 按维度改版）：语速/音量/音高第二级分段，每维三层滑杆同屏，
+ * - [音频参数]（09-10 按维度改版；**12-06 已整体撤除**，见文件内「三层音频参数界面全删」说明），
  *   重置/应用按维度一组（应用=该维三层一起落库，不关面板）；
  *   参数跟随所选发音人（用户 09-10），目标切换时三层草稿整体重载。
  *
@@ -279,9 +272,8 @@ fun VoicePickerDialog(
     // ===== 本地编辑草稿：各维度「应用」才落库 =====
     var displayName by remember(entity.id) { mutableStateOf(entity.displayName) }
     var voice by remember(entity.id) { mutableStateOf(source?.voice ?: "") }
-    var speed by remember(entity.id) { mutableStateOf(config.audioParams.speed) }
-    var volume by remember(entity.id) { mutableStateOf(config.audioParams.volume) }
-    var pitch by remember(entity.id) { mutableStateOf(config.audioParams.pitch) }
+    // 12-06（用户令「全部都要删」）：三层音频参数界面撤除后，配置层的 speed/volume/pitch
+    // 三个草稿状态已无读写方（唯一写库入口 applyScope 也已删除），不再声明。
 
     // 换声两段式（用户 09-08）：点候选行=暂存选中（不落库），底部「确认」键才生效——
     // 即点即改的 Toast 反馈太弱且易误触；未确认选择在关闭面板时自然丢弃
@@ -387,13 +379,12 @@ fun VoicePickerDialog(
             c.id != entity.id &&
                 ((c.config as? TtsConfigurationDTO)?.source as? PluginTtsSource)?.voice == selected
         }?.displayName?.takeIf { it.isNotBlank() }
+        // 12-06（用户令「全部都要删」）：原来这里把面板里的音频参数草稿一并写回配置项。
+        // 三层音频参数界面撤除后，speed/volume/pitch 三个草稿已无 UI 可改，值恒等于
+        // config.audioParams 的原值——写回等于「原样再写一遍」，纯属无意义。
+        // 现在只改 source（发音人），audioParams 原样保留不改动。
         val newConfig = sourceNow?.let { sn ->
-            config.copy(
-                source = sn.copy(voice = selected),
-                audioParams = config.audioParams.copy(
-                    speed = snapParam(speed), volume = snapParam(volume), pitch = snapParam(pitch),
-                ),
-            )
+            config.copy(source = sn.copy(voice = selected))
         }
         scope.launch {
             if (newConfig != null) withIO {
@@ -496,31 +487,20 @@ fun VoicePickerDialog(
     var plugin by remember(entity.id) {
         mutableStateOf(source?.let { dbm.pluginDao.getMetaByPluginId(it.pluginId) })
     }
-    var pluginSpeed by remember(entity.id) { mutableStateOf(1f) }
-    var pluginVolume by remember(entity.id) { mutableStateOf(1f) }
-    var pluginPitch by remember(entity.id) { mutableStateOf(1f) }
+    // 12-06：插件层三层草稿（pluginSpeed/pluginVolume/pluginPitch）已随 UI 撤除，不再声明。
     LaunchedEffectOnce(entity.id) {
         source?.let { s ->
             runCatching {
                 val loaded = dbm.pluginDao.getByPluginId(s.pluginId) ?: return@runCatching
                 withMain {
                     plugin = loaded
-                    pluginSpeed = snapParam(loaded.audioParams.speed)
-                    pluginVolume = snapParam(loaded.audioParams.volume)
-                    pluginPitch = snapParam(loaded.audioParams.pitch)
                 }
             }
         }
     }
 
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.audioParamsSpeed) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.audioParamsVolume) }
-    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
-
-    // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
-    var cfgDirty by remember(entity.id) { mutableStateOf(false) }
-    var pluginDirty by remember(entity.id) { mutableStateOf(false) }
-    var globalDirty by remember(entity.id) { mutableStateOf(false) }
+    // 12-06：全局层三层草稿与按层脏标记（cfgDirty/pluginDirty/globalDirty）一并撤除——
+    // 它们只服务已删除的音频参数页「应用」按钮，现在没有任何消费方。
 
     // 暂存选择 → 参数跟随目标切换（含确认后/取消暂存的回退；初始运行顺带校正绑定模式目标）
     androidx.compose.runtime.LaunchedEffect(pendingVoice) {
@@ -533,100 +513,37 @@ fun VoicePickerDialog(
         if (target.id != paramsTarget.id) paramsTarget = target
     }
 
-    // 目标切换：整体重载三层草稿（插件层随目标的插件走），脏标记复位
+    // 目标切换：更新插件元数据（12-06 起不再重载三层草稿——那套界面已撤除）
     androidx.compose.runtime.LaunchedEffect(paramsTarget.id) {
         if (paramsTarget.id == entity.id) return@LaunchedEffect
         val dto = paramsTarget.config as? TtsConfigurationDTO ?: return@LaunchedEffect
         val src = dto.source as? PluginTtsSource
         val loaded = src?.let { runCatching { dbm.pluginDao.getByPluginId(it.pluginId) }.getOrNull() }
-        withMain {
-            speed = snapParam(dto.audioParams.speed)
-            volume = snapParam(dto.audioParams.volume)
-            pitch = snapParam(dto.audioParams.pitch)
-            plugin = loaded
-            pluginSpeed = snapParam(loaded?.audioParams?.speed ?: 1f)
-            pluginVolume = snapParam(loaded?.audioParams?.volume ?: 1f)
-            pluginPitch = snapParam(loaded?.audioParams?.pitch ?: 1f)
-            cfgDirty = false
-            pluginDirty = false
-            globalDirty = false
-        }
+        // 12-06：三层草稿已撤除，目标切换时只需更新插件元数据（终值/来源标识还用得上）
+        withMain { plugin = loaded }
     }
 
-    /** 用当前草稿构造临时实体试听：未保存候选也先听，走统一试听链 */
+    /**
+     * 用当前草稿构造临时实体试听：未保存候选也先听，走统一试听链。
+     *
+     * 12-06：不再拼音频参数草稿——三层界面撤除后没有草稿可拼，
+     * audioParams 原样保留（且已无消费方），只替换发音人 voice。
+     */
     fun draftEntity(candidateVoice: String? = null): SystemTtsV2 {
         val v = candidateVoice ?: voice
         val renamed = if (v.isNotBlank() && v != (source?.voice ?: "")) v else displayName
         return entity.copy(
             displayName = renamed,
-            config = config.copy(
-                audioParams = config.audioParams.copy(speed = speed, volume = volume, pitch = pitch),
-                source = source?.copy(voice = v) ?: config.source,
-            ),
+            config = config.copy(source = source?.copy(voice = v) ?: config.source),
         )
     }
 
-    /** 参数跟随目标+当前草稿构造试听实体（绑定模式顶部试听用） */
-    fun draftParamsTarget(): SystemTtsV2 {
-        val dto = paramsTarget.config as? TtsConfigurationDTO ?: return paramsTarget
-        return paramsTarget.copy(
-            config = dto.copy(
-                audioParams = dto.audioParams.copy(
-                    speed = speed, volume = volume, pitch = pitch,
-                )
-            )
-        )
-    }
+    /** 参数跟随目标构造试听实体（绑定模式顶部试听用）；12-06 起不再拼音频参数草稿 */
+    fun draftParamsTarget(): SystemTtsV2 = paramsTarget
 
-    /** 作用域应用（0919 按作用域版）：该层三维一起落库——本项层写参数跟随目标，
-     *  插件层写其插件，全局层写系统配置；接管判定已废除，所有层恒可调恒落库 */
-    fun applyScope(layer: Int) {
-        val targetDto = paramsTarget.config as? TtsConfigurationDTO ?: return
-        val targetSource = targetDto.source as? PluginTtsSource
-        scope.launch {
-            withIO {
-                if (layer == 0) {
-                    val newConfig = targetDto.copy(
-                        audioParams = targetDto.audioParams.copy(
-                            speed = snapParam(speed), volume = snapParam(volume), pitch = snapParam(pitch),
-                        )
-                    )
-                    dbm.systemTtsV2.update(paramsTarget.copy(config = newConfig))
-                }
-                if (layer == 1 && targetSource != null) {
-                    dbm.pluginDao.getByPluginId(targetSource.pluginId)?.let { p ->
-                        dbm.pluginDao.update(
-                            p.copy(
-                                audioParams = p.audioParams.copy(
-                                    speed = snapParam(pluginSpeed),
-                                    volume = snapParam(pluginVolume),
-                                    pitch = snapParam(pluginPitch),
-                                )
-                            )
-                        )
-                        // 卡片"插件语速/音量"显示缓存失效
-                        PluginDescriptor.invalidatePluginParamsCache(p.pluginId)
-                    }
-                }
-                if (layer == 2) {
-                    SysTtsConfig.audioParamsSpeed = snapParam(globalSpeed)
-                    SysTtsConfig.audioParamsVolume = snapParam(globalVolume)
-                    SysTtsConfig.audioParamsPitch = snapParam(globalPitch)
-                }
-                SystemTtsService.notifyUpdateConfig()
-            }
-            when (layer) {
-                0 -> cfgDirty = false
-                1 -> pluginDirty = false
-                else -> globalDirty = false
-            }
-            Toast.makeText(
-                context,
-                context.getString(R.string.audio_params_apply_dim_toast),
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-    }
+    // 12-06（用户令「全部都要删」）：applyScope（按作用域把三层音频参数写库）已整体删除。
+    // 它原本唯一被音频参数页的「应用」按钮调用；页面撤除后成为孤儿函数，
+    // 留着会继续把旧值写进配置项/插件表/系统配置，属于隐患而非死代码。
 
     // 底部面板 + 统一定高（终版，三易其稿：居中弹窗 → 全屏对话框 → 高度自适应 → 定高）。
     // 高度自适应看着"不浪费"，实测有三个毛病：①两段内容量差一倍，切 tab 时面板长高/缩矮；
@@ -1367,20 +1284,11 @@ fun VoicePickerDialog(
                                 val text = if (isLocalSoundSlot)
                                     AppConfig.localSoundSampleText.value.ifBlank { "你好，这是试听语音。" }
                                 else "你好，这是试听语音。"
+                                // 12-06（用户令「全部都要删」）：不再传插件/全局层草稿覆盖——
+                                // 三层音频参数界面已撤除，没有草稿可覆盖；试听恒走库值，
+                                // 且现在会与朗读同源地施加语速统一/响度统一/总音量。
                                 TaggedTtsPreviewPlayer.play(
                                     context, target ?: draftEntity(pendingVoice), text,
-                                    // 插件/全局层草稿全覆盖（用户 09-17）：调滑杆即听，
-                                    // 不必先点应用；插件无实体时传 null 保住库值不被 1.0 抹掉
-                                    pluginParamsOverride = plugin?.audioParams?.copy(
-                                        speed = snapParam(pluginSpeed),
-                                        volume = snapParam(pluginVolume),
-                                        pitch = snapParam(pluginPitch),
-                                    ),
-                                    globalParamsOverride = AudioParams(
-                                        speed = snapParam(globalSpeed),
-                                        volume = snapParam(globalVolume),
-                                        pitch = snapParam(globalPitch),
-                                    ),
                                 )
                             }
                         },
@@ -1941,7 +1849,6 @@ private fun LaunchedEffectOnce(key: Any?, block: suspend kotlinx.coroutines.Coro
     androidx.compose.runtime.LaunchedEffect(key) { block() }
 }
 
-private fun snapParam(v: Float): Float = (kotlin.math.round(v * 100f) / 100f)
 
 /**
  * 行末 ⋮ 菜单（换声弹窗的候选行与顶部「当前发音人」行、**角色列表角色行**共用，

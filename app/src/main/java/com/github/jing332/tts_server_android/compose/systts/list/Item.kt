@@ -18,7 +18,6 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Output
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
@@ -59,7 +58,6 @@ import com.github.jing332.common.utils.StringUtils.limitLength
 import com.github.jing332.common.utils.limitDisplayLength
 import com.github.jing332.common.utils.limitByDisplayWidth
 import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
-import com.github.jing332.common.utils.performLongPress
 import com.github.jing332.compose.widgets.AppDropdownMenu
 import com.github.jing332.compose.widgets.LongClickIconButton
 import com.github.jing332.compose.widgets.htmlcompose.HtmlText

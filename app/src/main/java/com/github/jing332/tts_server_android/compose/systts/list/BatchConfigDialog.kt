@@ -35,14 +35,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.github.jing332.common.utils.toScale
 import com.github.jing332.compose.widgets.AppDialog
 import com.github.jing332.compose.widgets.AppSpinner
 import com.github.jing332.tts_server_android.R
-import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
-import com.github.jing332.tts_server_android.compose.systts.role.softFillBarColor
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.LayerSlider
-import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.audioParamsDimNames
 
 /**
  * 清单条目：来源插件 + 所属**实际分组**（大分组，或「大分组 › 子分组」）+ 项名 + 配置项 id。
@@ -137,40 +132,23 @@ fun BatchConfigDialog(
     targetPluginOptions: List<Pair<String, String>>,
     entries: List<BatchConfigEntry>,
     onDismissRequest: () -> Unit,
-    onApplyParams: (
-        pluginId: String?,
-        speed: Float?,
-        volume: Float?,
-        pitch: Float?,
-        pluginSpeed: Float?,
-        pluginVolume: Float?,
-        pluginPitch: Float?,
-    ) -> Unit,
+    // 12-06：原 onApplyParams（音频参数页的六值应用）随该页一并撤除。
     onApplySampleRate: (pluginId: String?, sampleRate: Int?) -> Unit,
     onApplySource: (pluginId: String?, targetPluginId: String) -> Unit,
     onToggleEnabled: (pluginId: String?, groupLabel: String?, enabled: Boolean) -> Unit,
     onDelete: (pluginId: String, groupLabel: String?) -> Unit,
 ) {
-    // 0=音频参数 1=采样率 2=更换插件 3=启用/停用 4=删除配置项
-    //（用户 09-13 定：删除垫底；09-17 插入启用/停用，排在其前）
+    // 12-06：原 0=音频参数 已撤除，现索引前移：
+    // 0=采样率 1=更换插件 2=启用/停用 3=删除配置项（删除仍垫底）
     var tab by remember { mutableStateOf(0) }
     // 插件筛选：全页通用（用户 09-13 定），一处选定全页可见
     var filterKey by remember { mutableStateOf<Any>("") }
     // AppSpinner 的 value 需非空 Any：用 "none"/"auto"/Int/"具体pluginId" 作为哨兵
     var rateSelKey by remember { mutableStateOf<Any>("none") }
     var targetPluginKey by remember { mutableStateOf<Any>("none") }
-    // 音频参数页当前层（0=配置项 1=插件）：上方胶囊分段切换，下方恒为语速/音量/音高 三个滑杆
-    var layer by remember { mutableStateOf(0) }
-    // 音频参数页配置项层草稿值：null = 本次不修改该维。
-    // 若滑条按界面显示的 1.00 无条件提交，只想改某一维的人会连带把其余维度刷成 1.00。
-    // 拖动过（或点了「重置」）才变成实值，未动过则提交 null，由调用方保持原值。
-    var speed by remember { mutableStateOf<Float?>(null) }
-    var volume by remember { mutableStateOf<Float?>(null) }
-    var pitch by remember { mutableStateOf<Float?>(null) }
-    // 插件层草稿（配置项层的上一层；值语义同上）
-    var pluginSpeed by remember { mutableStateOf<Float?>(null) }
-    var pluginVolume by remember { mutableStateOf<Float?>(null) }
-    var pluginPitch by remember { mutableStateOf<Float?>(null) }
+    // 12-06（用户令「全部都要删」）：音频参数页撤除后，它的七个草稿状态
+    //（layer / speed / volume / pitch / pluginSpeed / pluginVolume / pluginPitch）
+    // 已无任何读写方，一并删除，避免留下「看似还在生效」的死代码。
     // 分组展开状态：默认全收起，点分组行才展开
     var expandedGroups by remember { mutableStateOf<Set<String>>(emptySet()) }
 
@@ -237,11 +215,6 @@ fun BatchConfigDialog(
                         filterKey = key
                         // 换插件后清单整批变样，展开状态一并重置
                         expandedGroups = emptySet()
-                        // 插件层草稿跟着失效：它记的是"当前范围涉及的那批插件"的参数，
-                        // 范围一换目标就换了一批，旧值不该落到新目标上
-                        pluginSpeed = null
-                        pluginVolume = null
-                        pluginPitch = null
                     },
                     pluginOptions = pluginOptions,
                     pluginItemCounts = pluginItemCounts,
