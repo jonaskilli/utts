@@ -12,6 +12,8 @@ import com.github.jing332.common.audio.AudioDecoder.Companion.readPcmChunk
 import com.github.jing332.common.audio.exo.DownmixAudioProcessor
 import com.github.jing332.common.audio.exo.ExoAudioDecoder
 import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
+import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
+import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import com.github.jing332.common.audio.exo.SampleRateResampleProcessor
@@ -19,8 +21,8 @@ import com.github.jing332.common.utils.rootCause
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.StreamProcessorError.AudioDecoding
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
-import com.github.jing332.tts.speech.plugin.parameterRoute
-import com.github.jing332.database.entities.systts.source.PluginTtsSource
+import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.synthesizer.IResultProcessor
 import com.github.jing332.tts.synthesizer.PcmAudioDataListener
@@ -121,6 +123,19 @@ internal class DefaultResultProcessor(
         com.github.jing332.common.audio.exo.LoudnessSamplingAudioProcessor()
     }
 
+    /**
+     * 语速采样处理器（12-06 新增）：纯旁路，只统计「语音样本数」，供上层换算语音时长。
+     * 位置与响度采集器不同——它在管线**最前端**（一切处理之前），
+     * 见 ensurePipeline 处的注释。共享实例同样受 [processMutex] 串行保护。
+     */
+    private val speedSamplingProcessor by lazy { SpeedSamplingAudioProcessor() }
+
+    /**
+     * 用户总音量处理器（12-06 新增）：拉平之后的整体音量倍率。
+     * 必须在 LoudnessAudioProcessor **之后**，否则会被响度均衡吸收。
+     */
+    private val outputVolumeAudioProcessor by lazy { OutputVolumeAudioProcessor() }
+
     // 11-13 S4 死锁根修：预取并发下 N 个 fetcher 同时进入 processStream，而本类是
     // 进程级单例（MixSynthesizer.global → streamProcessor 单例），内部的
     // ExoAudioDecoder / sonic / skip / loudness 处理器全是共享实例——
@@ -155,20 +170,46 @@ internal class DefaultResultProcessor(
 
             // 响度均衡：始终开启，计算当前发音人的增益
             val loudnessInfo = SpeakerLoudnessManager.infoFor(config)
+            // 语速均衡：拉平增益 × 用户总调节，两层相乘（见 SpeakerSpeedManager 类注释）
+            val speedInfo = SpeakerSpeedManager.speedFor(config)
 
-            val pluginSource = config.source as? PluginTtsSource
-            val route = parameterRoute(
-                pluginId = pluginSource?.pluginId.orEmpty(),
-                legacySpeed = config.pluginHandlesSpeed,
-                legacyVolume = config.pluginHandlesVolume,
-                legacyPitch = config.pluginHandlesPitch,
-            )
-            // 接管路由已废除（09-10）：人工已知表已删、库标记恒 false，恒走本机处理；
-            // ≤0 视为未设置，按 1.0 处理
-            val effectiveSpeed = if (route.pluginSpeed || config.audioParams.speed <= 0f) 1f else config.audioParams.speed
-            val effectiveVolume = if (route.pluginVolume || config.audioParams.volume <= 0f) 1f else config.audioParams.volume
-            val effectivePitch = if (route.pluginPitch || config.audioParams.pitch <= 0f) 1f else config.audioParams.pitch
+            // 12-06 重构：parameterRoute 的接管判定已无消费方——
+            // 旧的「插件是否自己处理某项参数，本机就跳过该维度」逻辑随三层手调模型一并作废。
+            // 语速/音量现在都是「测量后的补偿」而非「手调」，必须对每个发音人都施加，
+            // 详见下方 effectiveSpeed 处的注释。
+            //
+            // ===== 12-06 音频参数全面重构：三层旧手调全部作废 =====
+            // 用户令：「以前设的语速音量音高都不要了，全都重新靠新设计」
+            //        「配置项和插件还有全局音频参数设置都不要了」
+            //
+            // 旧模型 = 插件层 × 配置项层 × 全局层，三层相乘，全靠用户手调 →
+            // 每个发音人都要单独调，且差异永远调不齐（乘同一个数不改变差异）。
+            //
+            // 新模型 = 均衡层（自动，各发音人增益不同）+ 总调节层（手动，所有人同一个数）：
+            //   语速：SpeakerSpeedManager.speedFor —— 拉平增益 × 语速调节
+            //   音量：响度均衡（拉平）+ SpeakerOutputVolumeManager（总音量，拉平之后）
+            //   音高：不再暴露、恒 1.0（无拉平需求，也没有人报障需要调）
+            //
+            // ⚠️ 这里**不再读 config.audioParams 的任何值**——这是"去根"的关键：
+            // 即使老用户库里还残留着当年调过的 0.8/1.4 等值（字段仍在，见 AudioParams 注释），
+            // 也一律不参与计算，否则"旧设置不要了"就没落实，而是变成了隐形的老值生效。
+            //
+            // 关于 pluginSpeed：旧的 `pluginHandlesSpeed` 表示「该插件在内部自己做了变速」，
+            // 语义是"本机别再叠加，否则双重生效"。旧模型下它意味着「本机手调对该插件无效」。
+            // 在新模型下这个语义必须改：
+            //   语速均衡不是"手调"，而是**测量后的补偿**——它是按发音人逐个测出来的，
+            //   目标是所有发音人一致。如果因为插件自己处理过语速就整条跳过，
+            //   那这类插件永远不会被拉平，用户看到的正是"有的发音人可以拉平、有的不行"。
+            //   正确做法：均衡照常施加（它加的是"还差多少"），
+            //   而**用户总调节**也同样照加——两者都是乘性倍率，与插件内部怎么处理无关。
+            //   唯一保留的语义是：不把配置项里的旧 speed 值传下去（已不存在）。
+            val effectiveSpeed = speedInfo.speed
+            val effectiveVolume = 1f   // 音量改由「响度均衡 + 总音量」接管
+            val effectivePitch = 1f    // 音高不再暴露
             val needsLoudness = loudnessInfo.gain != 1f
+            // 用户总音量（拉平之后）：1.0 = 不处理，避免无谓的处理器开销
+            val outputVolume = SpeakerOutputVolumeManager.currentVolume()
+            val needsOutputVolume = outputVolume != 1f
 
             // 真实输入采样率：优先用解码器从音频头探测的值（mp3/wav 等自描述格式）。
             // 配置采样率对多采样率音源（如本地音效，各音频文件速率不同）和占位导入值（jread 写 16000）天然不准，
@@ -179,7 +220,7 @@ internal class DefaultResultProcessor(
 
             // 管线推迟到拿到真实输入采样率后再装配（解码路径在首段 PCM 输出前就会回调真实格式）
             var processor: AudioProcessingPipeline? = null
-            fun ensurePipeline(attachSampler: Boolean = false) {
+            fun ensurePipeline(attachSampler: Boolean = false, attachSpeedSampler: Boolean = false) {
                 if (processor != null) return
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
                 // 注意：Sonic 的 rate 是"变速变调"参数（时长与音调一起变），不能拿来当重采样器——
@@ -188,13 +229,23 @@ internal class DefaultResultProcessor(
                 //
                 // 采集点位置（12-06 关键）：必须夹在 Sonic（用户手调）之后、
                 // LoudnessAudioProcessor（自动增益）之前——理由见上面 handle() 前的注释。
+                //
+                // 语速采集器（speedSamplingProcessor）位置不同：放在**最前端**，
+                // 即一切处理（降混/静音跳过/Sonic/增益）之前。因为语速均衡要量的是
+                // 「这个发音人本身说得多快」，而 Sonic 的变速会把测量值污染成
+                // 「变速之后的速度」——那样拉平增益就会被学进自己，形成自我抵消。
+                // 放最前端天然开环：下游施加任何变速都不影响这里量到的原始语速。
                 val pipelines = listOf(
+                    if (attachSpeedSampler) speedSamplingProcessor else null,
                     if (inputChannelCount > 1) DownmixAudioProcessor() else null,
                     if (context.cfg.silenceSkipEnabled()) skipAudioProcessor else null,
                     if (needsSonic) sonicAudioProcessor else null,
                     // ↓ 开环采集点：量「手调之后、增益之前」的真实响度
                     if (attachSampler) loudnessSamplingProcessor else null,
                     if (needsLoudness) loudnessAudioProcessor else null,
+                    // ↓ 用户总音量：**必须在响度增益之后**——放前面会被均衡吸收吃掉。
+                    // 位置详见 OutputVolumeAudioProcessor 类注释。
+                    if (needsOutputVolume) outputVolumeAudioProcessor else null,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
                 ).filterNotNull()
@@ -221,6 +272,10 @@ internal class DefaultResultProcessor(
                     loudnessAudioProcessor.setGain(loudnessInfo.gain)
                 }
 
+                if (needsOutputVolume) {
+                    outputVolumeAudioProcessor.setVolume(outputVolume)
+                }
+
                 p.flush()
                 processor = p
             }
@@ -240,12 +295,19 @@ internal class DefaultResultProcessor(
             if (needsLoudnessAnalysis) loudnessSamplingProcessor.resetStats()
             var samplerAttached = false
 
+            // 语速测量（12-06）：与响度同款稀疏节奏，但采样器位置在最前端（见管线注释）。
+            // 记录内容 = 本段字数 / 语音时长，由 SpeakerSpeedManager 换算成「字/秒」并学习。
+            val needsSpeedAnalysis = SpeakerSpeedManager.needsAnalysis(config, request.reqId)
+            if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
+
             fun handle(pcm: ByteBuffer?) {
+                // 语速采样器一旦本段需要就始终挂上（它要统计整段语音时长，不能中途摘）
+                val attachSpeedSampler = needsSpeedAnalysis
                 val attachSampler = needsLoudnessAnalysis && !samplerAttached
                 if (attachSampler) samplerAttached = true
-                if (attachSampler) {
+                if (attachSampler || attachSpeedSampler) {
                     // 采样器只在需要学习的这一段入管线，其余时候零开销
-                    ensurePipeline(attachSampler = true)
+                    ensurePipeline(attachSampler = attachSampler, attachSpeedSampler = attachSpeedSampler)
                 } else {
                     ensurePipeline()
                 }
@@ -304,6 +366,20 @@ internal class DefaultResultProcessor(
                 loudnessSamplingProcessor.resetStats()
             }
 
+            // 记录语速（12-06）：字数 / 语音时长（秒）。
+            // 字数取本段请求文本的有效字数（去空白与标点），语音时长由前端采样器统计，
+            // 用**原始解码采样率**换算——采样器在最前端，此时尚未重采样。
+            if (needsSpeedAnalysis) {
+                val chars = countEffectiveChars(request.text)
+                val voicedSeconds = speedSamplingProcessor.voicedSeconds(inputSampleRate)
+                SpeakerSpeedManager.recordMeasured(
+                    config = config,
+                    chars = chars,
+                    voicedSeconds = voicedSeconds,
+                )
+                speedSamplingProcessor.resetStats()
+            }
+
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -356,5 +432,36 @@ internal class DefaultResultProcessor(
     override suspend fun destroy() {
         _decoder?.destroy()
         _decoder = null
+    }
+
+    /**
+     * 统计「有效字数」：语速测量的分子。
+     *
+     * 只数真正会发音的字符，规则：
+     * - 跳过所有空白（半角/全角空格、换行、制表）
+     * - 跳过标点与符号（它们不占发音时间，或只占极短停顿）
+     * - 其余字符（汉字、字母、数字）各计 1
+     *
+     * 为什么必须跳过标点：一段话里标点占比能到 15%，若不剔掉，
+     * 标点多的段落被算成"语速慢"，而标点多少取决于文本内容而非发音人，
+     * 会污染测量。这里与朗读规则的口径无关，纯粹为语速统计服务。
+     */
+    private fun countEffectiveChars(text: String): Int {
+        var n = 0
+        for (ch in text) {
+            when {
+                ch.isWhitespace() -> Unit
+                // 中文标点 & 常见英文标点/符号区间
+                ch in '\u3000'..'\u303F' -> Unit      // CJK 标点
+                ch in '\uFF00'..'\uFF0F' -> Unit      // 全角标点（！＂＃…／）
+                ch in '\uFF1A'..'\uFF20' -> Unit      // 全角标点（：；＜＝＞？＠）
+                ch in '\uFF3B'..'\uFF40' -> Unit
+                ch in '\uFF5B'..'\uFF65' -> Unit
+                ch.isLetterOrDigit() -> n++
+                // 其余视为符号（emoji、数学符号等），不计
+                else -> Unit
+            }
+        }
+        return n
     }
 }

@@ -30,18 +30,13 @@ data class ResolvedTtsPlayback(
     fun providerParams(text: String, requestTimeout: Long = 0L) =
         com.github.jing332.tts.synthesizer.SystemParams(
             text = text,
-            speed = when (configuration.source) {
-                is PluginTtsSource -> if (pluginRoute.pluginSpeed) configuration.audioParams.speed else 1f
-                else -> configuration.audioParams.speed
-            },
-            volume = when (configuration.source) {
-                is PluginTtsSource -> if (pluginRoute.pluginVolume) configuration.audioParams.volume else 1f
-                else -> configuration.audioParams.volume
-            },
-            pitch = when (configuration.source) {
-                is PluginTtsSource -> if (pluginRoute.pluginPitch) configuration.audioParams.pitch else 1f
-                else -> configuration.audioParams.pitch
-            },
+            // 12-06 重构：provider 拿到的参数不再来自三层手调。
+            // 语速交给引擎侧的是 1.0——真正的变速由本机 Sonic 在管线里施加
+            //（语速均衡要按发音人逐个拉平，必须在拿到音频、量出实际语速之后才能定，
+            // 不能在请求阶段就交给引擎，否则引擎侧变速会让测量失真）。
+            speed = 1f,
+            volume = 1f,
+            pitch = 1f,
             requestTimeout = requestTimeout,
         )
 
@@ -50,12 +45,8 @@ data class ResolvedTtsPlayback(
         get() = localPlaybackParamsFor(configuration)
 }
 
-private fun multiplyParam(pluginValue: Float, configValue: Float, globalValue: Float): Float {
-    val plugin = if (pluginValue == AudioParams.FOLLOW) 1f else pluginValue
-    val config = if (configValue == AudioParams.FOLLOW) 1f else configValue
-    val global = if (globalValue == AudioParams.FOLLOW) 1f else globalValue
-    return plugin * config * global
-}
+// 12-06 重构：原 multiplyParam（插件×配置项×全局 三层相乘）已删除。
+// 三层手调模型整体作废，参数改由「均衡层 + 总调节层」决定，见文件内 annotations。
 
 fun localPlaybackParamsFor(configuration: TtsConfiguration): AudioParams {
     val source = configuration.source as? PluginTtsSource
@@ -94,13 +85,15 @@ fun resolveTtsPlayback(
         null -> null
         else -> pluginCache?.get(source.pluginId) ?: dbm.pluginDao.getMetaByPluginId(source.pluginId)
     }
-    // 草稿覆盖（09-10）：预览时插件层草稿未落库，传入则替代 DB 值参与三层乘积
-    val pluginParams = pluginParamsOverride ?: plugin?.audioParams ?: AudioParams()
-    val finalParams = AudioParams(
-        speed = multiplyParam(pluginParams.speed, dto.audioParams.speed, globalParams.speed),
-        volume = multiplyParam(pluginParams.volume, dto.audioParams.volume, globalParams.volume),
-        pitch = multiplyParam(pluginParams.pitch, dto.audioParams.pitch, globalParams.pitch),
-    )
+    // ===== 12-06 重构：三层相乘模型作废 =====
+    // 旧：插件层 × 配置项层 × 全局层，三层全靠用户手调（这就是"到处能调"的来源）。
+    // 新：语速/音量/音高都不再从这三层取值——
+    //   语速 → SpeakerSpeedManager（拉平 × 总调节）
+    //   音量 → 响度均衡（拉平）+ SpeakerOutputVolumeManager（总音量，拉平之后）
+    //   音高 → 恒 1.0
+    // 保留 AudioParams 结构只是为了 Room schema 兼容（内嵌列不能删），值不再参与计算。
+    val finalParams = AudioParams()
+
     val route = parameterRoute(
         pluginId = plugin?.pluginId.orEmpty(),
         legacySpeed = plugin?.pluginHandlesSpeed == true,

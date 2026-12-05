@@ -41,6 +41,7 @@ import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 
 /**
  * 本文件负责的两个区（10-05 用户令：稳定性不再是"页面内折叠"，改为设置页上的一个入口行，
@@ -91,6 +92,11 @@ internal fun ColumnScope.SysttsSettingsScreen(
         mutableIntStateOf(SpeakerLoudnessManager.learnedSpeakerCount())
     }
 
+    // 语速学习计数：复用同一个 learnedReloadKey 与 observer，不重复注册
+    var speedLearnedCount by remember(learnedReloadKey) {
+        mutableIntStateOf(SpeakerSpeedManager.learnedSpeakerCount())
+    }
+
     // 目标响度（12-06 重建）：旧版只暴露「重置」按钮，用户看不到也调不了目标，
     // 因此对「均衡到底在干什么」完全没有感知。这里把目标响度做成可调滑杆。
     var targetDb by remember { SystemTtsConfig.loudnessTargetDb }
@@ -137,6 +143,111 @@ internal fun ColumnScope.SysttsSettingsScreen(
             title = { Text(stringResource(R.string.loudness_reset)) },
             subTitle = { Text(stringResource(R.string.loudness_reset_summary, learnedCount)) },
             // 弹窗行不出 ›（10-09 口径：进新页面才加）
+            showChevron = false,
+        )
+    }
+
+    // ===== 音量总调节（12-06 新增，拉平之后）=====
+    // 与语速调节完全对称：响度均衡负责「发音人之间一致」，这根滑杆负责「整体想多大声」。
+    // 位置在响度增益**之后**（OutputVolumeAudioProcessor），
+    // 放前面会被响度均衡吸收掉——旧「全局音频参数」就是这么失效的。
+    var volumeScale by remember { SystemTtsConfig.volumeUserScale }
+    SettingItem(search, "音量", "volume", "调节", "整体", "大小") {
+        SliderPreference(
+            title = { Text(stringResource(R.string.volume_user_scale)) },
+            subTitle = { Text(stringResource(R.string.volume_user_scale_summary)) },
+            value = volumeScale,
+            onValueChange = { volumeScale = (it * 100f).fastRoundToInt() / 100f },
+            valueRange = 0.3f..2.0f,
+            steps = 169,
+            step = 0.01f,
+            buttonSteps = 0.01f,
+            buttonLongSteps = 0.05f,
+            icon = { Icon(Icons.Default.Audiotrack, null) },
+            label = "%.2f×".format(volumeScale),
+        )
+    }
+
+
+    // ===== 语速均衡（12-06 新增，与响度同架构但**两级**）=====
+    // 用户原话：「语速肯定要先像响度一样拉平，再起调整体」——
+    // 旧的全局语速是让所有人乘同一个数，差异原样保留，所以永远调不齐；
+    // 这里的语速均衡先给每个发音人**各自不同**的增益把差异消掉，
+    // 再用「语速调节」一根滑杆在拉平之后整体快慢。两层相乘，互不干扰。
+    var speedBalanceEnabled by remember { SystemTtsConfig.isSpeedBalanceEnabled }
+    SettingItem(search, "音量平衡", "响度", "loudness", "平衡", "语速") {
+        SwitchPreference(
+            title = { Text(stringResource(R.string.speed_balance)) },
+            subTitle = { Text(stringResource(R.string.speed_balance_summary)) },
+            checked = speedBalanceEnabled,
+            onCheckedChange = { speedBalanceEnabled = it },
+            icon = { Icon(Icons.Default.Speed, null) }
+        )
+    }
+
+    // 目标语速（字/秒）
+    var speedTarget by remember { SystemTtsConfig.speedTargetCharsPerSec }
+    SettingItem(search, "目标", "语速", "均衡", "speed", "target") {
+        SliderPreference(
+            title = { Text(stringResource(R.string.speed_target)) },
+            subTitle = { Text(stringResource(R.string.speed_target_summary)) },
+            value = speedTarget,
+            onValueChange = { speedTarget = (it * 10f).fastRoundToInt() / 10f },
+            valueRange = 3f..8f,
+            steps = 49,
+            step = 0.1f,
+            buttonSteps = 0.1f,
+            buttonLongSteps = 0.5f,
+            icon = { Icon(Icons.Default.Speed, null) },
+            label = "%.1f 字/秒".format(speedTarget),
+        )
+    }
+
+    // 语速整体调节（拉平之后乘这一个）：这是用户要的「再起调整体」
+    var speedScale by remember { SystemTtsConfig.speedUserScale }
+    SettingItem(search, "语速", "speed", "调节", "整体", "快慢") {
+        SliderPreference(
+            title = { Text(stringResource(R.string.speed_user_scale)) },
+            subTitle = { Text(stringResource(R.string.speed_user_scale_summary)) },
+            value = speedScale,
+            onValueChange = { speedScale = (it * 100f).fastRoundToInt() / 100f },
+            valueRange = 0.6f..1.6f,
+            steps = 99,
+            step = 0.01f,
+            buttonSteps = 0.01f,
+            buttonLongSteps = 0.05f,
+            icon = { Icon(Icons.Default.Speed, null) },
+            label = "%.2f×".format(speedScale),
+        )
+    }
+
+    var showResetSpeedDialog by remember { mutableStateOf(false) }
+    if (showResetSpeedDialog) {
+        AlertDialog(
+            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+            onDismissRequest = { showResetSpeedDialog = false },
+            title = { Text(stringResource(R.string.speed_reset)) },
+            text = { Text(stringResource(R.string.speed_reset_confirm, speedLearnedCount)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    SpeakerSpeedManager.reset()
+                    speedLearnedCount = 0
+                    showResetSpeedDialog = false
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetSpeedDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+    SettingItem(search, "重置", "reset", "学习", "语速", "speed") {
+        BasePreferenceWidget(
+            onClick = { showResetSpeedDialog = true },
+            icon = { Icon(Icons.Default.Speed, null) },
+            title = { Text(stringResource(R.string.speed_reset)) },
+            subTitle = { Text(stringResource(R.string.speed_reset_summary, speedLearnedCount)) },
             showChevron = false,
         )
     }

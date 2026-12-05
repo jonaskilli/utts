@@ -72,13 +72,6 @@ internal fun MenuMoreOptions(
     val context = LocalContext.current
     val activity = remember { context.asAppCompatActivity() }
 
-    var showAudioParamsDialog by remember { mutableStateOf(false) }
-    if (showAudioParamsDialog)
-        GlobalAudioParamsDialog {
-            showAudioParamsDialog = false
-            SystemTtsService.notifyUpdateConfig()
-        }
-
     AppDropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest
@@ -113,13 +106,13 @@ internal fun MenuMoreOptions(
         // 「以前一直都没改过，就这两天开始改的」，甲案上移+收敛删除整个撤销）。
         // 替换规则仍是混合体：点行进替换规则页、点勾选框控总开关（唯一落点）
         HorizontalDivider()
-        DropdownMenuItem(
-            text = { Text(stringResource(id = R.string.audio_params_settings)) },
-            onClick = { showAudioParamsDialog = true },
-            leadingIcon = {
-                Icon(Icons.Default.Speed, null)
-            }
-        )
+        // 12-06 用户令「全都删掉吧，直接去根。只用新的」：
+        // 原「全局音频参数」菜单项已移除——语速/音量/音高三项全部改由新的均衡架构接管：
+        //   语速 → 设置页「语速均衡」（拉平 + 语速调节，两层）
+        //   音量 → 设置页「音量调节」（拉平之后的总音量，OutputVolumeAudioProcessor）
+        //   音高 → 不再暴露（无拉平需求，也无人报障需要调）
+        // 入口下方「批量配置操作」里的音频参数页仍保留：那是**逐配置项/插件**的个体微调，
+        // 与全局总调节不是一回事（12-06 用户明确要保留个体差异）。
 
         // 批量配置操作（用户 09-12 晚定稿：原「批量修改配置」「批量删除插件配置项」「批量调整音频参数」
         // 三个弹窗合并为本项，弹窗内胶囊分三段——音频参数 / 换插件 / 删除项；菜单入口随之只留这一个）

@@ -325,18 +325,11 @@ internal fun Item(
                                 Icon(Icons.Default.CopyAll, stringResource(R.string.copy))
                             }
                         )
-                        // 音频参数：直达三层弹窗（配置项/插件/全局），不进编辑页
-                        if (showAudioParamsEntry)
-                            DropdownMenuItem(
-                                text = { Text(stringResource(id = R.string.audio_params)) },
-                                onClick = {
-                                    showOptions = false
-                                    onAudioParams()
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Speed, stringResource(R.string.audio_params))
-                                }
-                            )
+                        // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
+                        // 卡片⋮里的「音频参数」入口已移除。语速/音量改由设置页的
+                        // 「语速均衡 + 语速调节」「响度均衡 + 音量调节」接管，音高不再暴露。
+                        // 保留 showAudioParamsEntry 形参与 onAudioParams 回调（调用方仍传），
+                        // 但本处不再渲染任何 UI —— 彻底不响应。
                         DropdownMenuItem(
                             // 「其他分组」统称：选择器支持 同组换子分组/跨大分组/新建/回根目录，
                             // 原名「移动到子分组」漏了跨大分组与根目录（用户 09-12 拍板改名）

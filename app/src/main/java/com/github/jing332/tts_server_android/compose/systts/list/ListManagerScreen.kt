@@ -524,16 +524,10 @@ internal fun ListManagerScreen(
     }
 
     var showQuickEdit by remember { mutableStateOf<SystemTtsV2?>(null) }
-    // 卡片⋮菜单「音频参数」直达三层弹窗（配置项/插件/全局）
-    var showAudioParams by remember { mutableStateOf<SystemTtsV2?>(null) }
-    showAudioParams?.let { item ->
-        com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDialog(
-            onDismissRequest = { showAudioParams = null },
-            systemTts = item,
-            // 应用已在弹窗内落库并通知服务，无需额外回调
-            onSysttsChange = {},
-        )
-    }
+    // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
+    // 卡片⋮「音频参数」三层弹窗（配置项/插件/全局）整体移除，
+    // 语速/音量改由设置页的「语速均衡」「响度均衡 + 总调节」接管。
+    // 下方 onAudioParams 回调仍由调用方传入，改为空实现（不再弹窗）。
     if (showQuickEdit != null) {
         QuickEditBottomSheet(onDismissRequest = {
             val toSave = showQuickEdit
@@ -3676,10 +3670,8 @@ internal fun ListManagerScreen(
                                         onSwitchTag = {
                                             showTagSwitch = item
                                         },
-                                        onAudioParams = {
-                                            showAudioParams = item
-                                        },
-                                        showAudioParamsEntry = item.config !is BgmConfiguration
+                                        onAudioParams = { /* 12-06：音频参数已下线 */ },
+                                        showAudioParamsEntry = false
                                     )
                                 }
                             }
@@ -3922,10 +3914,8 @@ internal fun ListManagerScreen(
                                                     onSwitchTag = {
                                                         showTagSwitch = item
                                                     },
-                                                    onAudioParams = {
-                                                        showAudioParams = item
-                                                    },
-                                                    showAudioParamsEntry = item.config !is BgmConfiguration
+                                                    onAudioParams = { /* 12-06：音频参数已下线 */ },
+                                                    showAudioParamsEntry = false
                                                 )
                                             }
                                         }

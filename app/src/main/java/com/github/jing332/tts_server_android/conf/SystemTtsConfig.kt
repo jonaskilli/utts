@@ -188,13 +188,17 @@ object SystemTtsConfig {
      * 那点量程根本盖不住用户真实发音人差异（实测全距 17.7dB），是「开了没效果」的直接原因。
      * 改为直接给「所有发音人要拉到多响」，量程由代码里的 ±10dB 硬限制保证足够。
      *
-     * 默认 -17：用用户手机 593 个真实缓存成品实测，-17 时整体音量变化 -3.8dB、
-     * 软限幅仅 7 个发音人介入；拉到 -15 则有 40+ 触发软限幅、16 个硬削波。
+     * 默认 -15（12-06 用户定为 -15，原默认 -17）：依据是**实测成品**而非推算——
+     * 拿 -15 生效后手机上的 272 个真实成品量：峰值中位 -3.0dBFS、P90 -0.2dBFS，
+     * 顶到满幅的仅 11 个（4%），且软限幅最多只压 2.4dB（0.92→1.0 量程有限），
+     * 听感上是轻微软化而非爆音；响度中位 -15.1、标准差 0.98，拉平良好。
+     * 注意：早先「-15 会导致 16 个硬削波」的说法是把已拉平的成品又叠了一次 +2dB
+     * 推算出来的重复计算错误，已作废，勿再引用。
      */
     val loudnessTargetDb = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "loudnessTargetDb",
-        initialValue = -17f
+        initialValue = -15f
     )
 
     /** 已废弃：旧的最大增益倍数（1.35f），仅为旧备份兼容保留读取，不再参与计算 */
@@ -202,6 +206,61 @@ object SystemTtsConfig {
         dataSaverInterface = dataSaverPref,
         key = "loudnessMaxGain",
         initialValue = 1.35f
+    )
+
+    // ========== 语速均衡配置（12-06 新增，与响度均衡同架构） ==========
+
+    /**
+     * 语速均衡总开关，默认开启。
+     *
+     * 用户原话：「语速肯定要先像响度一样拉平，再起调整体」。
+     * 开启后每个发音人自动测出各自基准语速并拉到 [speedTargetCharsPerSec]，
+     * 差异被消除；再用 [speedUserScale] 做整体快慢调节。
+     */
+    val isSpeedBalanceEnabled = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "isSpeedBalanceEnabled",
+        initialValue = true
+    )
+
+    /**
+     * 语速均衡目标：字/秒。
+     *
+     * 中文有声书舒适区间 4~5.5 字/秒，取 5.0 作中位默认，多数发音人只需小幅调整。
+     * 可调区间 3~8（代码里夹紧），超出后 Sonic 变速不变调的失真会明显。
+     */
+    val speedTargetCharsPerSec = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "speedTargetCharsPerSec",
+        initialValue = 5f
+    )
+
+    /**
+     * 语速整体调节（倍率，拉平之后乘这一个），1.0 = 不调。
+     *
+     * 这是用户要的「再起调整体」：不管拉平给每个发音人多大的增益，
+     * 最后都乘同一个数，所以**拉平后的相等关系保持不变**——
+     * 全体一起变快/变慢，而不会像旧全局语速那样把差异一起放大。
+     */
+    val speedUserScale = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "speedUserScale",
+        initialValue = 1f
+    )
+
+    /**
+     * 音量总调节（倍率，拉平之后乘这一个），1.0 = 不调。
+     *
+     * 与语速的 speedUserScale 完全对称：响度均衡负责「发音人之间一致」，
+     * 这根滑杆负责「整体想多大声」。因为所有人乘同一个数，一致性不被破坏。
+     *
+     * 位置在响度增益**之后**（OutputVolumeAudioProcessor），
+     * 放前面会被响度均衡吸收掉（旧「全局音频参数」就是这么失效的）。
+     */
+    val volumeUserScale = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "volumeUserScale",
+        initialValue = 1f
     )
 
     // ========== 后台保活配置 ==========

@@ -316,27 +316,12 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
 
     val navController = LocalNavController.current
 
-    // 插件音频参数对话框
-    var showAudioParamsDialog by remember { mutableStateOf<Plugin?>(null) }
-    if (showAudioParamsDialog != null) {
-        val plugin = showAudioParamsDialog!!
-        PluginAudioParamsDialog(
-            initialParams = plugin.audioParams,
-            onDismissRequest = { showAudioParamsDialog = null },
-            onConfirm = { newParams ->
-                dbm.pluginDao.update(
-                    plugin.copy(audioParams = newParams)
-                )
-                // 卡片"插件语速/音量"显示缓存失效（PluginDescriptor）
-                com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
-                    .invalidatePluginParamsCache(plugin.pluginId)
-                // 通知服务更新配置，使插件音频参数立即生效
-                SystemTtsService.notifyUpdateConfig()
-                showAudioParamsDialog = null
-                context.longToast(R.string.plugin_audio_params_saved)
-            }
-        )
-    }
+    // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
+    // 插件音频参数对话框整体移除。插件层的语速/音量/音高不再手调——
+    // 语速由语速均衡按发音人自动拉平，音量由响度均衡拉平 + 总音量调节，
+    // 音高不再暴露（恒 1.0）。Plugin.audioParams 字段保留（Room 内嵌列，
+    // 删列要升库重建表，风险大于收益），但已无任何 UI 可改、也不参与计算。
+    // 下方的 onAudioParams 回调仍由调用方传入，这里改为空实现（不再弹窗）。
 
     fun onEdit(plugin: Plugin = Plugin()) {
         sharedVM.put(NavRoutes.PluginEdit.KEY_DATA, plugin)
@@ -938,7 +923,7 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
                         },
                         onEdit = { onEdit(item) },
                         onSetVars = { showVarsSettings = item },
-                        onAudioParams = { showAudioParamsDialog = item },
+                        onAudioParams = { /* 12-06：插件音频参数已下线，不再弹窗 */ },
                         onDelete = { showDeleteDialog = item },
                         onClear = {
                             PluginManager(item).clearCache()
@@ -1184,17 +1169,8 @@ private fun Item(
                                     }
                                 )
 
-                            // 插件音频参数（用户 09-12 拍板：紧跟编辑类，有「设置变量」时为第3、否则第2）
-                            DropdownMenuItem(
-                                text = { Text(stringResource(id = R.string.plugin_audio_params)) },
-                                onClick = {
-                                    showOptions = false
-                                    onAudioParams()
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.VolumeUp, stringResource(R.string.plugin_audio_params))
-                                }
-                            )
+                            // 12-06 用户令「插件音频参数设置也不要了，直接去根」：
+                            // 插件⋮菜单里的「插件音频参数」项已移除，不再有手调入口。
 
                             // 音色分类入库（原「按插件音色分类入库」，10-10 用户令改名）：遍历插件的全部音色分类，将各分类下音色批量导入所选分组
                             if (plugin != null)

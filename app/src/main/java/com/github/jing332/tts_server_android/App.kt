@@ -16,6 +16,8 @@ import com.github.jing332.tts_server_android.model.hanlp.HanlpManager
 import com.github.jing332.tts_server_android.service.forwarder.ForwarderServiceManager.switchSysTtsForwarder
 import com.github.jing332.tts_server_android.service.forwarder.system.SysTtsForwarderService
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
+import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.TtsPreviewConfig
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
@@ -131,6 +133,20 @@ class App : Application() {
             context = this,
             enabledProvider = { SystemTtsConfig.isLoudnessEnabled.value },
             targetDbProvider = { SystemTtsConfig.loudnessTargetDb.value }
+        )
+
+        // 初始化语速均衡管理器（12-06 新增：与响度同架构，拉平 + 总调节两层）
+        // 注意参数语义与响度不同：语速是「拉平增益 × 用户总调节」两层相乘，
+        // 所以既要给目标（拉到多少字/秒），也要给总调节（拉平后整体快慢）。
+        SpeakerSpeedManager.init(
+            enabledProvider = { SystemTtsConfig.isSpeedBalanceEnabled.value },
+            targetProvider = { SystemTtsConfig.speedTargetCharsPerSec.value },
+            userSpeedProvider = { SystemTtsConfig.speedUserScale.value }
+        )
+
+        // 输出总音量（拉平之后）：与语速总调节对称的第三层
+        SpeakerOutputVolumeManager.init(
+            volumeProvider = { SystemTtsConfig.volumeUserScale.value }
         )
 
         SingletonImageLoader.setUnsafe(
