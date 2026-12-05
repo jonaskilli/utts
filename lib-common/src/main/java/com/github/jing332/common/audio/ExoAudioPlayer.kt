@@ -3,14 +3,22 @@ package com.github.jing332.common.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import androidx.annotation.FloatRange
+import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.MediaSource
 import com.drake.net.utils.runMain
 import com.github.jing332.common.audio.ExoPlayerHelper.createMediaSourceFromByteArray
 import com.github.jing332.common.audio.ExoPlayerHelper.createMediaSourceFromInputStream
+import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
+import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
 import kotlinx.coroutines.*
 import java.io.InputStream
 import kotlin.coroutines.Continuation
@@ -30,12 +38,81 @@ class ExoAudioPlayer(val context: Context) {
     @Volatile
     private var mContinuation: Continuation<Unit>? = null
 
+    /**
+     * 试听专用 PCM 域增益（12-06 用户令「试听与朗读真同源」）。
+     *
+     * ## 为什么必须放在 PCM 域，而不是 [ExoPlayer.setVolume]
+     *
+     * [ExoPlayer.setVolume] 的取值范围被硬约束在 0.0~1.0，**只能衰减、不能放大**。
+     * 而真朗读链的音量增益做在 PCM 域（[LoudnessAudioProcessor] 响度均衡最高 3x、
+     * [OutputVolumeAudioProcessor] 总音量最高 2x），两者叠加可达 6x。
+     * 于是出现「试听里调大音量没反应、朗读里却变响了」——用户拿试听判断统一效果时被误导。
+     *
+     * 修法：把这两个处理器直接装进 ExoPlayer 的 AudioSink 处理链，让试听走与真朗读
+     * **完全同一套处理器类**（同源），把增益做在采样本身上，从而能 >1 倍放大。
+     * 只有试听链路用它；真朗读链路（[com.github.jing332.tts.DefaultResultProcessor]）
+     * 自建管线，与本类无关，互不影响。
+     *
+     * ## 与真朗读链仍存在的两处细微差异（如实记录，勿误以为逐比特一致）
+     *
+     * 1. **顺序**：本类的处理链由 media3 `DefaultAudioProcessorChain` 组装，顺序为
+     *    [响度增益 → 总音量 → 静音跳过 → Sonic]。真链是 [Speed采样 → 静音跳过 → Sonic →
+     *    响度采样 → 响度增益 → 总音量 → 重采样]，即 Sonic(变速) 在增益**之前**。
+     *    增益是线性乘性、变速是时域重采样，二者可交换；LoudnessAudioProcessor 的 tanh
+     *    软限幅只在峰值 >0.92 时介入，故顺序差异对正常 TTS 音频（峰值远低于 0.92）不可闻。
+     *    要彻底一致需自定义 AudioProcessorChain 手动把 Sonic 提前，复杂度和回归风险高，
+     *    收益仅限峰值极端的边缘音频，故暂不做。
+     * 2. **gain=1 时**：真链用 `needsLoudness = gain != 1f` 决定是否挂 LoudnessAudioProcessor，
+     *    gain==1 时**根本不挂**、不做软限幅；本类的处理器常驻链中（isActive 恒 true），
+     *    gain==1 时仍会逐样本过一遍（乘 1 + 软限幅）。同样只在峰值 >0.92 时有极小差异。
+     *
+     * 结论：核心诉求（试听能听到放大后的真实音量）已达成；上述两处差异只在极端峰值音频上
+     * 有理论差异，正常朗读音频不可闻。
+     */
+    private val loudnessAudioProcessor = LoudnessAudioProcessor()
+    private val outputVolumeAudioProcessor = OutputVolumeAudioProcessor()
+
+    /**
+     * 设置试听的 PCM 域增益，须在 [play] 之前调用（下一次 play 生效）。
+     *
+     * [loudnessGain] 响度均衡增益（会被 [LoudnessAudioProcessor] 夹到 0.35~3.0）；
+     * [outputVolume] 用户总音量（会被 [OutputVolumeAudioProcessor] 夹到 0.05~2.0）。
+     * 传 1.0 表示不处理，与真朗读链口径一致。
+     */
+    fun setPcmGain(loudnessGain: Float, outputVolume: Float) {
+        loudnessAudioProcessor.setGain(loudnessGain)
+        outputVolumeAudioProcessor.setVolume(outputVolume)
+    }
+
     // 具名 lazy 委托：release() 需判断「是否创建过」以跳过无谓的 ExoPlayer 创建/销毁。
     // ⚠ 不能写 `::exoPlayer.isInitialized`——`.isInitialized` 仅对 lateinit 属性合法，
     // 对 by lazy 委托属性会编译报错「This declaration can only be called on a reference to a
     // 'lateinit' property」（10-05 CI run 37272852119 实锤）。改用 Lazy 自身的 isInitialized()。
     private val exoPlayerDelegate = lazy {
-        ExoPlayer.Builder(context).build().apply {
+        // 自定义 renderersFactory：把上面两个增益处理器装进 AudioSink 处理链。
+        // setAudioProcessors 内部会包成 DefaultAudioProcessorChain（自动附带 SilenceSkipping
+        // 与 Sonic，语速/音高仍由 PlaybackParameters 驱动 Sonic 生效，行为不变）。
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            @OptIn(UnstableApi::class)
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink? {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(
+                        arrayOf<AudioProcessor>(loudnessAudioProcessor, outputVolumeAudioProcessor)
+                    )
+                    // 强制 16bit：两个处理器都只接受 PCM_16BIT（其他编码会抛
+                    // UnhandledAudioFormatException），关掉 float 输出确保走整数路径
+                    .setEnableFloatOutput(false)
+                    // 语速/音高一律交给处理链里的 Sonic（与真朗读链同款 PCM 域变速），
+                    // 不走 AudioTrack 原生 playbackParams，避免两套变速叠加
+                    .setEnableAudioTrackPlaybackParams(false)
+                    .build()
+            }
+        }
+        ExoPlayer.Builder(context, renderersFactory).build().apply {
             playWhenReady = true
             addListener(object : Player.Listener {
                 @SuppressLint("SwitchIntDef")

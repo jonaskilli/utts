@@ -131,10 +131,17 @@ object TaggedTtsPreviewPlayer {
                     // 这里原先只施加响度增益，漏了语速统一与总音量——后果是「试听听到的」与
                     // 「角色卡实际朗读听到的」不一致：试听放的是发音人原始语速（差可达数倍），
                     // 「全局音频参数」里的整体音量也听不到。角色卡试听走的正是本类。
+                    //
+                    // ⚠️ 12-06 二次修（关键）：原先「响度增益 × 总音量」被塞进 ExoPlayer 的
+                    // volume——可它取值范围被硬约束在 0.0~1.0，只能衰减不能放大，真朗读里
+                    // +3 倍、+2 倍的放大在试听里全被夹回 1.0 听不到（「调三倍不够」）。现改为
+                    // 交给 PCM 域处理器（setPcmGain → 与朗读链同一套 Loudness/OutputVolume 处理器），
+                    // 放大做在采样本身上，与真朗读真正同源。ExoPlayer volume 仍传 local.volume（恒 1.0）。
                     val loudnessGain = SpeakerLoudnessManager.infoFor(resolved.configuration).gain
                     val speedInfo = SpeakerSpeedManager.speedFor(resolved.configuration)
                     val outputVolume = SpeakerOutputVolumeManager.currentVolume()
-                    val localVolume = (local.volume * loudnessGain * outputVolume).coerceIn(0f, 1f)
+                    audioPlayer.setPcmGain(loudnessGain, outputVolume)
+                    val localVolume = local.volume.coerceIn(0f, 1f)
                     val localSpeed = local.speed * speedInfo.speed
 
                     // 11-10 用户令：混响整体下线（试听链不再解码重混，直接播原始音频）

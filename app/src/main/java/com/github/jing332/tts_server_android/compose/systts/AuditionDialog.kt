@@ -207,16 +207,20 @@ fun AuditionDialog(
                     //     而朗读放的是拉平后的速度（千嶂这类差 3 倍以上，差别非常明显）；
                     //   · 总音量（SpeakerOutputVolumeManager）：缺它 ⇒「全局音频参数」里的
                     //     整体音量在试听里听不到，调了像没生效。
-                    // 现在三项齐全，与朗读管线完全一致：语速 = localParams.speed × 拉平增益×总调节，
-                    // 音量 = localParams.volume × 响度增益 × 总音量，音高恒 1.0。
                     //
-                    // 注意 localPlaybackParamsFor 在 12-06 重构后恒返回默认值（三元手调已作废），
-                    // 保留它的乘法只是与朗读管线保持同一形态，不引入任何旧手调值。
+                    // ⚠️ 12-06 二次修（关键）：原先把「响度增益 × 总音量」塞进 ExoPlayer 的
+                    // volume 参数——可该参数**取值范围被硬约束在 0.0~1.0，只能衰减不能放大**。
+                    // 于是真朗读里 +3 倍、+2 倍的放大，试听里全被夹回 1.0 听不到，用户自然会觉得
+                    // 「调三倍不够」。现在改为：把这两个增益交给 PCM 域处理器
+                    // （setPcmGain → LoudnessAudioProcessor/OutputVolumeAudioProcessor，与朗读链
+                    // 同一套类），音量放大做在采样本身上，从而与真朗读真正同源。
+                    // ExoPlayer 的 volume 仍传 localParams.volume（≤1 的局部值，现恒为 1.0）。
                     val localParams = localPlaybackParamsFor(config)
                     val loudnessGain = SpeakerLoudnessManager.infoFor(config).gain
                     val speedInfo = SpeakerSpeedManager.speedFor(config)
                     val outputVolume = SpeakerOutputVolumeManager.currentVolume()
-                    val localVolume = (localParams.volume * loudnessGain * outputVolume).coerceIn(0f, 1f)
+                    audioPlayer.setPcmGain(loudnessGain, outputVolume)
+                    val localVolume = localParams.volume.coerceIn(0f, 1f)
                     val localSpeed = localParams.speed * speedInfo.speed
 
                     if (config.shouldDecode() && !declaredPcm)
