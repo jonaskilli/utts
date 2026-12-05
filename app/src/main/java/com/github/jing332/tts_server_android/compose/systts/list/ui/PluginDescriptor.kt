@@ -46,12 +46,11 @@ class PluginDescriptor(
     // 终值=配置×插件×全局（pluginHandles 路由只在弹窗 applyDim 生效，卡片只展示已知层）。
     override val desc: String
         get() {
-            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积（同 LocalTtsDescriptor）。
-            // 那三层已无消费方（resolveTtsPlayback 恒返回默认 AudioParams()），
-            // 显示乘积会让人误以为手调仍生效。连带不再需要查插件 audioParams 元数据（省一次轻量查询）。
-            val paramsLine = context.getString(R.string.audio_params_unified_note)
-
-            return source.voice.limitLength(20, "…") + "<br>$paramsLine"
+            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积。
+            // 12-06 二稿（用户令）：连「语速与音量已自动统一，见设置 → 全局音频参数」
+            // 这句说明也删掉——每张卡片都重复一遍，把本来就窄的卡片行占满，
+            // 用户已经知道有统一这件事。参数行整体撤除，只留 voice id。
+            return source.voice.limitLength(20, "…")
         }
 
     override val bottom: String

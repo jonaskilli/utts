@@ -204,6 +204,12 @@ internal class DefaultResultProcessor(
             //   而**用户总调节**也同样照加——两者都是乘性倍率，与插件内部怎么处理无关。
             //   唯一保留的语义是：不把配置项里的旧 speed 值传下去（已不存在）。
             val effectiveSpeed = speedInfo.speed
+            // 诊断行（12-06 二稿）：把「最终施加的语速倍率」与「是否已学到该发音人」打进日志。
+            // 一稿缺这行，出现「统一后反而更慢」时只能靠事后反推缓存音频才定位到门限问题。
+            logger.debug {
+                "speed apply: speaker=${speedInfo.speakerKey} speed=%.3f learned=%s"
+                    .format(effectiveSpeed, speedInfo.learned)
+            }
             val effectiveVolume = 1f   // 音量改由「响度均衡 + 总音量」接管
             val effectivePitch = 1f    // 音高不再暴露
             val needsLoudness = loudnessInfo.gain != 1f

@@ -356,10 +356,16 @@
     <string name="loudness_balance_summary">各发音人自动统一 · 已学 %1$d 个</string>
     <string name="loudness_target">音量统一到</string>
     <string name="loudness_target_summary">所有发音人的音量都拉到此值，越大越响；−15 dB 时峰值余量充足</string>
+    <string name="loudness_reset">重置音量学习数据</string>
+    <string name="loudness_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
+    <string name="loudness_reset_confirm">将清空 %1$d 个发音人的音量学习数据，下次播放会重新开始学习。确定继续吗？</string>
     <string name="speed_balance">语速统一</string>
     <string name="speed_balance_summary">各发音人自动统一 · 已学 %1$d 个</string>
     <string name="speed_target">语速统一到</string>
     <string name="speed_target_summary">所有发音人的语速都拉到此值；中文有声书舒适区间约 4~5.5 字/秒</string>
+    <string name="speed_reset">重置语速学习数据</string>
+    <string name="speed_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
+    <string name="speed_reset_confirm">将清空 %1$d 个发音人的语速学习数据，下次播放会重新开始学习。确定继续吗？</string>
     <string name="global_audio_params">全局音频参数</string>
     <string name="global_audio_params_entry_summary">音量与语速在统一之后再整体微调</string>
     <string name="global_audio_params_caption">在所有发音人对齐之后再整体微调。两处入口（菜单 ⋮ 与设置页）改的是同一份配置。</string>
@@ -414,7 +420,6 @@
     <string name="audio_params">音频参数</string>
     <!-- 12-06 重构后卡片不再显示三层乘积（已无消费方）；保留旧键仅为兼容历史备份导入 -->
     <string name="audio_params_final">最终：语速%1$s，音量%2$s，音高%3$s</string>
-    <string name="audio_params_unified_note">语速与音量已自动统一，见设置 → 全局音频参数</string>
     <string name="audio_params_tag_config">本项</string>
     <string name="audio_params_tag_config_item">配置项</string>
     <string name="audio_params_tag_plugin">插件</string>

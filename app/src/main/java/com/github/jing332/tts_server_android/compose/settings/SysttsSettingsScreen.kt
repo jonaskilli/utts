@@ -132,6 +132,43 @@ internal fun ColumnScope.SysttsSettingsScreen(
             label = targetLabel,
         )
     }
+    // 12-06 二稿（用户令）：把「重置学习数据」两行加回来。
+    // 方案 A（cd889393）为把设置页从 8 行压到 6 行删掉了它们，当时只保留「已学 N 个」计数。
+    // 但二稿修了测量口径，旧的错误学习值（如千嶂被学成 12.98 字/秒）虽然会被 schema 版本作废，
+    // 之后用户若想「换发音人/换插件后重新校准」也必须有个手动清空入口，
+    // 否则只能去文件管理器删 speed_stats.json / loudness_stats.json。
+    var showResetLoudnessDialog by remember { mutableStateOf(false) }
+    if (showResetLoudnessDialog) {
+        AlertDialog(
+            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+            onDismissRequest = { showResetLoudnessDialog = false },
+            title = { Text(stringResource(R.string.loudness_reset)) },
+            text = { Text(stringResource(R.string.loudness_reset_confirm, learnedCount)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    SpeakerLoudnessManager.reset()
+                    learnedCount = 0
+                    showResetLoudnessDialog = false
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetLoudnessDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+    SettingItem(search, "重置", "清空", "学习", "音量统一", "响度", "音量") {
+        BasePreferenceWidget(
+            onClick = { showResetLoudnessDialog = true },
+            icon = { Icon(Icons.Default.Audiotrack, null) },
+            title = { Text(stringResource(R.string.loudness_reset)) },
+            subTitle = { Text(stringResource(R.string.loudness_reset_summary, learnedCount)) },
+            // 弹窗行不出 ›（10-09 口径：进新页面才加）
+            showChevron = false,
+        )
+    }
+
     // 12-06 方案 A（用户选定）：整体音量与整体语速统一收进 ⋮ 菜单的「全局音频参数」弹窗，
     // 设置页不再各占一行。设置页这里只保留「对齐」相关的开关与目标值。
     // 弹窗与设置页共用同一份配置（volumeUserScale / speedUserScale），改任一处都生效。
@@ -168,6 +205,37 @@ internal fun ColumnScope.SysttsSettingsScreen(
             buttonLongSteps = 0.5f,
             icon = { Icon(Icons.Default.Speed, null) },
             label = "%.1f 字/秒".format(speedTarget),
+        )
+    }
+
+    var showResetSpeedDialog by remember { mutableStateOf(false) }
+    if (showResetSpeedDialog) {
+        AlertDialog(
+            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+            onDismissRequest = { showResetSpeedDialog = false },
+            title = { Text(stringResource(R.string.speed_reset)) },
+            text = { Text(stringResource(R.string.speed_reset_confirm, speedLearnedCount)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    SpeakerSpeedManager.reset()
+                    speedLearnedCount = 0
+                    showResetSpeedDialog = false
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetSpeedDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+    SettingItem(search, "重置", "清空", "学习", "语速统一", "语速", "speed") {
+        BasePreferenceWidget(
+            onClick = { showResetSpeedDialog = true },
+            icon = { Icon(Icons.Default.Speed, null) },
+            title = { Text(stringResource(R.string.speed_reset)) },
+            subTitle = { Text(stringResource(R.string.speed_reset_summary, speedLearnedCount)) },
+            showChevron = false,
         )
     }
 

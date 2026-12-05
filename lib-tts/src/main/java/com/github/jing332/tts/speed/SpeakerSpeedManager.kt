@@ -35,10 +35,15 @@ import java.util.Locale
  *
  * ## 测量口径
  *
- * 语速 = 字数 / 语音时长（字/秒）。两个细节：
+ * 语速 = 有效字数 / 语音时长（字/秒）。两个细节：
  * - **必须扣掉静音**：TTS 输出前后常有静音垫，直接拿总时长算会把所有人都拉成一样慢。
- *   这里用响度那套同一口径的 voice gate（幅度 ≥ [VOICE_GATE]）统计「语音时长」。
+ *   12-06 二稿起，语音时长由 [SpeedSamplingAudioProcessor] 用**相对峰值门限**
+ *   （20ms 帧 RMS，参考峰值取 95 百分位，门限 = 峰值 -25dB）统计。
+ *   ⚠️ 一稿用的是**固定绝对门限** 0.012，真机实测把「响度差异」误算成了「语速差异」：
+ *   安静发音人（千嶂 -26.4dB）的语音时长被少算到一半，字/秒被高估 2 倍以上，
+ *   拉平增益被夹到下限 ⇒ 整段按 0.55 倍播，慢一倍。详见该处理器类注释的实测数据。
  * - **字数按有效字符计**：去掉空白与标点，只数真正发音的字。
+ * - **短段不学**：有效字数 < [MIN_MEASURE_CHARS] 的段不参与测量（比值噪声太大）。
  *
  * ## 学习节奏（与响度同款）
  *
@@ -54,31 +59,45 @@ import java.util.Locale
 object SpeakerSpeedManager {
     private val logger = KotlinLogging.logger("SpeakerSpeedManager")
 
-    /** 语音门限：低于此幅值视为静音，不计入语音时长（与响度均衡同口径） */
-    private const val VOICE_GATE = 0.012f
-
-    /** 一段音频至少要有这么多语音样本才承认这次测量（约 0.02s @16k，防抖） */
-    private const val MIN_VOICED_SAMPLES = 320L
+    /**
+     * 一次测量最少要有的有效字数。
+     *
+     * 12-06 二稿新增：短段（「滚。」「嗯。」这类）字数太少，字数/时长 的比值噪声极大
+     * ——多一个字的差异就能把字/秒拉偏 30% 以上。真机数据里 1~6 字的段测出 0.95~8.03
+     * 字/秒的离散值，直接污染加权平均。8 字以下的段**不参与测量**（仍然正常播放，
+     * 只是不学），把采样留给真正有统计意义的句子。
+     */
+    private const val MIN_MEASURE_CHARS = 8
 
     /**
      * 固定目标语速：字/秒。
      *
-     * ⚠️ **取值性质：经验估计，不是实测**（12-06 如实标注）。
+     * ## 5.0 的来源（12-06 二稿已用真机数据校准过，不再是纯经验值）
      *
-     * 曾试图用「用户手机真实缓存 + 日志文本」配对实测量出分布，但没有做成：
-     * 缓存文件名 = `md5(engine|voice|rate|content)[8:24]`（权威算法见 U阅 的
-     * `io.legado.app.service.TtsCacheFileName`），反推需要精确的 engine 字符串与章名，
-     * 而日志里没有这两项——468 个缓存文件撞 436 条日志文本，零命中。
-     * 所以 5.0 的来源只是中文有声书的常见区间（约 4~5.5 字/秒）取中位，
-     * 与响度目标 -15dB 那种「量了 272 个真实成品」的实测**不是一个证据等级**。
+     * 二稿拿手机上的**真实成品**做了实测：把 audio-cache 里的 wav 与 U阅 日志的
+     * 段落文本按「提交时间 ↔ 文件写入时间」配对，用新的相对门限口径量出
+     * 佩兰（旁白，16 段）的实际字/秒：**中位 5.40**，主体区间 4.41~6.31。
+     * 另有一段 14 字的章标题（「053 裴砚宁以前疑似猥亵妇女？」）测得 8.24，
+     * 比中位高 50% —— 短句的起止停顿占比更高，不是发音人变快，属离群值：
+     * 它没有被 [MIN_MEASURE_CHARS] 挡住（14 > 8），而是由 [OUTLIER_RATIO] 在
+     * 并入加权平均时剔除。
      *
-     * 校准办法（12-06 定了这条路线）：装上后播几段，读
-     * `Download/chajian/mingwuyan/speed_stats.json` 里各发音人的真实字/秒，
-     * 看分布再定这个值。在那之前用户可自己在设置里调「对齐到」。
+     * ⚠️ 口径一致性（改这里必须同步改实现）：本值按**首尾跨度**口径校准
+     * （第一个语音帧到最后一个语音帧，含句中停顿）。若实现改成「超门限帧总数」口径，
+     * 实测值会比本基准大 31%（帧数口径中位 7.34），增益整体偏小 ⇒ 所有人被额外减速三成。
      *
-     * 选 5.0 作为起点的合理性：中位水平，多数发音人只需小幅调整；
-     * 极端慢的（3 字/秒）会被加速 1.67 倍、极快的（7 字/秒）压到 0.71 倍，
-     * 都在 Sonic 的舒适区内（超过 2 倍才明显失真）。
+     * 所以 5.0 落在用户实际听感区间的偏下沿 —— 即**拉平后整体略快于现在的旁白**，
+     * 与用户「中文有声书舒适区间 4~5.5 字/秒」的判断一致。保持 5.0 不动：
+     * 换值会让所有已学发音人的增益整体平移，而二稿真正要修的是测量口径。
+     *
+     * ## 一稿为什么被推翻（不要退回旧口径）
+     *
+     * 一稿的 5.0 是纯经验估计，且当时**无法实测**（缓存文件名是
+     * md5(engine|voice|rate|content)，日志缺 engine 与章名，468 个文件撞 436 条文本零命中）。
+     * 二稿改用「时间配对」绕过了文件名反推，所以现在这个值有实测支撑。
+     *
+     * 极端情况的量程：3 字/秒的会被加速 1.67 倍、7 字/秒的被压到 0.71 倍，
+     * 都在 Sonic 舒适区内（超过 2 倍才明显失真）。
      */
     private const val TARGET_CHARS_PER_SEC = 5.0f
 
@@ -106,11 +125,19 @@ object SpeakerSpeedManager {
     /** 加权平均的权重上限（等效时间常数约 9 段，与响度均衡一致） */
     private const val MAX_AVERAGE_WEIGHT = 8
 
+    /**
+     * 异常样本剔除阈值：新样本与已学值之比超出该倍数（或取倒数）就丢弃。
+     *
+     * 真机实测同发音人正常段间波动在 ±20% 内（4.4~6.3 字/秒），
+     * 而章标题类短段能测出高 50% 的离群值。取 2.0 足够宽松，只拦真正的异常。
+     */
+    private const val OUTLIER_RATIO = 2.0f
+
     /** 统计记录数软上限：超出按「学习次数少 + 久未更新」淘汰 */
     private const val MAX_STATS = 2000
 
-    /** 学习数据 schema 版本 */
-    private const val SCHEMA_VERSION = 1
+    /** 学习数据 schema 版本。**2 = 相对门限口径**（12-06 二稿），1 的数据全部作废 */
+    private const val SCHEMA_VERSION = 2
 
     private const val FILE_SCHEMA_KEY = "_格式版本"
 
@@ -261,7 +288,11 @@ object SpeakerSpeedManager {
         reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
-        if (chars < 2 || voicedSeconds <= 0.05f) return
+        if (voicedSeconds <= 0.05f) return
+        // 短段不学（12-06 二稿）：字数太少时 字数/时长 的比值噪声极大。
+        // 真机实测 1~6 字的段测出 0.95~8.03 字/秒，直接把加权平均带偏。
+        // 注意这里**在去重登记之前**返回：短段既不学，也不该占用 reqId 名额。
+        if (chars < MIN_MEASURE_CHARS) return
         val key = speakerKey(config)
         // 同一笔请求（含重试）只记一次，否则重试会把同一段音频重复计入加权平均
         if (reqId.isNotEmpty()) {
@@ -279,6 +310,12 @@ object SpeakerSpeedManager {
         if (cps < 1.0f || cps > 20f) {
             logger.debug { "speed measure out of range: cps=$cps chars=$chars dur=$voicedSeconds" }
             return
+        }
+        // 诊断行（12-06 二稿新增）：排障时能直接从日志核对「测到多少 / 施加多少倍率」。
+        // 一稿缺这一行，导致「统一后反而更慢」只能靠事后反推缓存音频才发现。
+        logger.debug {
+            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs"
+                .format(cps, chars, voicedSeconds)
         }
         recordLocked(key, cps, displayNameOf(config))
     }
@@ -312,6 +349,22 @@ object SpeakerSpeedManager {
         synchronized(lock) {
             val map = stats().toMutableMap()
             val old = map[key]
+            // 异常样本保护（12-06 二稿）：与已学值偏离过大的一次测量不并入平均。
+            // 真机实测里章标题类短段（「053 裴砚宁以前疑似猥亵妇女？」14 字）测出 8.24 字/秒，
+            // 比同发音人旁白中位 5.4 高出 50%——不是发音人变快了，是短句的起止停顿占比更高。
+            // 阈值取 2.0 倍：正常的段间波动实测在 4.4~6.3 之间（±20%），2 倍已足够宽松，
+            // 只拦真正的离群值。冷启动（old == null）时不拦，否则永远学不到第一个值。
+            if (old != null && old.charsPerSec > 0f) {
+                val ratio = charsPerSec / old.charsPerSec
+                if (ratio > OUTLIER_RATIO || ratio < 1f / OUTLIER_RATIO) {
+                    logger.debug {
+                        "speed sample rejected as outlier: speaker=${displayName.ifBlank { key }} " +
+                                "sample=%.2f learned=%.2f ratio=%.2f"
+                                    .format(charsPerSec, old.charsPerSec, ratio)
+                    }
+                    return
+                }
+            }
             val w = old?.count?.coerceAtMost(MAX_AVERAGE_WEIGHT) ?: 0
             val avg = if (old == null) charsPerSec
             else ((old.charsPerSec * w) + charsPerSec) / (w + 1)

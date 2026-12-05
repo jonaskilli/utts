@@ -6,52 +6,86 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
- * 语速测量采样处理器（12-06 新增，语速均衡的关键件）
+ * 语速测量采样处理器（12-06 新增；12-06 二稿把门限改为相对门限）
  *
  * ## 它量什么
  *
- * 纯旁路，统计这一段 PCM 里**语音部分的样本数**，供上层除以采样率得到「语音时长」，
- * 再配合文本字数算出「字/秒」。
+ * 纯旁路，统计这一段 PCM 里**语音部分的时长**，供上层除以有效字数得到「字/秒」。
  *
- * ## 为什么必须要它、而不是直接用音频总时长
+ * ## 一稿的致命缺陷（真机实测，不要再改回绝对门限）
  *
- * TTS 输出普遍带首尾静音垫（尤其插件链路，实测有明显留白）。若直接用
- * `总样本数 / 采样率` 当分母，静音也被算进"说话时间"，所有人都被算得更慢，
- * 且静音长度因引擎而异 —— 会把本来语速相同的两个发音人拉开差距。
- * 所以必须只数**语音样本**，与响度均衡用同一套 voice gate 口径（[VOICE_GATE]）。
+ * 一稿用**固定绝对门限** 0.012（≈ -38 dBFS）判定「这个样本算不算语音」。
+ * 这在真机上直接造成「统一语速后有的快有的慢、甚至更慢」，实测证据：
+ *
+ * - 各发音人响度差异极大：千嶂 -26.4 dB、佩兰 -13.4 dB（差 13 dB，见 loudness_stats.json）；
+ * - 把同一段音频分别衰减 6/12/18 dB，绝对门限算出的语音时长掉到
+ *   **0.87 / 0.68 / 0.40 倍**（相对门限恒为 1.000 倍）；
+ * - 于是安静发音人的语音时长被少算一半以上 ⇒ 字/秒被高估 2 倍以上
+ *   ⇒ 拉平增益 = 目标 / 实测 被 MIN_GAIN 夹到底 ⇒ 整段按 0.55 倍播，**慢一倍**；
+ * - 手机 speed_stats.json 与推算吻合：千嶂学成 12.98 字/秒，实际约 4 字/秒。
+ *
+ * 结论：**任何固定绝对幅度门限都会把「响度差异」误算成「语速差异」**，
+ * 而响度差异恰恰是这套链路里最大的变量。
+ *
+ * ## 现在口径：20ms 帧 RMS + 相对峰值门限
+ *
+ * 1. 按 20ms 切帧，算每帧 RMS（线性幅度）；
+ * 2. 参考峰值取帧 RMS 的 [PEAK_PERCENTILE] 百分位（95），比取绝对最大更抗单点爆音；
+ * 3. 门限 = 参考峰值 × 10^([GATE_BELOW_PEAK_DB]/20)，且不低于绝对地板 [FLOOR_RMS]；
+ * 4. **第一个超门限帧 → 最后一个超门限帧的跨度** = 语音时长（扣首尾静音垫，保留句中停顿）。
+ *
+ * ⚠️ 第 4 步是「首尾跨度」不是「超门限帧总数」：两者差 31%（真机 16 段实测，
+ * 跨度口径中位 5.50 字/秒 vs 帧数口径 7.34）。目标值 5.0 是按跨度口径校准的，
+ * 换成帧数口径会让增益整体偏小三成 ⇒ 所有人被额外减速。详见 [voicedSeconds]。
+ *
+ * 实测不变性（同一段音频衰减 6/12/18/24 dB，与新口径结果之比）：
+ * 1.000 / 1.000 / 0.998 / 0.996 —— **音量怎么变，量出来的语速都不变**，
+ * 这是语速均衡能成立的前提。百分位取 100（纯最大值）不变性同样好，
+ * 但对单点爆音不如 95 稳，故取 95。
  *
  * ## 为什么放在管线最前端（解码输出处）
  *
  * 语速测量要的是「这个发音人本身说得多快」。放在一切处理之前，测到的就是引擎原始输出：
- * - 天然开环：下游不论施加多大 Sonic 变速，都不可能反过来影响这个测量值，
- *   不存在响度那套「自己量自己」的负反馈问题。
- * - 语义清楚：测的是"发音人基准语速"，而不是"叠加了用户手调之后的语速"——
- *   后者会把用户的总调节也学进去，形成自我抵消。
+ * - 天然开环：下游不论施加多大 Sonic 变速，都不可能反过来影响这个测量值；
+ * - 语义清楚：测的是"发音人基准语速"，而不是"叠加了补偿之后的语速"。
+ *
+ * 相对门限与「放最前端」不冲突：门限只跟本段自身的相对幅度有关、与绝对响度无关，
+ * 所以即使排在响度均衡之前测，也不会被响度补偿带偏。
  *
  * ## 开销
  *
  * 只在需要测量的段进入管线（由 SpeakerSpeedManager.needsAnalysis 控制，
- * 前 5 段全测、之后每 8 段测 1 段），其余时候零开销。累加也是纯整数运算。
+ * 前 5 段全测、之后每 8 段测 1 段），其余时候零开销。
  */
 @OptIn(UnstableApi::class)
 class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
 
-    /** 语音门限：低于此幅值视为静音，不计入语音时长（与响度均衡同口径） */
-    private val voiceGate = 0.012f
-
-    /** 语音样本计数（幅度达到门限的样本） */
+    /** 每帧应累加的样本数（按采样率换算，onConfigure 时确定） */
     @Volatile
-    private var voicedSamples = 0L
+    private var samplesPerFrame = 320
 
-    /** 总样本数 */
+    /** 当前帧的平方和 */
+    private var frameSumSquares = 0.0
+
+    /** 当前帧已累加样本数 */
+    private var frameSamples = 0
+
+    /** 已完成的帧 RMS（线性幅度 0~1） */
+    private val frameRms = ArrayList<Float>(256)
+
+    /** 总样本数（含静音），用于兜底与上限保护 */
     @Volatile
     private var totalSamples = 0L
 
     fun resetStats() {
         synchronized(this) {
-            voicedSamples = 0L
+            frameSumSquares = 0.0
+            frameSamples = 0
+            frameRms.clear()
             totalSamples = 0L
         }
     }
@@ -60,6 +94,9 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
+        // 帧长随采样率换算：20ms 的样本数。上限保护：极端采样率也不会退化成 0
+        samplesPerFrame = (inputAudioFormat.sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
+        resetStats()
         return inputAudioFormat
     }
 
@@ -77,39 +114,76 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
     }
 
     private fun accumulate(buf: ByteBuffer) {
-        var vs = voicedSamples
-        var ts = totalSamples
-        val limit = MAX_SAMPLES
-        while (buf.remaining() >= 2 && ts < limit) {
+        val perFrame = samplesPerFrame
+        var s = frameSumSquares
+        var n = frameSamples
+        var total = totalSamples
+        val pending = ArrayList<Float>(8)
+        while (buf.remaining() >= 2 && total < MAX_SAMPLES) {
             val lo = buf.get().toInt() and 0xFF
             val hi = buf.get().toInt()
             val v = ((hi shl 8) or lo).toShort().toInt() / 32768f
-            val abs = if (v < 0f) -v else v
-            if (abs >= voiceGate) vs++
-            ts++
+            s += (v * v).toDouble()
+            n++
+            total++
+            if (n >= perFrame) {
+                pending.add(sqrt(s / n).toFloat())
+                s = 0.0
+                n = 0
+            }
         }
         synchronized(this) {
-            voicedSamples = vs
-            totalSamples = ts
+            frameSumSquares = s
+            frameSamples = n
+            totalSamples = total
+            frameRms.addAll(pending)
         }
     }
 
-    /** 语音样本数（已扣静音） */
-    fun voicedSampleCount(): Long = voicedSamples
-
-    /** 总样本数 */
-    fun totalSampleCount(): Long = totalSamples
-
     /**
-     * 语音时长（秒）。
+     * 语音时长（秒）：从**第一个**超门限帧到**最后一个**超门限帧的跨度，
+     * 已扣掉首尾静音垫，保留句中停顿。
      *
-     * 样本数按**采样率**换算——注意必须用管线配置的采样率，不是目标重采样率，
-     * 因为本处理器在最前端，此时仍是最原始的解码采样率。
+     * ⚠️ 为什么是「首尾跨度」而不是「超门限帧的总数」（12-06 二稿踩过）：
+     * 两种口径差 31%（真机 16 段佩兰旁白实测：跨度口径中位 5.50 字/秒，
+     * 帧数口径中位 7.34 字/秒）。目标值 5.0 是按**跨度口径**校准的
+     * （与「中文有声书 4~5.5 字/秒」这一常见说法同口径，那个区间也是按整段时长算的）。
+     * 若实现用帧数口径，实测值会比校准基准大 31%，增益 = 目标/实测 就整体偏小 31%
+     * ⇒ 所有人被额外减速三成，正是用户报的「统一后反而更慢」。
+     * **两处必须同口径**，改这里就要同步重校准目标值。
+     *
+     * @param sampleRate 管线输入采样率（本处理器在最前端，即最原始的解码采样率）
      */
     fun voicedSeconds(sampleRate: Int): Float {
         if (sampleRate <= 0) return 0f
-        return (voicedSamples.toFloat() / sampleRate.toFloat())
+        val frames = ArrayList<Float>(frameRms.size + 1)
+        val leftoverSum: Double
+        val leftoverCount: Int
+        synchronized(this) {
+            frames.addAll(frameRms)
+            leftoverSum = frameSumSquares
+            leftoverCount = frameSamples
+        }
+        // 末尾不足一帧的余量也参与统计，否则短段会被整帧截掉
+        if (leftoverCount > 0) frames.add(sqrt(leftoverSum / leftoverCount).toFloat())
+        if (frames.isEmpty()) return 0f
+
+        // 参考峰值取分位数，抗单点爆音
+        val sorted = frames.sorted()
+        val idx = (((sorted.size - 1) * PEAK_PERCENTILE).toInt()).coerceIn(0, sorted.size - 1)
+        val referencePeak = sorted[idx]
+        if (referencePeak < FLOOR_RMS) return 0f
+        val gate = maxOf(referencePeak * GATE_RATIO, FLOOR_RMS)
+
+        val first = frames.indexOfFirst { it >= gate }
+        if (first < 0) return 0f
+        val last = frames.indexOfLast { it >= gate }
+        val frameSeconds = samplesPerFrame.toFloat() / sampleRate.toFloat()
+        return (last - first + 1) * frameSeconds
     }
+
+    /** 总样本数 */
+    fun totalSampleCount(): Long = totalSamples
 
     /**
      * 注意：**不**在 onFlush 里复位累加器（与 LoudnessSamplingAudioProcessor 同因）——
@@ -122,6 +196,22 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
     }
 
     companion object {
+        /** 帧长（毫秒） */
+        private const val FRAME_MS = 20
+
+        /** 参考峰值取该百分位（0~100），抗单点爆音 */
+        private const val PEAK_PERCENTILE = 95f
+
+        /** 门限比参考峰值低多少 dB，低于此视为静音 */
+        private const val GATE_BELOW_PEAK_DB = -25.0
+
+        /** 门限相对参考峰值的线性倍率 */
+        private val GATE_RATIO =
+            10.0.pow(GATE_BELOW_PEAK_DB / 20.0).toFloat()
+
+        /** 绝对地板：整段几乎无声时不算「有语音」，避免放大底噪 */
+        private const val FLOOR_RMS = 0.003f
+
         /** 单段最多统计 30 秒 @32kHz，防止异常长音频吃 CPU */
         private const val MAX_SAMPLES = 960_000L
     }

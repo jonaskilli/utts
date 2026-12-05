@@ -18,13 +18,10 @@ class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     // 本地 TTS 无插件层，终值 = 本条 × 全局（与 resolveTtsPlayback 同款：FOLLOW=0f 视为 1f）。
     override val desc: String
         get() {
-            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积——
-            // 那三层已无任何消费方（resolveTtsPlayback 恒返回默认值），显示乘积会误导用户
-            // 以为「最终：语速1.00」就是实际效果，而真实语速/音量由统一层按发音人各自补偿。
-            // 改为一句话说明，指向真正决定效果的地方。
-            val paramsLine = context.getString(R.string.audio_params_unified_note)
-
-            return source.voice.limitLength(20, "…") + "<br>$paramsLine"
+            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积。
+            // 12-06 二稿（用户令）：连那句「语速与音量已自动统一」说明也撤除（同 PluginDescriptor），
+            // 只留 voice id。
+            return source.voice.limitLength(20, "…")
         }
 
 
