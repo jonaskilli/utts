@@ -223,21 +223,25 @@ internal fun Item(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        // weight(1f) 改成 fill=false：默认 fill=true 会让名字**撑满剩余空间**，
-                        // 把 🎧/标签顶到最右、中间留一大段空白（用户 12-07 实机截图即如此）。
-                        // fill=false 时只占文字实际宽度、但仍参与剩余空间分配——
-                        // 名字过长时它会被压缩、其余三件保持原宽，不会被挤没。
-                        modifier = Modifier.weight(1f, fill = false),
+                        // 12-07 晚定论（用户选 A：「🎧+标签齐右」）：名字回 weight(1f) 填充，
+                        // 剩余空间归名字行，🎧 与标签自然被顶到右缘，与第二行「插件名 ⋮」齐右。
+                        // ⚠️ 中间是 fill=false 的弯路：fill=false 时剩余空间留在**行尾**，
+                        // 名字、🎧、标签全挤在左半边、右缘空一大截（用户实机截图指出）。
+                        // fill=false 只在「名字天然占满、不需要靠右」时才成立，这里不适用。
+                        modifier = Modifier.weight(1f),
                     )
 
                     // 🎧 试听：视觉只占 24dp（与名字同高），48dp 触控区叠在行上、不撑行高。
                     // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp、两行合计 ~88dp，
                     // 卡片比改版前高一倍（用户 12-07 实机反馈）。
-                    // 12-07 用户核对装机截图纠偏：🎧 与标签本来就挨着——图标 20dp 居中于 24dp
-                    // 视觉位，右缘到标签只剩 2dp。「距离太远」是我从预览稿误判的，不是实机；
-                    // 曾据此放宽到 28dp/CenterStart，已回退到装机包（8dff14e6）原状。
+                    // 外层再补 start=4dp：名字长到吃满整行时（如「聆小琪-超拟人（Pro…」），
+                    // 省略号会直接顶到图标上，留 4dp 才不粘字（用户实机截图指出）。
+                    // ⚠️ 曾按「🎧 与标签距离太远」放宽到 28dp/CenterStart——该判断来自预览稿
+                    // 误判（用户核对装机图：两者本来就挨着），已回退 24dp/Center。
                     Box(
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
@@ -316,12 +320,18 @@ internal fun Item(
                         modifier = Modifier.padding(start = 6.dp),
                     )
 
-                    // 第二行的 ⋮：与信息行同一行，右缘即卡内 end=0 → 距屏 8dp，
-                    // 与分组行右侧的 ⋮（48dp 盒 + 行尾 end=8dp）落在同一条竖线上。
+                    // 第二行的 ⋮：与信息行同一行，右侧补 12dp 让图标中心对上分组行。
+                    // 12-07 用户实拍：「三个点菜单跟分组的没对齐」。核数：
+                    //  · 分组行 ⋮ = Box(48dp) + 行尾 end=8dp → 图标中心距屏 8+24 = **32dp**
+                    //  · 卡片 ⋮ 原 = Box(24dp)、贴卡右缘（卡外层 padding 8dp）→ 中心距屏 8+12 = **20dp**
+                    // 差 12dp。这里给盒子补 end=12dp：盒右缘退到距屏 20dp，图标中心落到 32dp，两处一条线。
+                    // （不把盒子改 48dp——那会把第二行撑到 48dp、卡片又变高，正是 12-07 避开的坑。）
                     // ⋮ 同 🎧：外层 24dp 参与布局，内层 48dp 负责点击/长按。
                     var showOptions by remember { mutableStateOf(false) }
                     Box(
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier
+                            .padding(end = 12.dp)
+                            .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
@@ -336,7 +346,11 @@ internal fun Item(
                                 Icon(
                                     Icons.Default.MoreVert,
                                     stringResource(id = R.string.more_options_desc, name),
-                                    modifier = Modifier.size(20.dp),
+                                    // 12-07 用户问「是不是太小了」：是——卡片这里是 20dp，
+                                    // 分组行的 ⋮ 是 Material Icon 默认 24dp，小一圈。统一到 24dp，
+                                    // 两处 ⋮ 字号+位置都与分组行一致（24dp 图标正好填满 24dp 视觉位，
+                                    // 行高不变，仍是两行紧凑卡）。
+                                    modifier = Modifier.size(24.dp),
                                 )
 
                         AppDropdownMenu(
