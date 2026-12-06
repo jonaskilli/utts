@@ -2,9 +2,11 @@ package com.github.jing332.tts_server_android.compose.systts.list
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -200,16 +202,62 @@ internal fun Item(
                     .weight(1f)
                     .padding(start = 4.dp),
             ) {
-                Text(
-                    nameWithMarks,
-                    // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
-                    // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
-                    // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // 第一行（12-07 定稿）：名字 + 🎧 试听 + 旁白标签，三者同一行、垂直居中。
+                // 用户实机反馈：上一稿把 🎧/标签/⋮ 堆成右侧独立一列，卡片被撑到 118dp、
+                // 名字与 🎧 不对齐、⋮ 掉到最底。正确做法是让右侧件分别并入文字的两行，
+                // 对齐由行内布局自然成立，不再靠外部摆位。
+                Row(
+                    modifier = Modifier.padding(end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        nameWithMarks,
+                        // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
+                        // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
+                        // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    // 🎧 试听：视觉只占 24dp（与名字同高），48dp 触控区叠在行上、不撑行高。
+                    // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp，两行合计 ~88dp、
+                    // 卡片比改版前高一倍（用户 12-07 实机反馈）。
+                    // 标准做法：外层 Box 固定 24dp 参与布局，内层 48dp 负责点击并向两侧溢出
+                    // （Compose 默认不裁剪，溢出区照样能收到指针事件），图标本身画 20dp。
+                    Box(
+                        modifier = Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clickable { if (swapButton) onAudition() else onEdit() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (swapButton) Icons.Default.Headphones else Icons.Default.Edit,
+                                contentDescription = stringResource(
+                                    id = if (swapButton) R.string.audition else R.string.edit_desc,
+                                    name
+                                ),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    val limitLen by remember { AppConfig.limitTagLength }
+                    val limitedTagName = remember(tagName, limitLen) {
+                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
+                    }
+                    if (limitedTagName.isNotEmpty())
+                        TagScreen(
+                            Modifier.clickable { onSwitchTag() },
+                            tag = limitedTagName,
+                        )
+                }
 
                 // 支持文字行：采样率 · 音色ID … 插件名（插件名不参与收缩，永远完整）
                 val infoLine = remember(params, desc) {
@@ -250,47 +298,29 @@ internal fun Item(
                         softWrap = false,
                         modifier = Modifier.padding(start = 6.dp),
                     )
-                }
-            }
 
-            // 右侧 trailing（12-07 定稿，会话初期已定，勿再改）：分两行
-            // 第一行：🎧 试听（或编辑✏，随倒置设置）+ 旁白 Chip —— 与名字同行、垂直居中
-            // 第二行：⋮ 更多选项 —— 与分组右侧的 ⋮ 竖向对齐
-            Column(horizontalAlignment = Alignment.End) {
-                // 第一行右补 4dp：复现改版前标签距卡边 4dp（详见上方 padding 注释第三条）
-                Row(
-                    modifier = Modifier.padding(end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { if (swapButton) onAudition() else onEdit() }) {
-                        if (swapButton)
-                            Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
-                        else
-                            Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
-                    }
-
-                    val limitLen by remember { AppConfig.limitTagLength }
-                    val limitedTagName = remember(tagName, limitLen) {
-                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
-                    }
-                    if (limitedTagName.isNotEmpty())
-                        TagScreen(
-                            Modifier.clickable { onSwitchTag() },
-                            tag = limitedTagName,
-                        )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 第二行的 ⋮：与信息行同一行，右缘即卡内 end=0 → 距屏 8dp，
+                    // 与分组行右侧的 ⋮（48dp 盒 + 行尾 end=8dp）落在同一条竖线上。
+                    // ⋮ 同 🎧：外层 24dp 参与布局，内层 48dp 负责点击/长按。
                     var showOptions by remember { mutableStateOf(false) }
-                    LongClickIconButton(
-                        onClick = { showOptions = true },
-                        onLongClick = { if (swapButton) onEdit() else onAudition() },
-                        onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
+                    Box(
+                        modifier = Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            stringResource(id = R.string.more_options_desc, name)
-                        )
+                        Box(
+                            modifier = Modifier.size(48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LongClickIconButton(
+                                onClick = { showOptions = true },
+                                onLongClick = { if (swapButton) onEdit() else onAudition() },
+                                onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
+                            ) {
+                                Icon(
+                                    Icons.Default.MoreVert,
+                                    stringResource(id = R.string.more_options_desc, name),
+                                    modifier = Modifier.size(20.dp),
+                                )
 
                         AppDropdownMenu(
                             expanded = showOptions,
@@ -314,7 +344,7 @@ internal fun Item(
                             )
 
                             DropdownMenuItem(
-                                text = { Text(stringResource(id = R.string.copy)) },
+                                text = { Text(stringResource(R.string.copy)) },
                                 onClick = {
                                     showOptions = false
                                     onCopy()
@@ -341,7 +371,7 @@ internal fun Item(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text(stringResource(id = R.string.export_config)) },
+                                text = { Text(stringResource(R.string.export_config)) },
                                 onClick = {
                                     showOptions = false
                                     onExport()
@@ -365,7 +395,7 @@ internal fun Item(
                             }
                             HorizontalDivider()
                             DropdownMenuItem(
-                                text = { Text(stringResource(id = R.string.delete)) },
+                                text = { Text(stringResource(R.string.delete)) },
                                 onClick = {
                                     showOptions = false
                                     onDelete()
@@ -378,11 +408,13 @@ internal fun Item(
                                     )
                                 }
                             )
-                        }
+                        }          // AppDropdownMenu
+                    }              // LongClickIconButton
+                }                  // 内层 Box（48dp 触控）
+            }                      // 外层 Box（24dp 布局位）
+                }                  // 第二行 Row（信息 + 插件名 + ⋮）
+            }                      // 文字 Column（两行）
 
-                    }
-                }
-            }
 
         }
 
