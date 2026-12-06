@@ -2649,22 +2649,29 @@ private fun PinnedLogHeader(
             // bufferedAheadSegs = -1 ⇒ 退回旧画法：只剩本章已备比例（跨章时本章打满），
             // 且**不显示**「缓冲 N 段」（宁可少一个数字，也不显示假数据）。
             //
-            // ===== 12-06 修：数字必须与它算数时的段号自洽，否则宁可不显示 =====
+            // ===== 12-06 修：数字必须与它算数时的段号对齐，否则会多减几段 =====
             //
             // 用户实报「不只是 n 减一，还有 n 减二、n 减三，但 n 减一比较常见」。
-            // 根因：`bufferedAheadSegs` 是「账本段 − 算数那一刻的播放段」的**差值**，
+            // 根因：`bufferedAheadSegs` 是「账本段 − **算数那一刻**的播放段」的**差值**，
             // 而 U阅 那边算完写盘要排队（IO 线程）。等它落盘，播放往往又推进了 1~2 段，
             // `snap.segIndex` 已是新值 ⇒ 拿「新段号 + 按旧段号算的差值」画，
-            // **多减了推进的那几段**：推进 1 段=n−1（最常见），并发落盘时 2~3 段=n−2/n−3。
+            // **多减了推进的那几段**：推进 1 段 = n−1（最常见），并发落盘时 2~3 段 = n−2/n−3。
             //
-            // U阅 新版本把「算这个数时的段号」写进 bufferedAheadAtSeg。这里只在该段号
-            // 与当前播放段号**一致**时采信；不一致 = 这个数已经过期，按「本帧没有缓冲数」
-            // 处理（不显示），等下一次段切换重算——几百毫秒内就会回来。
-            // 旧版 U阅 不写这个字段（= -1）时退回旧行为，不做校验，不比改前更差。
+            // 修法：既然这个数相对 `bufferedAheadAtSeg` 有效，那就**按段差扣减**——
+            // 播放从算数点推进了 k 段，就说明这 k 段已经从「还能连听」里被听掉了：
+            //     真实余量 = n − (当前段 − 算数段)，下限 0
+            // 这是精确换算，不是估计：账本段不动、当前段前移 k，差值正好少 k。
+            //
+            // 边界：
+            //   · `bufferedAheadAtSeg = -1`（旧版 U阅 不写该字段）⇒ 不做换算，退回旧行为；
+            //   · 当前段 < 算数段（回跳）⇒ 不换算（回跳会重置账本，换算没有意义）。
             val bufferedAheadRaw = snap.bufferedAheadSegs
-            val bufferedAheadStale = bufferedAheadRaw >= 0 &&
-                snap.bufferedAheadAtSeg >= 0 && snap.bufferedAheadAtSeg != snap.segIndex
-            val bufferedAhead = if (bufferedAheadStale) -1 else bufferedAheadRaw
+            val aheadDelta = if (bufferedAheadRaw >= 0 && snap.bufferedAheadAtSeg >= 0) {
+                snap.segIndex - snap.bufferedAheadAtSeg
+            } else 0
+            val bufferedAhead = if (bufferedAheadRaw >= 0 && aheadDelta > 0) {
+                (bufferedAheadRaw - aheadDelta).coerceAtLeast(0)
+            } else bufferedAheadRaw
             val hasBufferedAhead = bufferedAhead >= 0
             // 当前段在章内的 0-based 下标（playDone 是「已完成段数」= 下一段下标）
             val curSegIdx = (playDoneSafe - 1).coerceAtLeast(0)
