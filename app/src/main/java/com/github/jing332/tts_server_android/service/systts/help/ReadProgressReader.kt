@@ -85,6 +85,15 @@ object ReadProgressReader {
          * -1 = 旧版 U阅 没写这个字段 ⇒ 退回旧行为（照用，不做换算），不比改前更差。
          */
         val bufferedAheadAtSeg: Int = -1,
+        /**
+         * 12-07：`bufferedAheadSegs` 是**哪一章**算出来的。
+         *
+         * 段号是章内下标，换章后从 0 重数。只比段号会把「上一章第 99 段算出的 n」
+         * 当成「本章第 0 段的 n」（切章瞬间会闪一个离谱大数）。故两章必须相等才采信。
+         *
+         * -1 = 旧版 U阅 没写 ⇒ 不做章校验，退回旧行为。
+         */
+        val bufferedAheadAtChapter: Int = -1,
     )
 
     private data class Cache(val mtime: Long, val size: Long, val snap: Snapshot)
@@ -172,6 +181,7 @@ object ReadProgressReader {
                 synthTotalSegs = obj.optInt("synthTotalSegs", 0),
                 bufferedAheadSegs = obj.optInt("bufferedAheadSegs", -1),
                 bufferedAheadAtSeg = obj.optInt("bufferedAheadAtSeg", -1),
+                bufferedAheadAtChapter = obj.optInt("bufferedAheadAtChapter", -1),
             )
             cached = Cache(mtime, size, snap)
             snap

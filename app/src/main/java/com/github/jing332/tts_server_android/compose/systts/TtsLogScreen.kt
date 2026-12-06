@@ -2649,34 +2649,35 @@ private fun PinnedLogHeader(
             // bufferedAheadSegs = -1 ⇒ 退回旧画法：只剩本章已备比例（跨章时本章打满），
             // 且**不显示**「缓冲 N 段」（宁可少一个数字，也不显示假数据）。
             //
-            // ===== 12-06 修：数字必须与它算数时的段号对齐（治「偏大」那半边） =====
+            // ===== 12-07 复核修：撤销段差换算，改为「段号更靠后就不采信」 =====
             //
-            // 用户实报「不只是 n 减一，还有 n 减二、n 减三，但 n 减一比较常见」。
-            // 根因：`bufferedAheadSegs` 是「账本段 − **算数那一刻**的播放段」的**差值**，
-            // 而 U阅 那边算完写盘要排队（IO 线程）。等它落盘，播放往往又推进了 1~2 段，
-            // `snap.segIndex` 已是新值 ⇒ 拿「新段号 + 按旧段号算的差值」画，
-            // 把差值套到更靠后的位置上 ⇒ **偏大**（多算了推进的段）。
+            // ## 先认错：上一版的段差换算是错的（会稳定制造 n−1）
+            // 上一版写 `余量 = n − (当前段 − 算数段)`，并称「精确解」。**验算不成立**：
+            //   写盘时 t0：账本 L0、播放 S0，落 n = L0−S0、atSeg = S0
+            //   读盘时 t1：账本 L1、播放 S1，真值 = L1−S1
+            //   换算后 = L0−S1；误差 = (L0−S1) − (L1−S1) = **L0−L1 = −账本推进**
+            // ⇒ 账本每多备好一段，显示就少 1 段。**这正是用户报的偏小，等于自己造病。**
             //
-            // ⚠️ **方向别搞反**（12-06 收尾自检修正）：用户报的是**偏小**，那是另一个
-            // 来源——「有段已成功但 U阅 账本还没记上」（落后几段就少几段）。
-            // 旧代码两种效应同时存在、互相抵消；这里修的是「偏大」那半边，
-            // 「偏小」由 U阅 侧「刷新排在记账之后 + 补齐漏记账点」治。
+            // ## 为什么现在不需要任何换算
+            // 段切换那次写盘已经把 (n, segIndex) **同笔**写进同一个 JSON，
+            // 读到的天然自洽，不需要事后补偿。真正要防的只有一种情况：
+            // 「算数点比当前 segIndex 更靠后」——那是刷新协程先读了 nowSpeak、
+            // 主线程 report() 还没跑到的 ≤200ms 窗口，此时 raw n 是按更靠后的位置算的，
+            // 套到当前更靠前的位置上会**偏大**。对这种情况**不显示**（-1），
+            // 而不是拿它去减——几百毫秒后下一次写盘就回来了。
             //
-            // 修法：既然这个数相对 `bufferedAheadAtSeg` 有效，那就**按段差扣减**——
-            // 播放从算数点推进了 k 段，就说明这 k 段已经从「还能连听」里被听掉了：
-            //     真实余量 = n − (当前段 − 算数段)，下限 0
-            // 这是精确换算，不是估计：账本段不动、当前段前移 k，差值正好少 k。
-            //
-            // 边界：
-            //   · `bufferedAheadAtSeg = -1`（旧版 U阅 不写该字段）⇒ 不做换算，退回旧行为；
-            //   · 当前段 < 算数段（回跳）⇒ 不换算（回跳会重置账本，换算没有意义）。
+            // 注：U阅 新版本已在**写侧**做同样的自洽校验（segIndex != atSeg 就不写），
+            // 这里读侧再兜一道；旧版 U阅 不写 atSeg（-1）⇒ 不做校验，退回旧行为。
             val bufferedAheadRaw = snap.bufferedAheadSegs
-            val aheadDelta = if (bufferedAheadRaw >= 0 && snap.bufferedAheadAtSeg >= 0) {
-                snap.segIndex - snap.bufferedAheadAtSeg
-            } else 0
-            val bufferedAhead = if (bufferedAheadRaw >= 0 && aheadDelta > 0) {
-                (bufferedAheadRaw - aheadDelta).coerceAtLeast(0)
-            } else bufferedAheadRaw
+            // ① 章不同 ⇒ 这个 n 是上一章算的（段号是章内下标，不能跨章比），不采信
+            val bufferedChapterMismatch = bufferedAheadRaw >= 0 &&
+                snap.bufferedAheadAtChapter >= 0 && snap.chapterIndex >= 0 &&
+                snap.bufferedAheadAtChapter != snap.chapterIndex
+            // ② 算数点比当前段更靠后 ⇒ raw n 是按更靠后的位置算的，套到更靠前处偏大，不采信
+            val bufferedAheadAhead = bufferedAheadRaw >= 0 &&
+                snap.bufferedAheadAtSeg >= 0 && snap.bufferedAheadAtSeg > snap.segIndex
+            val bufferedAhead =
+                if (bufferedChapterMismatch || bufferedAheadAhead) -1 else bufferedAheadRaw
             val hasBufferedAhead = bufferedAhead >= 0
             // 当前段在章内的 0-based 下标（playDone 是「已完成段数」= 下一段下标）
             val curSegIdx = (playDoneSafe - 1).coerceAtLeast(0)
