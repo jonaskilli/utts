@@ -377,25 +377,37 @@ internal fun Item(
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    // 第二行：voice ID（+ 插件名在右端，青蓝）
-                    val infoLine = remember(params, desc) {
-                        listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        HtmlText(
-                            text = infoLine,
-                            modifier = Modifier.weight(1f),
-                            // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
-                            // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板、
-                            // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为它改口径。
+                    // 第二行：voice ID（改版前口径 13sp）
+                    HtmlText(
+                        text = desc,
+                        modifier = Modifier.fillMaxWidth(),
+                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
+                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板、
+                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为它改口径。
+                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 13.sp,
-                            style = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    // 第三行：采样率/解码（+ 插件名在右端，青蓝）——12-07 用户令「补回去」恢复三行
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (params.isNotEmpty()) {
+                            HtmlText(
+                                text = params,
+                                modifier = Modifier.weight(1f),
                                 fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onBackground,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
 
                         if (standby) {
                             Text(
