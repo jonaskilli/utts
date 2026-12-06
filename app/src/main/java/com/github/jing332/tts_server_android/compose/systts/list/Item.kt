@@ -213,11 +213,10 @@ internal fun Item(
                         // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
                         // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
                         // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
-                        // 12-07 回改版前口径：改版前是 titleMedium（16sp/Medium/letterSpacing 0.15）。
-                        // 之前按「完全 MD3」换 bodyLarge —— 数值同 16sp，但项目 Type.kt 里的 bodyLarge
-                        // 带 letterSpacing 0.5sp，视觉上每个字都撑开一点、整行更宽（用户实机反馈
-                        // 「卡片内字号过大」）。这里回 titleMedium，字宽与改版前一致。
-                        style = MaterialTheme.typography.titleMedium,
+                        // 12-07 晚用户令「配置项声音名字字号有点大」→ 由 16sp 缩到 15sp：
+                        // 一级分组 18sp、二级子分组头 16sp，卡片名字 15sp 保持在分组下一档，
+                        // 又与 13sp 正文拉开两档。16sp 是改版前口径，15sp 是用户明确要求的新口径。
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -449,8 +448,9 @@ internal fun Item(
 
 @Composable
 private fun TagScreen(modifier: Modifier = Modifier, tag: String) {
-    // 12-07 回改版前口径（用户实机反馈「标签框太大」）：
-    // 紧凑小方框 = bodyMedium 14sp + Medium 字重 + secondary 色 + 6/2dp 内边距 + 8dp 圆角。
+    // 12-07 晚用户令：名字缩到 15sp 后，标签跟着 14sp → 13sp，保持「名字恒比标签大 2sp」的层级
+    //（改版前是 16/14；现在是 15/13）。
+    // 紧凑小方框 = 13sp + Medium 字重 + secondary 色 + 6/2dp 内边距 + 8dp 圆角。
     // 之前按「完全 MD3」改成 Chip 度量（12/6dp 内边距、labelLarge、outlineVariant 描边），
     // 框高 32dp、宽出一大截——本页面是密集面板，标签按角色列表那档紧凑框才协调。
     // 11-10 六改（用户令「标签全部回 8dp 方框」）：原用 MaterialTheme.shapes.small，
@@ -460,7 +460,7 @@ private fun TagScreen(modifier: Modifier = Modifier, tag: String) {
     OutlinedCard(shape = AppShapes.md, modifier = modifier) {
         Text(
             text = tag,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.secondary,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
