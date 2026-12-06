@@ -1,11 +1,10 @@
 name: Build Release
 
 on:
-  # 推送 1.26.* 格式 tag 自动打包正式版 (只打 app, 不含 dev)
-  push:
-    tags:
-      - '1.26.*'
-  # 手动触发仍可用, 可选同时构建 dev 共存版
+  # 12-07 用户令：删除「推 1.26.* tag 自动打包」触发，不再打 tag。
+  # 出包一律 workflow_dispatch 手动触发：修改包默认（Pre-release 橙标），
+  # 正式版勾 is_official=true（进 Latest）。release job 的 tag_name=ver_name
+  # 由 action 自建 release 引用，与 git tag 触发无关，不受此处删除影响。
   workflow_dispatch:
     inputs:
       build_dev:
