@@ -161,6 +161,8 @@ internal fun Item(
                 }
                 // 12-07：行高不用 defaultMinSize(72) 下限——卡片高度完全由三行内容决定
                 // （名字 24 + 音色ID 20 + 采样率 16 + 上下各 4dp ≈ 68dp）。
+                // 12-07 05:0x 用户实机反馈「耳机和三个点离上下都有点近」：
+                // 卡片上下 4dp → 6dp，配合下面第二行自带 vertical=3dp，让 🎧⋮ 上下各留到约 13dp / 9dp。
                 // 12-07 晚用户令「留白按以前」：上下 8dp → 4dp（改版前是 padding(vertical=4dp)）。
                 // 12-07 边距口径（三处都按「与改版前/分组行一致」核过，勿再各拍一个数）：
                 // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留
@@ -171,7 +173,7 @@ internal fun Item(
                 //   右缘都落在距屏 8dp 同一条竖线上。（上一稿写 end=8 会让卡内 ⋮ 偏左 8dp。）
                 // · 标签右边距由第一行单独补 4dp：改版前标签是 parent.end + padding(end=4)，
                 //   即距屏 8+4=12dp；现由 8(外层)+0(卡内)+4(第一行) 复现同一个 12dp。
-                .padding(vertical = 4.dp),
+                .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
@@ -204,8 +206,12 @@ internal fun Item(
                     .padding(start = 4.dp),
             ) {
                 // 第一行：名字 + 旁白标签（标签仍在最右，点它改分类方便）。
+                // 12-07 05:0x 用户实机反馈「标签和插件名要不要跟三个点对齐，右边距一样」：
+                // 标签框原先 end=4dp 几乎贴到卡片右边（实测距卡右 ~1–2dp），比插件名、⋮ 图标框明显出格。
+                // 统一到 end=12dp，与第二行 ⋮ 图标框、第三行插件名落在同一条右线上（距行右 12dp）。
+                // 注：⋮ 的圆点因 MoreVert 图标自带左右留白，视觉仍比这条线靠内 ~9dp——是图标留白，非边距。
                 Row(
-                    modifier = Modifier.padding(end = 4.dp),
+                    modifier = Modifier.padding(end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -237,7 +243,12 @@ internal fun Item(
                 }
 
                 // 第二行（12-07 用户令「试听和三个点放第二行」）：音色ID + 🎧 试听 + ⋮。
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // 12-07 05:0x 「耳机和三个点离上下都有点近」：给本行加 vertical=3dp，
+                // 图标在行内垂直居中，上下各多出 3dp 呼吸（上 ~13dp / 下 ~9dp），不额外撑高整卡太多。
+                Row(
+                    modifier = Modifier.padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     HtmlText(
                         text = desc,
                         modifier = Modifier.weight(1f),
