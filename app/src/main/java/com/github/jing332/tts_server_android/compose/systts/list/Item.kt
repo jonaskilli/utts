@@ -160,14 +160,16 @@ internal fun Item(
                     )
                 }
                 .defaultMinSize(minHeight = 72.dp)
-                // 12-07：右边 8dp——用户要求卡内 ⋮ 与分组行右侧的 ⋮ 竖向对齐。分组那条 ⋮ 是
-                // 48dp Box + 行尾 end=8dp，卡片外层另有 padding(horizontal=8)，故卡片内右边取
-                // 8dp 才让两处图标中心落在同一条竖线上（原来 16dp 会偏左 8dp）。
-                // 左边不额外内缩（start=0）：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，
-                // 框左右天然各留 15dp 内衬，这层内衬本身就是视觉留白。再叠 start=16dp
-                // 会让框距卡边变成 31dp（用户 12-07 实报「复选框左边距太靠右」）；
-                // 取 0 后框距卡边 15dp，与 M3 改版前一致。
-                .padding(end = 8.dp, top = 8.dp, bottom = 8.dp),
+                // 12-07 边距口径（三处都按「与改版前/分组行一致」核过，勿再各拍一个数）：
+                // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留
+                //   15dp 内衬，这层内衬本身即视觉留白。再叠 start=16 会让框距卡边变 31dp
+                //   （用户实报「复选框左边距太靠右」）；取 0 后 15dp，与改版前一致。
+                // · 右 end=0：分组行 ⋮ 是「48dp Box + 行尾 end=8」，即盒右缘距屏 8dp；
+                //   卡片外层另有 padding(horizontal=8)，故卡内 end 必须为 0 才能让两处 ⋮
+                //   右缘都落在距屏 8dp 同一条竖线上。（上一稿写 end=8 会让卡内 ⋮ 偏左 8dp。）
+                // · 标签右边距由第一行单独补 4dp：改版前标签是 parent.end + padding(end=4)，
+                //   即距屏 8+4=12dp；现由 8(外层)+0(卡内)+4(第一行) 复现同一个 12dp。
+                .padding(top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
@@ -255,7 +257,11 @@ internal fun Item(
             // 第一行：🎧 试听（或编辑✏，随倒置设置）+ 旁白 Chip —— 与名字同行、垂直居中
             // 第二行：⋮ 更多选项 —— 与分组右侧的 ⋮ 竖向对齐
             Column(horizontalAlignment = Alignment.End) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // 第一行右补 4dp：复现改版前标签距卡边 4dp（详见上方 padding 注释第三条）
+                Row(
+                    modifier = Modifier.padding(end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     IconButton(onClick = { if (swapButton) onAudition() else onEdit() }) {
                         if (swapButton)
                             Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
