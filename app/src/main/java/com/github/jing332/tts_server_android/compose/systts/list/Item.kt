@@ -206,12 +206,12 @@ internal fun Item(
                     .padding(start = 4.dp),
             ) {
                 // 第一行：名字 + 旁白标签（标签仍在最右，点它改分类方便）。
-                // 12-07 05:0x 用户实机反馈「标签和插件名要不要跟三个点对齐，右边距一样」：
-                // 标签框原先 end=4dp 几乎贴到卡片右边（实测距卡右 ~1–2dp），比插件名、⋮ 图标框明显出格。
-                // 统一到 end=12dp，与第二行 ⋮ 图标框、第三行插件名落在同一条右线上（距行右 12dp）。
-                // 注：⋮ 的圆点因 MoreVert 图标自带左右留白，视觉仍比这条线靠内 ~9dp——是图标留白，非边距。
+                // 12-07 05:2x 用户实机反馈「三个点菜单跟插件名右边距不一致，要看那道线」：
+                // 实测全列表（顶栏、各分组行、卡片）的 ⋮ 圆点右缘都落在同一条竖线 x≈1154（约卡内右 20dp）。
+                // 标签框原来 end=4dp 贴在卡片右边（比 ⋮ 圆点靠右 ~15dp），插件名也偏右 → 右侧三条线。
+                // 现统一 end=20dp，把标签框收到 ⋮ 圆点那条竖线上，与插件名、⋮ 圆点同一条右缘。
                 Row(
-                    modifier = Modifier.padding(end = 12.dp),
+                    modifier = Modifier.padding(end = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -446,7 +446,8 @@ internal fun Item(
                         color = pluginChipColor(),
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(start = 6.dp, end = 12.dp),
+                        // 与第一行标签、⋮ 圆点收同一条右线（实测 ⋮ 圆点右缘 x≈1154≈卡内右 20dp）：end 12→20dp。
+                        modifier = Modifier.padding(start = 6.dp, end = 20.dp),
                     )
                 }
             }                      // 文字 Column（三行）
