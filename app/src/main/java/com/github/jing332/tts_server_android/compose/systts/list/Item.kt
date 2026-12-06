@@ -3,14 +3,11 @@ package com.github.jing332.tts_server_android.compose.systts.list
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Check
@@ -35,8 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 
@@ -53,17 +52,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.constraintlayout.compose.ConstraintLayout
-import androidx.constraintlayout.compose.Dimension
 import com.github.jing332.common.utils.StringUtils.limitLength
 import com.github.jing332.common.utils.limitByNameWidth
 import com.github.jing332.common.utils.limitByDisplayWidth
-import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
 import com.github.jing332.compose.widgets.AppDropdownMenu
 import com.github.jing332.compose.widgets.LongClickIconButton
 import com.github.jing332.compose.widgets.htmlcompose.HtmlText
 import com.github.jing332.tts_server_android.R
-import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.tts_server_android.compose.theme.neutralCardColor
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
@@ -140,10 +135,17 @@ internal fun Item(
         // 卡片中间区域单击：与右侧显式按钮互补
         // 默认(swapButton=false,右侧是编辑)：单击=试听；交换后(swapButton=true,右侧是试听)：单击=编辑
         val swapButton = AppConfig.isSwapListenAndEditButton.value
-        ConstraintLayout(
-            Modifier
+        // 12-06 七稿（用户定 A 案：完全 MD3 卡片 + M3 列表项度量）：
+        // 容器/圆角/阴影本来就是 M3 默认（surfaceContainerLow / CornerMedium 12dp / Level1 1dp），
+        // 真正偏离的是度量，这里全部对齐官方值：
+        //   标题 bodyLarge 16sp/400、支持文字 bodyMedium 14sp/onSurfaceVariant、
+        //   内边距 16dp、行高下限 72dp（M3 两行列表项）、触控 48dp、标签改 32dp Chip。
+        // 结构也从 ConstraintLayout 换成一列 Row：M3 列表项就是 leading/title/support/trailing，
+        // 不再需要按坐标摆位——原来那套 ref 摆法正是「标签比名字高半行」的来源。
+        // ⚠️ 顺序按用户先前的明确要求：试听 🎧 在「旁白」标签左边，⋮ 最右。
+        Row(
+            modifier = Modifier
                 .fillMaxWidth()
-                .wrapContentHeight()
                 .combinedClickable(
                     onClickLabel = stringResource(if (swapButton) R.string.edit else R.string.audition),
                     onClick = { if (swapButton) onEdit() else onAudition() },
@@ -157,95 +159,59 @@ internal fun Item(
                         CustomAccessibilityAction(context.getString(R.string.export_config)) { onExport(); true }
                     )
                 }
-                .padding(vertical = 4.dp)
+                .defaultMinSize(minHeight = 72.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val (
-                checkRef,
-                textBlockRef,
-                actionsRef,
-            ) = createRefs()
-            Row(
-                Modifier
-                    .constrainAs(checkRef) {
-                        start.linkTo(parent.start)
-                        top.linkTo(parent.top)
-                        bottom.linkTo(parent.bottom)
-
-                        height = Dimension.fillToConstraints
-                    }
-                    .detectReorder(reorderState)) {
-                // 用户 09-12：启用开关统一用方框（原来子分组里是圆圈当开关用，与分组行/一级项不一致）
+            // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
+            Row(Modifier.detectReorder(reorderState)) {
                 Checkbox(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .semantics {
-                            role = Role.Switch
-                            context
-                                .getString(
-                                    if (enabled) R.string.config_enabled_desc else R.string.config_disabled_desc,
-                                    limitedName
-                                )
-                                .let {
-                                    contentDescription = it
-                                    stateDescription = it
-                                }
-                        },
+                    modifier = Modifier.semantics {
+                        role = Role.Switch
+                        context
+                            .getString(
+                                if (enabled) R.string.config_enabled_desc else R.string.config_disabled_desc,
+                                limitedName
+                            )
+                            .let {
+                                contentDescription = it
+                                stateDescription = it
+                            }
+                    },
                     checked = enabled,
                     onCheckedChange = onEnabledChange,
                 )
             }
-            // 左侧文字块（12-06 五稿）：名字 + 信息行并成一列，整块相对卡片垂直居中。
-            // 只让文字按自身高度排、右侧动作列撑高的话，就会出现「字挤在顶上、底下空一块」——
-            // 三稿 eb3a8f07 记过同一个坑；这里是它的一般解：文字块与右侧列都 wrapContent、
-            // 各自居中，卡片高度取两者较大者。
+
+            // M3 列表项正文：标题(bodyLarge) + 支持文字(bodyMedium)，左 12dp 与 leading 的触控内衬对齐
             Column(
                 modifier = Modifier
-                    .constrainAs(textBlockRef) {
-                        start.linkTo(checkRef.end)
-                        end.linkTo(actionsRef.start)
-                        top.linkTo(parent.top)
-                        bottom.linkTo(parent.bottom)
-                        width = Dimension.fillToConstraints
-                        height = Dimension.wrapContent
-                    },
-                horizontalAlignment = Alignment.Start,
+                    .weight(1f)
+                    .padding(start = 4.dp),
             ) {
                 Text(
                     nameWithMarks,
-                    style = MaterialTheme.typography.titleMedium,
-                    // 12-06 五稿：撤掉显式 Bold，改用 titleMedium 自带的 Medium(500)。
-                    // 三行并两行后卡片整体变轻，再叠 Bold 会把名字压成「一块黑」，与右侧小字失衡。
+                    // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
+                    // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
+                    // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
-                    textAlign = TextAlign.Start,
-                    // 省略号截断（原 Clip 硬裁）；右边界收到右侧动作列左侧，长标题不再穿到标签底下
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp)
                 )
 
-                // 信息行（12-06 五稿，用户令「三行并两行」）：原来 desc/params 各占一行、插件名单独挂在
-                // 卡片右下角，右侧又有标签+试听+⋮ 三层叠着，排布不和谐。现合并成一行：
-                //   采样率 · 音色ID… · 插件名
-                // 顺序依据（用户令）：采样率若显示要排在「一串数」之前，不夹在 ID 与插件名中间。
-                // 截断口径：只有音色 ID 允许被省略号吃掉（weight+ellipsis）；插件名 ≤6 字、
-                // 不参与收缩，任何宽度下都完整可见（曾被整行 ellipsis 一并吃掉，用户 12-06 指正）。
+                // 支持文字行：采样率 · 音色ID … 插件名（插件名不参与收缩，永远完整）
                 val infoLine = remember(params, desc) {
                     listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     HtmlText(
                         text = infoLine,
                         modifier = Modifier.weight(1f),
-                        // <small> 层标靠 RelativeSizeSpan 缩放，换算基准是 fontSize 参数；
-                        // 不传(默认 Unspecified)则相对缩放被静默丢弃、层标缩不了——必须显式传正文字号。
-                        fontSize = 13.sp,
+                        // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
+                        fontSize = 14.sp,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -263,13 +229,12 @@ internal fun Item(
                     }
 
                     Text(
-                        // 11-10 用户令：插件名遇符号即切（剪映_v12→剪映、讯飞（Pro）→讯飞），
-                        // 与角色列表/换声面板/日志统一走 limitByDisplayWidth，不再各自一套口径
+                        // 11-10 用户令：插件名遇符号即切，与角色/换声/日志统一走 limitByDisplayWidth。
+                        // 12-06 七稿：颜色由 pluginChipColor() 改 M3 的 onSurfaceVariant——
+                        // A 案要求支持文字统一色阶，插件名不再单独上色（原色是为日志牌对齐而定的）。
                         text = type.limitByDisplayWidth(),
                         style = MaterialTheme.typography.labelMedium,
-                        // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
-                        // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符
-                        color = pluginChipColor(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier.padding(start = 6.dp),
@@ -277,44 +242,26 @@ internal fun Item(
                 }
             }
 
-            val limitLen by remember { AppConfig.limitTagLength }
-            val limitedTagName = remember(tagName, limitLen) {
-                if (limitLen == 0) tagName else tagName.limitLength(limitLen)
-            }
-            // 右侧动作列（12-06 五稿）：标签在上、试听/⋮ 在下，整列垂直居中。
-            // 原来标签挂顶部、按钮列撑满整高、插件名再挂右下——三样东西在右边缘各占一层，
-            // 谁也没跟谁对齐，是「不和谐」的主要来源。标签仍在最右（用户要求：点它改分类方便）。
-            Column(
-                modifier = Modifier
-                    .constrainAs(actionsRef) {
-                        top.linkTo(parent.top)
-                        bottom.linkTo(parent.bottom)
-                        end.linkTo(parent.end)
-                        height = Dimension.wrapContent
-                    }
-                    .padding(end = 4.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                // 标签常驻锚点已并入本列：无标签时不渲染，标题的 end 仍收敛到 actionsRef.start
+            // 右侧 trailing：试听 🎧（或编辑✏，随倒置设置）→ 旁白 Chip → ⋮
+            // M3 触控 48dp，不再压到 40dp
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { if (swapButton) onAudition() else onEdit() }) {
+                    if (swapButton)
+                        Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
+                    else
+                        Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
+                }
+
+                val limitLen by remember { AppConfig.limitTagLength }
+                val limitedTagName = remember(tagName, limitLen) {
+                    if (limitLen == 0) tagName else tagName.limitLength(limitLen)
+                }
                 if (limitedTagName.isNotEmpty())
                     TagScreen(
                         Modifier.clickable { onSwitchTag() },
                         tag = limitedTagName,
                     )
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val swapButton = AppConfig.isSwapListenAndEditButton.value
-                    IconButton(
-                        // 与右侧 LongClickIconButton 的 40dp 视觉尺寸对齐（原一个 48 一个 40）
-                        modifier = Modifier.size(40.dp),
-                        onClick = { if (swapButton) onAudition() else onEdit() }
-                    ) {
-                        if (swapButton)
-                            Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
-                        else
-                            Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
-                    }
 
                 var showOptions by remember { mutableStateOf(false) }
                 LongClickIconButton(
@@ -414,7 +361,7 @@ internal fun Item(
                             }
                         )
                     }
-                }
+
                 }
             }
 
@@ -425,17 +372,22 @@ internal fun Item(
 
 @Composable
 private fun TagScreen(modifier: Modifier = Modifier, tag: String) {
-    // 11-10 六改（用户令「标签全部回 8dp 方框」）：原用 MaterialTheme.shapes.small，
-    // 聚合后是 AppShapes.sm = 6dp，与角色列表标签（AppShapes.md = 8dp）差 2dp——
-    // 两个页面同属"分类标签"却不同形状。现统一到 AppShapes.md。
-    // Medium 字重与旁边 Bold 的显示名拉开层级（口径不变）。
-    OutlinedCard(shape = AppShapes.md, modifier = modifier) {
+    // 12-06 七稿（A 案：完全 MD3）：由 OutlinedCard 改为 M3 Chip 度量——
+    // 高 32dp、圆角 8dp（shapes.small）、1dp outline 描边、labelLarge 14sp。
+    // 原来用 OutlinedCard 是「卡片当标签」，比官方 chip 高一圈、圆角也大。
+    OutlinedCard(
+        shape = MaterialTheme.shapes.small,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = Color.Transparent,
+        ),
+        modifier = modifier,
+    ) {
         Text(
             text = tag,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             overflow = TextOverflow.Clip,
             textAlign = TextAlign.Center,
             maxLines = 1,
