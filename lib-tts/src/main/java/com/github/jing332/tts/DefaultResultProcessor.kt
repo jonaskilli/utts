@@ -15,7 +15,7 @@ import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
 import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
 import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import com.github.jing332.common.audio.exo.SampleRateResampleProcessor
 import com.github.jing332.common.utils.rootCause
 import com.github.jing332.tts.error.StreamProcessorError
@@ -47,13 +47,34 @@ internal class DefaultResultProcessor(
 ) : IResultProcessor {
     companion object {
         val logger = KotlinLogging.logger("DefaultResultProcessor")
+
+        /**
+         * 12-06：等解码锁的超时（毫秒）。
+         *
+         * 取值依据：正常一段的解码+后处理实测 0.28–1.0 秒（19:03 那批 45 段中位 2.96 秒
+         * 是**整段含网络**的耗时，纯解码部分只占零头）。20 秒 = 正常值的 20 倍以上，
+         * 慢链路（大音频、低端机）也不会误判，而真挂死最多让用户多等这么久就跳出来。
+         */
+        private const val LOCK_WAIT_TIMEOUT_MS = 20_000L
     }
 
     private var _decoder: ExoAudioDecoder? = null
+
+    /**
+     * 12-06：存一份 Context，供锁看门狗自愈时**重建解码器**用。
+     *
+     * 为什么必须存：`init(context)` 只由 AbstractMixSynthesizer 在服务初始化流程里调
+     * **一次**（AbstractMixSynthesizer.kt:762），没有第二条重建路径。所以自愈时若只是
+     * `_decoder = null`，下一笔请求访问 [mDecoder] 会抛「decoder not init」——
+     * 那比原来的卡死更糟（卡死是安静，这个是每一笔都硬失败）。
+     * 保存 context 后可以在自愈当场把新解码器建好。
+     */
+    private var appContext: Context? = null
     private val mDecoder: ExoAudioDecoder
         get() = _decoder ?: throw IllegalStateException("decoder not init")
 
     override suspend fun init(context: Context) {
+        appContext = context
         _decoder = ExoAudioDecoder(context)
     }
 
@@ -145,10 +166,40 @@ internal class DefaultResultProcessor(
     // audio format detected 后 18 分钟零日志，两笔音频均已 SUCCESS 到手）。
     // 并发收益本就集中在网络下载阶段（83KB/s 主导），解码是 CPU 快路径，
     // 串行化只损失毫秒级重叠；此处加锁根除互踩，与回填按序消费天然兼容。
-    private val processMutex = Mutex()
+    //
+    // ===== 12-06：val → var（锁看门狗的自愈用，见 processStream 包装）=====
+    // 19:06:21 真机实锤：这把锁被**一笔挂死的解码**永久占住，此后 13 分钟本类
+    // 一行日志都没有——全池排队，换发音人也没用（锁是进程级单例，与配置无关）。
+    // 加锁只把「两笔互踩」换成了「一笔挂死、全体陪葬」，所以必须有出口：
+    // 等锁超时就换成一把新锁，让后续请求立刻能跑，不再无限排队。
+    @Volatile
+    private var processMutex = Mutex()
 
     /**
-     * @throw [CancellationException]
+     * 12-06：解码管线的**锁看门狗 + 自愈**（真机 19:06 那场卡死的正解）。
+     *
+     * ## 它防的是什么
+     * 19:06:21.050 起本类 13 分钟零日志：一笔解码进了 [processStreamLocked] 却永不返回，
+     * 把进程级单例锁 [processMutex] 永久占住，后面每一笔都堵在门外 ⇒ 音频合成完全停摆
+     * ⇒ U阅 每段等满 96 秒看门狗、重试 3 次仍失败 ⇒ 用户听到的是十几分钟静音，
+     * 且**换发音人也没用**（锁与配置无关）。加锁本身是对的（防两笔互踩），
+     * 缺的是「持锁方挂死时怎么逃生」。
+     *
+     * ## 逃生策略（三步，顺序不能换）
+     * 1. **等锁超时**（[LOCK_WAIT_TIMEOUT_MS]）——不陪挂死的锁无限等；
+     * 2. **换一把新锁**——把 `processMutex` 指向新实例。挂死那笔解的是**旧**锁，
+     *    与新的互不影响，于是后续请求立刻能跑，不再全体陪葬；
+     * 3. **换掉解码器实例**——用 [appContext] **当场新建一个** ExoAudioDecoder。
+     *    旧实例直接丢弃引用、**刻意不调 destroy**：它很可能正被挂死那笔用着，
+     *    跨线程 destroy 正在使用的 media3 解码器属于未定义行为，宁可泄漏一个实例，
+     *    也不要冒崩溃风险（这种病态事件本身极罕见）。
+     *    ⚠️ 这里**不能只置 null**：`init()` 只在服务初始化时调一次，没有第二条重建路径，
+     *    置 null 会让后续每一笔都抛「decoder not init」，比原来的卡死更糟
+     *    （12-06 自查发现并修正——初稿就是这么写的）。
+     *
+     * ## 本段怎么收场
+     * 超时这一段直接返回错误（不假装成功）。U阅 会重试，重试落在新锁 + 新解码器上，
+     * 通常一次就过。代价是**牺牲一段**（用户最多多等 20 秒），换整条链不再死。
      */
     @OptIn(UnstableApi::class)
     override suspend fun processStream(
@@ -157,7 +208,53 @@ internal class DefaultResultProcessor(
         targetSampleRate: Int,
         callback: PcmAudioDataListener,
         requestCostMs: Long,
-    ): Result<Unit, StreamProcessorError> = processMutex.withLock {
+    ): Result<Unit, StreamProcessorError> {
+        // 先抓住"这一次要用的那把锁"：下面若发生自愈换锁，unlock 必须开同一把
+        val lock = processMutex
+        val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
+        if (!acquired) {
+            logger.error {
+                "解码锁等待超时 ${LOCK_WAIT_TIMEOUT_MS}ms —— 判定持锁方挂死，执行自愈：" +
+                    "换新锁 + 丢弃解码器引用。本段放弃（req=${request.text.take(40)}）"
+            }
+            // 自愈：只在"当前锁还是我等的这把"时才换，避免并发超时时互相顶掉对方换好的新锁
+            if (processMutex === lock) processMutex = Mutex()
+            // 换一个新解码器（**不能只置 null**：init() 只在服务初始化时调一次，
+            // 没有第二条重建路径，置 null 会让后续每一笔都抛「decoder not init」）。
+            // 旧实例不 destroy，理由见 KDoc 第 3 步。
+            _decoder = appContext?.let { ctx ->
+                runCatching { ExoAudioDecoder(ctx) }
+                    .onFailure { logger.error(it) { "自愈重建解码器失败，本实例将不可用" } }
+                    .getOrNull()
+            }
+            return Err(
+                StreamProcessorError.HandleError(
+                    IllegalStateException("decode pipeline lock timeout (${LOCK_WAIT_TIMEOUT_MS}ms)")
+                )
+            )
+        }
+        try {
+            return processStreamLocked(ins, request, targetSampleRate, callback, requestCostMs)
+        } finally {
+            // 解的一定是上面锁住的那把：自愈换锁后 processMutex 已不是它，不能解新的
+            lock.unlock()
+        }
+    }
+
+    /**
+     * @throw [CancellationException]
+     *
+     * 12-06：原 [processStream] 的函数体整体搬到这里，只把 `processMutex.withLock { … }`
+     * 换成「由调用方持锁」——这样看门狗才有地方插，而函数体本身一字未改。
+     */
+    @OptIn(UnstableApi::class)
+    private suspend fun processStreamLocked(
+        ins: InputStream,
+        request: RequestPayload,
+        targetSampleRate: Int,
+        callback: PcmAudioDataListener,
+        requestCostMs: Long,
+    ): Result<Unit, StreamProcessorError> {
         val config = request.config
         logger.debug {
             "req=${request.text}, sampleRate=${config.audioFormat.sampleRate}, targetSampleRate=${targetSampleRate}"

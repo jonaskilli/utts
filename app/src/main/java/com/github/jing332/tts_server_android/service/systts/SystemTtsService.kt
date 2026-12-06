@@ -27,7 +27,7 @@ import androidx.core.app.ServiceCompat.stopForeground
 import androidx.core.content.ContextCompat
 import com.github.jing332.common.utils.StringUtils
 import com.github.jing332.common.utils.limitByDisplayWidth
-import com.github.jing332.common.utils.limitDisplayLength
+import com.github.jing332.common.utils.limitByNameWidth
 import com.github.jing332.common.utils.limitLength
 import com.github.jing332.common.utils.longToast
 import com.github.jing332.common.utils.registerGlobalReceiver
@@ -111,6 +111,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          * 服务端在合成被打断时下发这条子行，日志页据此画灰丸「已取消」。
          */
         internal const val CANCEL_CHILD_MARKER = "〖已取消〗"
+        /**
+         * 12-06：请求作用域 MDC 的**全部 7 个键**（与 logback pattern 的字段位一一对应）。
+         *
+         * 收在一处是为了让「压 MDC」和「摘 MDC」不可能再走岔——请求行的 finally 原先只摘
+         * 前 5 个，漏了 paraIndex/paraTotal，于是段号会**残留到下一条不相干的行**上
+         * （真机实锤：19:09:33 的超时行 configId/reqId 全空、段号却还是 47/69）。
+         * 漏摘比漏压更隐蔽：漏压只是该行少信息，漏摘是把上一笔的身份带给了下一行。
+         */
+        private val REQ_MDC_KEYS = listOf(
+            "configId", "roleName", "bookName", "chapterTitle",
+            "reqId", "paraIndex", "paraTotal",
+        )
+        /** 12-06：在途请求登记表上限。见 inflightReqs 注释（防引擎挂死时无限增长）。 */
+        private const val MAX_INFLIGHT_REQ = 32
         // 日志消息中次级信息(声音配置/语速音量/备用)的哨兵色；渲染时在 LogScreen 按主题重映射为次级色
         private const val META_INFO_COLOR = "#FF00FF"
         // 发音人信息专用哨兵色；渲染时在 LogScreen 按主题重映射为雾紫
@@ -436,10 +450,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     override fun onStop() {
-        if (synthesizerJob?.isActive == true) {
-            logCanceled()
-            synthesizerJob?.cancel()
-        }
+        // ===== 12-06：去掉 `if (synthesizerJob?.isActive == true)` 前置 =====
+        // 旧写法只在 job 还活着时才补「已取消」；job 已结束/已 cancel 时静默跳过，
+        // 于是那一刻仍在途的请求一条「已取消」都拿不到，日志页永远挂「请求中」。
+        // 判据改为「登记表里还有没有在途请求」——那才是真正决定该不该补的东西，
+        // 而且 logCanceled() 自己做幂等（取快照即清表），重入无副作用。
+        logCanceled()
+        // cancel 一个已结束的 job 是 no-op，不必再判断；判了反而会漏取消。
+        synthesizerJob?.cancel()
         synthesizerJob = null
         updateNotification(getString(R.string.systts_state_idle), "")
     }
@@ -448,11 +466,42 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private var synthesizerJob: Job? = null
     // 11-13：在途请求的实例 id（取消时用它把「已取消」标回对应请求行）。
     // 由 normalEvent 在请求行落盘时登记，合成结束时清空。
-    internal var currentReqId: String = ""
-    // 同上：取消子行要用**被打断那一笔**自己的书章。破窗点处 MDC 已被上一笔的
-    // finally 清空（见 normalEvent 的 finally），所以必须在这里另存一份。
-    private var currentReqBook: String = ""
-    private var currentReqChapter: String = ""
+    //
+    // ===== 12-06：单值 → 有界 Map（用户问「停止朗读后请求中会一直挂着吗」，实测会）=====
+    // 单值时每来一笔请求就覆盖上一笔：produceSegments(concurrency=3) 的并发批次里
+    // 只有**最后落盘那笔**被记住，其余在途请求拿不到「已取消」子行 ⇒ 日志页那几张卡
+    // 永远等不到结局 ⇒ 永久挂「请求中」。
+    // 键 = reqId，值 = (书, 章)：取消子行要用**那一笔自己的**书章——
+    // 破窗点处 MDC 已被上一笔的 finally 清空，现场取不到。
+    // 必须**有界**：成功/失败都会移除，但「引擎挂死、永远等不到结局」的那笔不会自己走
+    //（19:06 那场就是），不设上限就是随朗读时长无限增长。
+    //
+    // ⚠️ 12-06 自查补修（初稿漏了）：**必须加锁**。本表会被多个线程同时碰——
+    // 事件经 IEventDispatcher.dispatch 在**同步调用线程**上落盘（真机日志实锤：
+    // DefaultDispatcher-worker-1/4/5/6/7/8/9/11/13 都在打日志，即多 worker 并发），
+    // 而 logCanceled() 还会在 onStop（主线程）/破窗点（TTS 服务线程）调用。
+    // LinkedHashMap 非线程安全，并发 put/remove 会抛 ConcurrentModificationException，
+    // 甚至因扩容期并发导致结构损坏——初稿用裸 LinkedHashMap 是错的。
+    private val inflightLock = Any()
+    private val inflightReqs = LinkedHashMap<String, Pair<String, String>>()
+
+    /** 登记在途请求；重登记（同一 reqId 的重试/切备用）排到队尾，超限丢最旧的。 */
+    private fun trackInflight(reqId: String, book: String, chapter: String) {
+        if (reqId.isBlank()) return
+        synchronized(inflightLock) {
+            inflightReqs.remove(reqId)
+            inflightReqs[reqId] = book to chapter
+            while (inflightReqs.size > MAX_INFLIGHT_REQ) {
+                inflightReqs.remove(inflightReqs.keys.first())
+            }
+        }
+    }
+
+    /** 摘掉一笔已到终点的请求（成功/失败/超时/解码失败各处复用同一口径）。 */
+    private fun untrackInflight(reqId: String) {
+        if (reqId.isBlank()) return
+        synchronized(inflightLock) { inflightReqs.remove(reqId) }
+    }
     // 11-14：本笔请求的段落位置（onSynthesizeText 从 Bundle 读出）。
     // 传递路径：Bundle → 成员变量 → SystemParams 没有位置 → 由 synthesize 协程
     // 在发 NormalEvent.Request 前临时读走（见 mTtsManager.synthesize 包装处）。
@@ -551,9 +600,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 11-13：破窗掉的上一笔是「被新请求打断」，标「已取消」而不是失败——
         // 用户连点跳段时同一段会出现多条请求行，只有最后一条有结果，
         // 前几条此前是无结果的裸行，看着像卡了。标灰丸后一眼分清。
-        if (lastTtsCallback != null && synthesizerJob?.isActive == true) {
-            logCanceled()
-        }
+        //
+        // 12-06：这里不再单独调 logCanceled() ——紧跟着的 onStop() 会调，且 logCanceled()
+        // 自带幂等。同一件事（取消）只留**一个**呼叫点，两处并存迟早再走岔
+        //（本文件历史上「代次/时刻戳」「isSynthesizing/锁状态」两信号并存都出过恒真恒假）。
         onStop()
         lastTtsCallback?.runCatching { error(TextToSpeech.ERROR_SYNTHESIS); done() }
         lastTtsCallback = callback
@@ -910,6 +960,57 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     /**
+     * 12-06：给「请求作用域」的日志行压全套 MDC（configId/角色/书章/reqId/段号）。
+     *
+     * ## 为什么需要它（真机 19:07–19:11 场实锤）
+     * `logW/logE` 都是**裸 logger 调用**，MDC 只能由调用方自己压。请求行与
+     * RequestCountEnded 都压了，但**重试行与失败行（超时/源错误）没压**，于是落盘成：
+     * ```
+     * time | WARN |（configId空）|（角色空）| § | |（reqId空）| 48 | 69 | 开始第 1 次重试
+     * ```
+     * —— configId/角色/reqId 全空，只有段号有值（段号是请求行 finally 漏摘的**残留**，
+     * 见下方 REQ_MDC_KEYS 注释，那是另一个 bug，不是设计）。
+     *
+     * ## 它导致了什么
+     * LogScreen 把「重试」挂回失败卡的两处验明正身都要求
+     * `list[g.head].reqId.isNotEmpty() && list[g.head].reqId == e.reqId`。
+     * 失败行与重试行的 reqId 双空 ⇒ 校验恒不成立 ⇒ 每次重试都退化成
+     * `Item.Bare` 无主裸行。用户实拍：一屏七八行「重试」，既看不出属于哪一句，
+     * 也看不出和哪张失败卡是一家。
+     *
+     * 更糟的是 11-23 那次「超时行当卡头」的修复**依赖这套 MDC 存在**
+     * （注释原文「超时/源错误行走 logE，带了全套 MDC」）——MDC 实际没压，
+     * 那条修复在真机上是死代码，超时行仍被 `configId != 0L` 分支当成新请求开卡。
+     *
+     * 补上 MDC 后，11-23 与 11-22 两套机制自动生效，渲染层一行不用改。
+     */
+    private inline fun <T> withRequestMdc(request: RequestPayload?, block: () -> T): T {
+        val configId = (request?.config?.tag as? SystemTtsV2)?.id ?: 0L
+        try {
+            if (request != null) {
+                org.slf4j.MDC.put("configId", configId.toString())
+                if (request.roleName.isNotBlank())
+                    org.slf4j.MDC.put("roleName", request.roleName)
+                if (request.bookName.isNotBlank())
+                    org.slf4j.MDC.put("bookName", request.bookName)
+                if (request.chapterTitle.isNotBlank())
+                    org.slf4j.MDC.put("chapterTitle", request.chapterTitle)
+                // reqId 是「重试挂回失败卡」的唯一凭据，必须写
+                if (request.reqId.isNotBlank())
+                    org.slf4j.MDC.put("reqId", request.reqId)
+                if (request.paraIndex >= 0)
+                    org.slf4j.MDC.put("paraIndex", request.paraIndex.toString())
+                if (request.paraTotal > 0)
+                    org.slf4j.MDC.put("paraTotal", request.paraTotal.toString())
+            }
+            block()
+        } finally {
+            // 逐键摘，不用 clear（防误伤外层上下文），与请求行同一套口径
+            REQ_MDC_KEYS.forEach { org.slf4j.MDC.remove(it) }
+        }
+    }
+
+    /**
      * 11-13：给「在途请求」补一条「已取消」子行（灰丸档，用户选定）。
      *
      * 场景：用户连点跳段/停止时，上一笔合成被打断（破窗或 onStop），
@@ -917,25 +1018,33 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      * 无结果的裸行，用户看起来像"卡住了"。补这条子行后日志页把它画成灰丸
      * 「已取消」，与真失败（红丸）严格区分。
      *
-     * 只发一次：清空 currentReqId 防重复；无在途请求时静默跳过。
+     * ===== 12-06：一笔 → **全部在途**（用户实问「停止朗读后请求中会一直挂着吗」）=====
+     * 原先只给 `currentReqId` 那**一笔**补。并发批次（concurrency=3）里其余在途请求
+     * 一条「已取消」都拿不到 ⇒ 日志页那几张卡永远等不到结局 ⇒ 永久「请求中」。
+     * 现在遍历整张登记表，每笔各补一条（各用**自己**的书章）。
+     *
+     * 幂等：取快照后立刻整表清空，所以破窗点与 onStop 连续调用两次也只发一轮。
      */
     private fun logCanceled() {
-        val reqId = currentReqId
-        if (reqId.isEmpty()) return
-        // 先取值再清空（顺序写反过一次：清了再读，书章必为空）
-        val book = currentReqBook
-        val chapter = currentReqChapter
-        currentReqId = ""
-        currentReqBook = ""
-        currentReqChapter = ""
-        runCatching {
-            logS(
-                CANCEL_CHILD_MARKER,
-                indent = 1,
-                bookName = book,
-                chapterTitle = chapter,
-                reqId = reqId,
-            )
+        // 锁内只做「取快照 + 清表」；logS 要开文件写盘（I/O），一律放锁外，
+        // 避免持锁做 I/O 把其它线程的在途登记一起堵住。
+        // 顺序不能反：先取快照再清空（历史踩过：清了再读，书章必为空）。
+        val snapshot = synchronized(inflightLock) {
+            val s = inflightReqs.entries.map { it.key to it.value }
+            inflightReqs.clear()
+            s
+        }
+        if (snapshot.isEmpty()) return
+        snapshot.forEach { (reqId, bookChapter) ->
+            runCatching {
+                logS(
+                    CANCEL_CHILD_MARKER,
+                    indent = 1,
+                    bookName = bookChapter.first,
+                    chapterTitle = bookChapter.second,
+                    reqId = reqId,
+                )
+            }
         }
     }
 
@@ -1064,12 +1173,19 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 半角竖线会被排版引擎当成字母、与后面的省略号/逗号粘成不可断块，日志行
                 // 右侧还剩整字宽度就被提前折行（「台湾口/音|⋯，」实测差 5px 整块下移）；
                 // 全角｜自带断行机会，且只动显示文案，配置项名/标签匹配不受影响
-                // 上限跟设置页「限制显示名称长度」滑杆（10-06 用户拍板默认 20 字）；
-                // 0=不限制。截断走 limitDisplayLength（码点安全+竖线段回退+清尾），补「…」
+                // 上限跟设置页「限制显示名称长度」滑杆（**实际默认 15 字**，AppConfig.kt:79；
+                // 0=不限制）。别被旧注释带偏——10-06 最初定 20，当天二调改成 15，注释漏改过。
+                // 12-06：截断改走 limitByNameWidth —— 按**显示宽度**限宽（N 字 = 2N 宽，
+                // 英文/符号能多显示约一倍字母），且**只丢"显示不全"的段**：
+                // 半截竖线（｜女）、半截括号（(P）一律整段不要，放得下的完整段原样保留。
+                // 用户原话：「分隔号或者括号或分隔点后的内容显示不全就不要了，显示全的保留」
+                //「（pro）只显示（p 这肯定不允许」。旧口径走按码点截的 limitDisplayLength，
+                // 会把「苏苏老师-Pro+｜女｜成熟知性｜…」切成只剩「苏苏老师-Pro+｜女」这种
+                // 被切断的段，且中英一视同仁浪费宽度。
                 val tagName = config.speechInfo.tagName.trim().replace('|', '｜')
                 val dispFull = tag.displayName.replace('|', '｜')
                 val maxChars = AppConfig.limitNameLength.value
-                val disp = if (maxChars > 0) dispFull.limitDisplayLength(maxChars) else dispFull
+                val disp = if (maxChars > 0) dispFull.limitByNameWidth(maxChars) else dispFull
                 // 声音部分 = 标签名 [+ 逗号 + 显示名]；显示名以标签开头时不重复拼（防“男主1男主1”），
                 // 此时二者本为一体、也就无需分隔；与角色行 voiceTagText 同规则。
                 // ⚠️ 去重判断必须用**全量** dispFull：disp 已被切到 8 字，标签名本身超过 8 字时
@@ -1238,7 +1354,11 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 「只有时间戳、下面空白」的一行（10-11 用户实报）。
                     // 现口径：服务端保留原文供丸解析，**渲染层对重试行不画正文**
                     //（丸已表达同一信息，见 LogScreen 裸行分支），两处不重复、也不空行。
-                    logW("开始第 ${e.retries} 次重试")
+                    //
+                    // 12-06：必须压 MDC。裸 logW 会让这一行落成 configId/reqId 全空的无主行，
+                    // LogScreen「按 reqId 把重试挂回失败卡」的校验恒不成立 ⇒ 每条重试都是
+                    // 一屏里的一根独立裸行（用户实拍：七八行「重试」看不出属于哪句）。
+                    withRequestMdc(e.request) { logW("开始第 ${e.retries} 次重试") }
                 } else {
                     // "请求音频:"前缀走级别色(绿)普通, 正文 <b> 加粗, 次级信息哨兵色→石板灰；
                     // MDC 携带配置项 id + 实时角色名 供日志快捷面板定位（写完立即清理防串扰）
@@ -1271,11 +1391,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         if (e.request.paraTotal > 0)
                             org.slf4j.MDC.put("paraTotal", e.request.paraTotal.toString())
                         // 11-13：登记在途请求 id —— 被打断时（破窗/onStop）据此补「已取消」子行
-                        if (e.request.reqId.isNotBlank()) {
-                            currentReqId = e.request.reqId
-                            currentReqBook = logBook
-                            currentReqChapter = logChapter
-                        }
+                        // 12-06：改为登记到表里（并发批次的多笔都要留下，不再后一笔盖掉前一笔）
+                        trackInflight(e.request.reqId, logBook, logChapter)
                         logI("请求音频：" + e.request.text())
                         // 降级兜底提示：规则 JS 分析失败会把文本直接投给兜底标签，
                         // 请求行与正常请求无异、看不出是兜底。判定：括号4 本职是『』括号发音人，
@@ -1309,11 +1426,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             )
                         }
                     } finally {
-                        org.slf4j.MDC.remove("configId")
-                        org.slf4j.MDC.remove("roleName")
-                        org.slf4j.MDC.remove("bookName")
-                        org.slf4j.MDC.remove("chapterTitle")
-                        org.slf4j.MDC.remove("reqId")
+                        // 12-06：改为摘「全部 7 键」（原只摘 5 个，漏 paraIndex/paraTotal ⇒
+                        // 段号残留到下一条超时/重试行，制造「身份半真半假」的怪行）
+                        REQ_MDC_KEYS.forEach { org.slf4j.MDC.remove(it) }
                     }
                 }
 
@@ -1341,12 +1456,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     )
                     // 11-13：成功收尾即清在途标记，否则下一笔请求破窗时会把这条
                     // 已经成功的请求误标成「已取消」（灰丸错挂）
-                    if (e.request.reqId.isNotEmpty() && e.request.reqId == currentReqId) {
-                        currentReqId = ""
-                        currentReqBook = ""
-                        currentReqChapter = ""
-                    }
+                    // 12-06：表里按 reqId 精确删（原来比的是单值，并发时比不中就等于没清）
                 }
+                // 12-06：摘表移到 if 外面——零字节成功（size==0，插件返回空音频）也是
+                // “到达终点”，留在表里的话用户一停止就被标「已取消」、整张卡被丢弃。
+                // 请求到终点就该摘，与有没有音频无关。
+                untrackInflight(e.request.reqId)
             }
 
             is NormalEvent.HandleStream ->
@@ -1380,31 +1495,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 11-30 00:5x：带上下文落盘（书章/reqId/段号）——此前这条事件不带 request，
                 // 服务层走 logW 时 MDC 早已清空 ⇒ 落盘成 `| § |  |  |` 的无主裸行，
                 // 只能沉在页面底部（真机 23:17:2x 有 10 条这样的行）。
-                try {
-                    e.request?.let { req ->
-                        val configId = (req.config.tag as? SystemTtsV2)?.id ?: 0L
-                        org.slf4j.MDC.put("configId", configId.toString())
-                        if (req.roleName.isNotBlank()) org.slf4j.MDC.put("roleName", req.roleName)
-                        if (req.bookName.isNotBlank()) org.slf4j.MDC.put("bookName", req.bookName)
-                        if (req.chapterTitle.isNotBlank())
-                            org.slf4j.MDC.put("chapterTitle", req.chapterTitle)
-                        if (req.reqId.isNotBlank()) org.slf4j.MDC.put("reqId", req.reqId)
-                        if (req.paraIndex >= 0)
-                            org.slf4j.MDC.put("paraIndex", req.paraIndex.toString())
-                        if (req.paraTotal > 0)
-                            org.slf4j.MDC.put("paraTotal", req.paraTotal.toString())
-                    }
-                    logW(getString(R.string.reach_retry_limit))
-                } finally {
-                    // 与「请求音频」行同一套清理口径：逐键摘，不用 clear（防误伤别的上下文）
-                    org.slf4j.MDC.remove("configId")
-                    org.slf4j.MDC.remove("roleName")
-                    org.slf4j.MDC.remove("bookName")
-                    org.slf4j.MDC.remove("chapterTitle")
-                    org.slf4j.MDC.remove("reqId")
-                    org.slf4j.MDC.remove("paraIndex")
-                    org.slf4j.MDC.remove("paraTotal")
-                }
+                //
+                // 12-06：这段原本是手写的「压 7 键 / 摘 7 键」，与请求行那份各写一遍、
+                // 迟早再走岔（请求行那份已经漏摘了 paraIndex/paraTotal）。收进 withRequestMdc。
+                withRequestMdc(e.request) { logW(getString(R.string.reach_retry_limit)) }
             }
             is NormalEvent.BgmCurrentPlaying -> {
                 val name = e.source.path.split("/").lastOrNull() ?: e.source.path
@@ -1416,7 +1510,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun errorEvent(e: ErrorEvent) {
         when (e) {
             is ErrorEvent.TextProcessor -> handleTextProcessorError(e.error)
-            is ErrorEvent.Request -> {
+            is ErrorEvent.Request -> withRequestMdc(e.request) {
+                // 12-06：失败=本笔到达终点，从在途表摘掉。不摘的话，稍后用户一停，
+                // 它会拿到一条「已取消」子行，日志页把**整张失败卡连同超时原因一起丢弃**
+                //（11-13「不显示档」）——恰恰把最该留作证据的那条抹了。
+                // 重试/切备用会再发 NormalEvent.Request 重新登记，所以在途的那笔不受影响。
+                untrackInflight(e.request.reqId)
                 val msg = e.cause?.message ?: ""
                 if (msg.startsWith("功能标签(")) {
                     val tag = msg.substringAfter("功能标签(").substringBefore(")")
@@ -1442,9 +1541,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 超时行老版式对齐（10-11 用户令「超时行你也看看」）：超时=一种失败终点，
             // 与源错误同待遇拼请求全文（超时秒数+正文粗+发音人信息），渲染层归组后
             // 主体换成本条出「失败」胶囊——不再是 WARN 光秃秒数孤行，超时死哪段正文可见
-            is ErrorEvent.RequestTimeout -> logE(
-                "超时：${SysTtsConfig.requestTimeout / 1000}秒<br>" + e.request.text()
-            )
+            //
+            // 12-06：必须压 MDC。这行是失败链的**卡头**——它不带 reqId，后面那条
+            // 「开始第 N 次重试」就永远找不到自己家（两处都要求 reqId 相等且非空），
+            // 于是超时行被 configId 分支当成新请求开卡、重试行退化成裸行，
+            // 一条失败链在屏幕上碎成两三条互不相认的行。
+            is ErrorEvent.RequestTimeout -> withRequestMdc(e.request) {
+                // 12-06：同 ErrorEvent.Request ——超时是终点，摘出在途表，
+                // 免得用户停止时把这张失败卡当「已取消」整组丢掉。
+                untrackInflight(e.request.reqId)
+                logE("超时：${SysTtsConfig.requestTimeout / 1000}秒<br>" + e.request.text())
+            }
 
             ErrorEvent.ConfigEmpty -> {
                 logE(R.string.config_empty_error)
@@ -1460,6 +1567,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
             is ErrorEvent.DirectPlay -> logE(getString(R.string.systts_log_direct_play, e.cause))
             is ErrorEvent.ResultProcessor -> e.error.let { processor ->
+                // 12-06：解码/音频源失败也是终点，摘出在途表（理由同 ErrorEvent.Request）。
+                untrackInflight(e.request.reqId)
                 when (processor) {
                     is StreamProcessorError.AudioDecoding -> logE(
                         getString(

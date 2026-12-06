@@ -74,7 +74,7 @@ import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.common.utils.limitByDisplayWidth
 import com.github.jing332.tts_server_android.compose.TruncatedAnnotatedText
 import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
-import com.github.jing332.common.utils.limitDisplayLength
+import com.github.jing332.common.utils.limitByNameWidth
 import com.github.jing332.compose.widgets.AppSelectionDialog
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.SystemTtsV2
@@ -1056,12 +1056,14 @@ fun VoicePickerDialog(
                 val minUse = base.minOf { voiceUsage[it] ?: 0 }
                 return base.filter { (voiceUsage[it] ?: 0) == minUse }.randomOrNull()
             }
-            // 显示名限长（10-06 用户令）：吃设置页「限制显示名称长度」滑杆，0=不限；
+            // 显示名限长（12-06 改口径）：吃设置页「限制显示名称长度」滑杆，0=不限；
             // 候选行/顶部当前发音人/Toast 三处同一份，与主列表卡片、日志显示名全站一口径。
+            // 走 limitByNameWidth：按显示宽度限宽 + 只丢"显示不全"的段
+            //（半截竖线「｜女」、半截括号「(P」一律整段不要，用户令「这肯定不允许」）。
             // 只截显示、不动数据（真音已验 | MINI_MAX 这类后缀原样保留在库里）
             val displayNameLimit = AppConfig.limitNameLength.value
             fun limitName(name: String): String =
-                if (displayNameLimit == 0) name else name.limitDisplayLength(displayNameLimit)
+                if (displayNameLimit == 0) name else name.limitByNameWidth(displayNameLimit)
             // 随机结果落暂存 + 简洁提示（用户 10-06：点后再弹提示，不设常驻提示词）；
             // 换分类触发时范围空属正常（该分类只有当前这一个），静默不打扰
             fun applyRandomPick(pick: String?, silentIfEmpty: Boolean) {

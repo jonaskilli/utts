@@ -56,7 +56,7 @@ import androidx.compose.ui.unit.sp
 import androidx.constraintlayout.compose.ConstraintLayout
 import androidx.constraintlayout.compose.Dimension
 import com.github.jing332.common.utils.StringUtils.limitLength
-import com.github.jing332.common.utils.limitDisplayLength
+import com.github.jing332.common.utils.limitByNameWidth
 import com.github.jing332.common.utils.limitByDisplayWidth
 import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
 import com.github.jing332.compose.widgets.AppDropdownMenu

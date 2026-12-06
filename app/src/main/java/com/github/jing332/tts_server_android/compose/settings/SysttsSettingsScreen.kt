@@ -375,7 +375,9 @@ internal fun ColumnScope.SysttsSettingsScreen(
             subTitle = { Text(stringResource(id = R.string.limit_name_length_summary)) },
             value = limitNameLen.toFloat(),
             onValueChange = { limitNameLen = it.toInt() },
-            // 上限 30（10-06 用户令：「阳光甜妹」这类格外长的名字 20 不够挑）；默认仍 20
+            // 上限 30（10-06 用户令：「阳光甜妹」这类格外长的名字 20 不够挑）；
+            // 默认 **15**（10-06 当天二调：20 偏长、去省略号后 16 字宽度封顶。原注释写「默认仍 20」，
+            // 是二调漏改的残留，12-06 核对 AppConfig.kt:79 实际值后订正）
             valueRange = 0f..30f,
             // 整数吸附：拖动值按 1 吸附（顺手；原 it.toInt() 向下取整导致值与滑块错半格）
             step = 1f,

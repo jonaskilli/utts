@@ -320,6 +320,116 @@ fun String.limitByDisplayWidth(budget: Int = 8): String {
     return out.ifEmpty { substring(0, minOf(length, 1)) }
 }
 
+/** [limitByNameWidth] 认定的「段分隔符」：竖线（性别标注）与间隔点。 */
+private const val NAME_SEGMENT_SEPS = "｜|·・"
+
+/** [limitByNameWidth] 认定的成对括号：全角 + 半角。 */
+private val NAME_BRACKET_PAIRS = listOf('（' to '）', '(' to ')')
+
+/**
+ * 12-06：**显示名**（音色名）专用截断——按显示宽度限宽，只丢「显示不全」的段。
+ *
+ * ## 用户口径（12-06 两轮原话，改动前先看这两句）
+ * ①「假如字数15字，但是分隔号或者括号或分隔点后的内容显示不全就不要了，显示全的保留。你参考插件截断」
+ * ②「半截括号也不要，这个跟｜女青年只显示｜女一样，（pro）只显示（p 这肯定不允许」
+ *
+ * ## 为什么不直接用插件名的 [limitByDisplayWidth]
+ * 两者**不可互换**：
+ * - 插件名走「遇符号即切」，符号后一律不要。插件名短、符号多是版本号/备注
+ *   （`剪映_v12`、`讯飞（Pro）`），砍了不心疼。
+ * - 显示名不能这么砍：`清朗宇澄 男｜青年｜帅气`、`苏苏老师-Pro+｜女｜成熟知性` 里
+ *   竖线后是**有效信息**，一刀切会白丢；而 `聆小珊(新闻)` 的括号是名字本体。
+ *   所以这里换成「只看这一段完不完整」，而不是「见符号就砍」。
+ *
+ * ## 预算
+ * [charBudget] 按「字」给（默认 15，跟随设置「限制显示名称长度」滑杆，0=不限），
+ * 内部换算成显示宽度 = charBudget × 2（一个全角字 = 2 宽）。这样中文仍是 N 字、
+ * 英文/符号能多显示约一倍字母——正是用户要的「允许它有更多的字」。
+ *
+ * ## 三步（顺序不能换）
+ * ① 按显示宽度取候选；**放得下就原样返回**（完整括号、完整竖线段一律不动）。
+ * ② 竖线/间隔点：候选最后一段若在原文里还没到头（被切断），整段连同分隔号丢掉。
+ * ③ 括号：候选里出现**没闭合**的括号（被切断），从这个括号起整段丢掉。
+ * ④ 清末尾悬空符号；**不补省略号**（与插件名口径一致，10-06 定案）。
+ *
+ * ## 例子（预算 15 字 = 宽 30）
+ * ```
+ * 苏苏老师-Pro+｜女｜成熟知性｜解说/普通话/…  → 苏苏老师-Pro+｜女｜成熟知性
+ * 温柔桃子（经典版）｜女｜青年｜温柔            → 温柔桃子（经典版）｜女｜青年
+ * 清朗宇澄 男｜青年｜帅气                      → 原样（宽 23 放得下）
+ * 聆小珊(新闻)                                 → 原样（宽 12 放得下）
+ * 古风侠女-超拟人(Pro)  预算 9 字              → 古风侠女-超拟人（(Pro) 被切断，整段丢）
+ * 聆小珊(新闻)          预算 5 字              → 聆小珊（(新闻) 被切断，整段丢）
+ * ```
+ */
+fun String.limitByNameWidth(charBudget: Int = 15): String {
+    if (isEmpty() || charBudget <= 0) return this
+
+    fun widthOf(c: Char): Int {
+        val b = Character.UnicodeBlock.of(c)
+        val wide = b == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS ||
+                b == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A ||
+                b == Character.UnicodeBlock.CJK_SYMBOLS_AND_PUNCTUATION ||
+                b == Character.UnicodeBlock.HALFWIDTH_AND_FULLWIDTH_FORMS ||
+                b == Character.UnicodeBlock.HIRAGANA ||
+                b == Character.UnicodeBlock.KATAKANA ||
+                b == Character.UnicodeBlock.HANGUL_SYLLABLES
+        return if (wide) 2 else 1
+    }
+
+    // ① 按显示宽度取候选
+    val budget = charBudget * 2
+    var acc = 0
+    val sb = StringBuilder()
+    for (c in this) {
+        val w = widthOf(c)
+        if (acc + w > budget) break
+        sb.append(c); acc += w
+    }
+    var out = sb.toString()
+    // 放得下 → 原样返回。这一句是「显示全的保留」的全部实现，
+    // 少了它会把完整括号/完整竖线段也一起砍掉。
+    if (out.length >= length) return this
+
+    // ② 竖线/间隔点：被切断的那一段整段丢掉（反复直到最后一段是完整的）
+    fun segmentEnd(from: Int): Int {
+        for (i in from until length) if (this[i] in NAME_SEGMENT_SEPS) return i
+        return length
+    }
+    while (true) {
+        val p = out.indexOfLast { it in NAME_SEGMENT_SEPS }
+        if (p <= 0) break
+        val shown = out.substring(p + 1)
+        val whole = substring(p + 1, segmentEnd(p + 1))
+        if (whole.length == shown.length) break
+        out = out.substring(0, p)
+    }
+
+    // ③ 括号被切断 → 从该括号起整段丢掉（半截括号绝对不允许：`(Pro)` 不能显示成 `(P`）
+    for ((open, close) in NAME_BRACKET_PAIRS) {
+        val i = out.lastIndexOf(open)
+        if (i >= 0) {
+            val tail = out.substring(i)
+            if (tail.count { it == open } > tail.count { it == close }) out = out.substring(0, i)
+        }
+    }
+
+    // ④ 代理对守卫：`for (c in this)` 是按 16-bit Char 迭代的，截断点可能正好落在
+    // emoji 中间，留下一个孤立的高位代理 ⇒ 渲染成乱码方块。与 limitDisplayLength
+    // 的守卫同款（StringUtils.kt:250）。
+    // ⚠️ 同事的 limitByDisplayWidth 有同款缺陷，本次**没动它**——插件名极少带 emoji，
+    // 改它属于另一笔口径变更，等需要时再说。
+    while (out.isNotEmpty() && Character.isHighSurrogate(out.last())) {
+        out = out.dropLast(1)
+    }
+
+    // ⑤ 清末尾悬空符号
+    out = out.trimEnd(
+        ' ', '\u3000', '_', '-', '·', '|', '｜', '.', '。', ':', '：', ';', '；', '，', ',', '、'
+    )
+    return out.ifEmpty { substring(0, minOf(length, 1)) }
+}
+
 fun String.fromCookie(): Map<String, String> {
     val map = mutableMapOf<String, String>()
     val cookies = this.split(";")

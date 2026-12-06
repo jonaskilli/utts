@@ -75,7 +75,8 @@ object AppConfig {
     val limitTagLength by lazy { mutableDataSaverStateOf(dataSaverPref, "limitTagLength", 0) }
 
     // 显示名限长（10-06 用户二调：默认 15 字——20 偏长、去省略号后 16 字宽度封顶；
-    // 0=不限制仍可拉回，上限 30）。消费点统一走 StringUtils.limitDisplayLength
+    // 0=不限制仍可拉回，上限 30）。消费点统一走 StringUtils.limitByNameWidth
+    //（12-06 换口径：按显示宽度限宽 + 只丢"显示不全"的段，见该函数 KDoc）
     val limitNameLength by lazy { mutableDataSaverStateOf(dataSaverPref, "limitNameLength", 15) }
     val isSwapListenAndEditButton by lazy { mutableDataSaverStateOf(dataSaverPref, "isSwapListenAndEditButton", false) }
     // isAutoCheckUpdateEnabled 已删（10-05 用户令：应用内更新功能整体退役）
