@@ -206,12 +206,11 @@ internal fun Item(
                     .padding(start = 4.dp),
             ) {
                 // 第一行：名字 + 旁白标签（标签仍在最右，点它改分类方便）。
-                // 12-07 05:2x 用户实机反馈「三个点菜单跟插件名右边距不一致，要看那道线」：
-                // 实测全列表（顶栏、各分组行、卡片）的 ⋮ 圆点右缘都落在同一条竖线 x≈1154（约卡内右 20dp）。
-                // 标签框原来 end=4dp 贴在卡片右边（比 ⋮ 圆点靠右 ~15dp），插件名也偏右 → 右侧三条线。
-                // 现统一 end=20dp，把标签框收到 ⋮ 圆点那条竖线上，与插件名、⋮ 圆点同一条右缘。
+                // 12-07 05:4x 用户选「卡片右边距收到 ~12dp」：标签 / 插件名 / ⋮ 一起右移，卡内仍一条线。
+                // 上一步（收到 ⋮ 圆点线，卡内右 ~20dp）用户觉得右边距太大，这里再整体收到卡内右 ~12dp。
+                // ⚠️ 代价（用户已认可）：卡片三点会比分组行 / 顶栏三点那条竖线靠右约 10dp。
                 Row(
-                    modifier = Modifier.padding(end = 20.dp),
+                    modifier = Modifier.padding(end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -266,12 +265,11 @@ internal fun Item(
                     )
 
                     // 🎧 试听：视觉 24dp，48dp 触控区叠在行上、不撑行高。
-                    // 12-07 晚用户令「图标间距按以前」：改版前两个按钮各占 48dp 位、
-                    // 图标中心距 ≈48dp；这里给 🎧 补 end=24dp，使两图标中心距回到 48dp
-                    // （🎧 中心 = 卡右 - 36(⋮盒) - 24(补) - 12 = 右-72；⋮ 中心 = 右-24）。
+                    // 12-07 05:4x：⋮ 盒 end 12→2dp（圆点落到卡内右 ~12dp），🎧 同步右移 10dp（end 24→14dp），
+                    // 保持 🎧–⋮ 中心距仍 ≈48dp。
                     Box(
                         modifier = Modifier
-                            .padding(start = 4.dp, end = 24.dp)
+                            .padding(start = 4.dp, end = 14.dp)
                             .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -292,17 +290,16 @@ internal fun Item(
                         }
                     }
 
-                    // 第二行的 ⋮：与信息行同一行，右侧补 12dp 让图标中心对上分组行。
-                    // 12-07 用户实拍：「三个点菜单跟分组的没对齐」。核数：
-                    //  · 分组行 ⋮ = Box(48dp) + 行尾 end=8dp → 图标中心距屏 8+24 = **32dp**
-                    //  · 卡片 ⋮ 原 = Box(24dp)、贴卡右缘（卡外层 padding 8dp）→ 中心距屏 8+12 = **20dp**
-                    // 差 12dp。这里给盒子补 end=12dp：盒右缘退到距屏 20dp，图标中心落到 32dp，两处一条线。
+                    // 第二行的 ⋮：与信息行同一行。
+                    // 12-07 05:4x 用户选「卡片右边距 ~12dp」：⋮ 盒 end 12→2dp，圆点视觉右缘落到卡内距右 ~12dp，
+                    // 与标签、插件名同一条线。
+                    // ⚠️ 与分组行不一致是已知取舍（用户认可）：分组行/顶栏 ⋮ 是 48dp 按钮，圆点天生离右约 27dp 压不下去。
                     // （不把盒子改 48dp——那会把第二行撑到 48dp、卡片又变高，正是 12-07 避开的坑。）
                     // ⋮ 同 🎧：外层 24dp 参与布局，内层 48dp 负责点击/长按。
                     var showOptions by remember { mutableStateOf(false) }
                     Box(
                         modifier = Modifier
-                            .padding(end = 12.dp)
+                            .padding(end = 2.dp)
                             .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -446,8 +443,8 @@ internal fun Item(
                         color = pluginChipColor(),
                         maxLines = 1,
                         softWrap = false,
-                        // 与第一行标签、⋮ 圆点收同一条右线（实测 ⋮ 圆点右缘 x≈1154≈卡内右 20dp）：end 12→20dp。
-                        modifier = Modifier.padding(start = 6.dp, end = 20.dp),
+                        // 12-07 05:4x 与标签、⋮ 圆点一起收到卡内右 ~12dp：end 20→12dp（卡内仍一条线）。
+                        modifier = Modifier.padding(start = 6.dp, end = 12.dp),
                     )
                 }
             }                      // 文字 Column（三行）
