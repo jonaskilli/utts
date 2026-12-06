@@ -160,11 +160,14 @@ internal fun Item(
                     )
                 }
                 .defaultMinSize(minHeight = 72.dp)
-                // 12-07：左边 16dp 保持 M3 列表项内边距；右边收到 8dp——
-                // 用户要求卡内 ⋮ 与分组行右侧的 ⋮ 竖向对齐。分组那条 ⋮ 是 48dp Box + 行尾
-                // end=8dp，卡片外层另有 padding(horizontal=8)，故卡片内右边取 8dp 才让两处
-                // 图标中心落在同一条竖线上（原来 16dp 会偏左 8dp）。
-                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                // 12-07：右边 8dp——用户要求卡内 ⋮ 与分组行右侧的 ⋮ 竖向对齐。分组那条 ⋮ 是
+                // 48dp Box + 行尾 end=8dp，卡片外层另有 padding(horizontal=8)，故卡片内右边取
+                // 8dp 才让两处图标中心落在同一条竖线上（原来 16dp 会偏左 8dp）。
+                // 左边不额外内缩（start=0）：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，
+                // 框左右天然各留 15dp 内衬，这层内衬本身就是视觉留白。再叠 start=16dp
+                // 会让框距卡边变成 31dp（用户 12-07 实报「复选框左边距太靠右」）；
+                // 取 0 后框距卡边 15dp，与 M3 改版前一致。
+                .padding(end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
@@ -187,7 +190,9 @@ internal fun Item(
                 )
             }
 
-            // M3 列表项正文：标题(bodyLarge) + 支持文字(bodyMedium)，左 12dp 与 leading 的触控内衬对齐
+            // M3 列表项正文：标题(bodyLarge) + 支持文字(bodyMedium)。
+            // 左 4dp 是叠在 Checkbox 的 48dp 触控盒之后：框右缘在卡边 33dp（15dp 内衬 + 18dp 框），
+            // 正文起点 48+4=52dp，与框之间留 19dp，和 M3 列表项 leading→text 的观感一致。
             Column(
                 modifier = Modifier
                     .weight(1f)
