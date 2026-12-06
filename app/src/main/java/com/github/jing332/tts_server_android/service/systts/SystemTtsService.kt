@@ -986,7 +986,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      */
     private inline fun <T> withRequestMdc(request: RequestPayload?, block: () -> T): T {
         val configId = (request?.config?.tag as? SystemTtsV2)?.id ?: 0L
-        try {
+        // 12-06 编译实锤：这里**必须**先赋给变量再 return。
+        // 直接让 try/finally 当函数尾表达式时，inline + 泛型 T 下 Kotlin 报
+        // 「Missing return statement」（CI Compile Check 1011:5）。
+        val result: T = try {
             if (request != null) {
                 org.slf4j.MDC.put("configId", configId.toString())
                 if (request.roleName.isNotBlank())
@@ -1008,6 +1011,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 逐键摘，不用 clear（防误伤外层上下文），与请求行同一套口径
             REQ_MDC_KEYS.forEach { org.slf4j.MDC.remove(it) }
         }
+        return result
     }
 
     /**
