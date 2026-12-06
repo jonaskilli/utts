@@ -71,6 +71,17 @@ object ReadProgressReader {
          * 而「还能连着听多少」正是这一行要回答的核心问题。U阅 合成循环天然有全部信息。
          */
         val bufferedAheadSegs: Int = -1,
+        /**
+         * 12-06（修「n−1 / n−2 / n−3」）：`bufferedAheadSegs` 是**按哪个播放段号**算出来的。
+         *
+         * 这个数本质是「账本段 − 当前段」的差值，而写入方在 IO 线程上跑：等它算完写盘时，
+         * 播放往往又推进了 1~2 段，`segIndex` 已经是新值。旧实现只写差值不写段号，
+         * 渲染侧拿「新段号 + 按旧段号算的差值」画 ⇒ **多减了推进的那几段**，
+         * 表现为数字恒小 1（常见）、偶尔小 2 或小 3（并发落盘时）。
+         *
+         * -1 = 旧版 U阅 没写这个字段 ⇒ 退回旧行为（照用，不做校验），不比改前更差。
+         */
+        val bufferedAheadAtSeg: Int = -1,
     )
 
     private data class Cache(val mtime: Long, val size: Long, val snap: Snapshot)
@@ -157,6 +168,7 @@ object ReadProgressReader {
                 synthChapterTitle = obj.optString("synthChapterTitle"),
                 synthTotalSegs = obj.optInt("synthTotalSegs", 0),
                 bufferedAheadSegs = obj.optInt("bufferedAheadSegs", -1),
+                bufferedAheadAtSeg = obj.optInt("bufferedAheadAtSeg", -1),
             )
             cached = Cache(mtime, size, snap)
             snap
