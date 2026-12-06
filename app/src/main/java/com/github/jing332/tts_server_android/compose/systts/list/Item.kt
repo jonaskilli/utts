@@ -194,18 +194,16 @@ internal fun Item(
                 )
             }
 
-            // M3 列表项正文：标题(bodyLarge) + 支持文字(bodyMedium)。
-            // 左 4dp 是叠在 Checkbox 的 48dp 触控盒之后：框右缘在卡边 33dp（15dp 内衬 + 18dp 框），
+            // 正文三行（12-07 定稿「以前那种方式」）：名字 / 音色ID / 采样率；
+            // 右侧三层自上而下对齐：标签（名字行右）→ 🎧⋮（音色ID 行右）→ 插件名（采样率行右）。
+            // 左 4dp 叠在 Checkbox 的 48dp 触控盒之后：框右缘在卡边 33dp（15dp 内衬 + 18dp 框），
             // 正文起点 48+4=52dp，与框之间留 19dp，和 M3 列表项 leading→text 的观感一致。
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .padding(start = 4.dp),
             ) {
-                // 第一行（12-07 定稿）：名字 + 🎧 试听 + 旁白标签，三者同一行、垂直居中。
-                // 用户实机反馈：上一稿把 🎧/标签/⋮ 堆成右侧独立一列，卡片被撑到 118dp、
-                // 名字与 🎧 不对齐、⋮ 掉到最底。正确做法是让右侧件分别并入文字的两行，
-                // 对齐由行内布局自然成立，不再靠外部摆位。
+                // 第一行：名字 + 旁白标签（标签仍在最右，点它改分类方便）。
                 Row(
                     modifier = Modifier.padding(end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -223,21 +221,41 @@ internal fun Item(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        // 12-07 晚定论（用户选 A：「🎧+标签齐右」）：名字回 weight(1f) 填充，
-                        // 剩余空间归名字行，🎧 与标签自然被顶到右缘，与第二行「插件名 ⋮」齐右。
-                        // ⚠️ 中间是 fill=false 的弯路：fill=false 时剩余空间留在**行尾**，
-                        // 名字、🎧、标签全挤在左半边、右缘空一大截（用户实机截图指出）。
-                        // fill=false 只在「名字天然占满、不需要靠右」时才成立，这里不适用。
+                        // weight(1f)：名字占满剩余宽度，标签自然顶到右缘；名字过长则省略号截断。
+                        // ⚠️ 别改 fill=false——剩余空间会留在**行尾**，名字与标签挤在左半边、右缘空一截。
                         modifier = Modifier.weight(1f),
                     )
 
-                    // 🎧 试听：视觉只占 24dp（与名字同高），48dp 触控区叠在行上、不撑行高。
-                    // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp、两行合计 ~88dp，
-                    // 卡片比改版前高一倍（用户 12-07 实机反馈）。
-                    // 外层再补 start=4dp：名字长到吃满整行时（如「聆小琪-超拟人（Pro…」），
-                    // 省略号会直接顶到图标上，留 4dp 才不粘字（用户实机截图指出）。
-                    // ⚠️ 曾按「🎧 与标签距离太远」放宽到 28dp/CenterStart——该判断来自预览稿
-                    // 误判（用户核对装机图：两者本来就挨着），已回退 24dp/Center。
+                    val limitLen by remember { AppConfig.limitTagLength }
+                    val limitedTagName = remember(tagName, limitLen) {
+                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
+                    }
+                    if (limitedTagName.isNotEmpty())
+                        TagScreen(
+                            Modifier.clickable { onSwitchTag() },
+                            tag = limitedTagName,
+                        )
+                }
+
+                // 第二行（12-07 用户令「试听和三个点放第二行」）：音色ID + 🎧 试听 + ⋮。
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    HtmlText(
+                        text = desc,
+                        modifier = Modifier.weight(1f),
+                        // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
+                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
+                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
+                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
+                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    // 🎧 试听：视觉 24dp，48dp 触控区叠在行上、不撑行高。
                     Box(
                         modifier = Modifier
                             .padding(start = 4.dp)
@@ -256,69 +274,10 @@ internal fun Item(
                                     id = if (swapButton) R.string.audition else R.string.edit_desc,
                                     name
                                 ),
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(24.dp),
                             )
                         }
                     }
-
-                    val limitLen by remember { AppConfig.limitTagLength }
-                    val limitedTagName = remember(tagName, limitLen) {
-                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
-                    }
-                    if (limitedTagName.isNotEmpty())
-                        TagScreen(
-                            Modifier.clickable { onSwitchTag() },
-                            tag = limitedTagName,
-                        )
-                }
-
-                // 支持文字行：采样率 · 音色ID … 插件名（插件名不参与收缩，永远完整）
-                val infoLine = remember(params, desc) {
-                    listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    HtmlText(
-                        text = infoLine,
-                        modifier = Modifier.weight(1f),
-                        // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
-                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
-                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
-                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
-                        fontSize = 13.sp,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    if (standby) {
-                        Text(
-                            modifier = Modifier.padding(start = 6.dp),
-                            text = stringResource(id = R.string.systts_standby),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                        )
-                    }
-
-                    Text(
-                        // 11-10 用户令：插件名遇符号即切，与角色/换声/日志统一走 limitByDisplayWidth。
-                        // 12-06 七稿：颜色由 pluginChipColor() 改 M3 的 onSurfaceVariant——
-                        // A 案要求支持文字统一色阶，插件名不再单独上色（原色是为日志牌对齐而定的）。
-                        // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
-                        // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符。
-                        // 12-07 回改版前口径：之前按「完全 MD3」统一成 onSurfaceVariant，
-                        // 丢了来源标识的配色——用户实机反馈字号/配色都偏大偏重。
-                        text = type.limitByDisplayWidth(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = pluginChipColor(),
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
 
                     // 第二行的 ⋮：与信息行同一行，右侧补 12dp 让图标中心对上分组行。
                     // 12-07 用户实拍：「三个点菜单跟分组的没对齐」。核数：
@@ -443,8 +402,41 @@ internal fun Item(
                     }              // LongClickIconButton
                 }                  // 内层 Box（48dp 触控）
             }                      // 外层 Box（24dp 布局位）
-                }                  // 第二行 Row（信息 + 插件名 + ⋮）
-            }                      // 文字 Column（两行）
+                }                  // 第二行 Row（音色ID + 🎧 + ⋮）
+
+                // 第三行（12-07 用户令「采样率改回来」）：采样率 / PCM N Hz + 待机 + 插件名。
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    HtmlText(
+                        text = params,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onBackground
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (standby) {
+                        Text(
+                            modifier = Modifier.padding(start = 6.dp),
+                            text = stringResource(id = R.string.systts_standby),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+
+                    Text(
+                        text = type.limitByDisplayWidth(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = pluginChipColor(),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(start = 6.dp, end = 12.dp),
+                    )
+                }
+            }                      // 文字 Column（三行）
 
 
         }
