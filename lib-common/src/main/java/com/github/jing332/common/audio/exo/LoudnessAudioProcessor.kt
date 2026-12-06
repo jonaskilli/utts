@@ -18,7 +18,7 @@ import kotlin.math.tanh
  * 设计参考 legado 的 ReadAloudLoudnessAudioProcessor。
  *
  * 特性：
- * - 增益范围 0.35x ~ 3.0x（-9.1 dB ~ +9.54 dB，与 SpeakerLoudnessManager.MAX_GAIN_DB 同源）
+ * - 增益范围 1/3 ~ 3.0x（±9.54 dB，与 SpeakerLoudnessManager.MAX_GAIN_DB 同源）
  * - 1600 样本线性插值平滑过渡，避免切换发音人时爆音
  * - tanh 软限幅，增益放大后防止硬削波失真
  */
@@ -121,9 +121,13 @@ class LoudnessAudioProcessor : BaseAudioProcessor() {
          * 一稿的真实缺陷：上层允许 +10 dB（3.16 倍），这里只给 2.4 倍（+7.6 dB），
          * 用户调 3 倍实际只得到 2.4 倍，且不报错不提示——「调完都不够」的主因就是它。
          *
+         * 下限与上限严格对称：1/3 倍 = -9.54 dB，对应上层允许的 -9.54 dB。
+         * 旧值 0.35f（-9.1 dB）比上层窄 0.44 dB，属「调了被静默砍掉」的同类隐患，
+         * 当前数据无一个音色需要 >9.1 dB 衰减所以从未显现；此处统一到 1/3。
+         *
          * 安全依据见上层注释（实测 3 倍时峰值 63%、硬削波 0%）。
          */
-        private const val MIN_GAIN = 0.35f
+        private const val MIN_GAIN = 0.33333334f
         private const val MAX_GAIN = 3.0f
         private const val RAMP_SAMPLES = 1_600
         private const val SOFT_LIMIT_THRESHOLD = 0.92f
