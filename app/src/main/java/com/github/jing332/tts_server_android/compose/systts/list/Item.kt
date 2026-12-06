@@ -3,7 +3,6 @@ package com.github.jing332.tts_server_android.compose.systts.list
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
@@ -25,7 +24,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
@@ -161,7 +159,9 @@ internal fun Item(
                         CustomAccessibilityAction(context.getString(R.string.export_config)) { onExport(); true }
                     )
                 }
-                .defaultMinSize(minHeight = 72.dp)
+                // 12-07：行高不再用 defaultMinSize(72) 下限——卡片高度现在完全由两行内容决定
+                // （第一行 24dp + 第二行 20dp + 上下 8dp ≈ 60dp）。M3 两行列表项的 72dp 是
+                // 给「文字两行」的默认高度，不含这两个 48dp 触控按钮；这里按实际内容算。
                 // 12-07 边距口径（三处都按「与改版前/分组行一致」核过，勿再各拍一个数）：
                 // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留
                 //   15dp 内衬，这层内衬本身即视觉留白。再叠 start=16 会让框距卡边变 31dp
