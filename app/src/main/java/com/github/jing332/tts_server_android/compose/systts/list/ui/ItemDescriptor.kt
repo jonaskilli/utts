@@ -5,24 +5,23 @@ import com.github.jing332.database.entities.systts.BasicAudioFormat
 import com.github.jing332.tts_server_android.R
 
 /**
- * 卡片第三行的格式串：
- *  · 裸 PCM（无需解码）且采样率>0 →「PCM N Hz」——无音频头时配置的采样率就是事实，必须显示；
- *  · 带音频头（MP3/WAV/Opus 等）→「采样率自动识别」。
+ * 卡片信息行里采样率部分的取值（12-06 五稿，用户令「标签在右、三行并两行」）：
+ *  · 裸 PCM（无需解码）且采样率>0 →「PCM N Hz」——无音频头时配置的采样率就是事实，必须显示，
+ *    位置在信息行**最前**（采样率 · 音色ID · 插件名），不夹在 ID 与插件名之间；
+ *  · 带音频头（MP3/WAV/Opus 等）→ 空串，信息行里整段不出现。
  *
- * ⚠️ 12-06 三稿（用户令「恢复老方式，把采样率自动识别这行字放上去就行」）：
- * 二稿曾把带音频头时的这句删成空串（理由：每张卡都一样、零信息，也省一行高度）。
- * 实机结果相反——卡片从三行缩成两行后，高度改由右侧按钮列撑住，文字全挤在顶部、
- * 底部空出一块，排布反而更乱。恢复该行后卡片回到三行自然高度，与原排版一致。
+ * 沿革：二稿把「采样率自动识别」删成空串→卡片缩成两行后右侧按钮撑高、文字挤顶（用户实报）；
+ * 三稿（eb3a8f07）恢复该行→用户认为三行排布不和谐，要求「三行并两行、采样率可视情况删除」。
+ * 五稿：不再单独成行，改为并入信息行；自动识别的卡（含多数来源）不显示这段。
  *
- * 注：这句不显示具体数值，因为真实采样率只在解码时从音频头解析
- * （DefaultResultProcessor 的 audio format detected），并不写回配置；
- * 且多采样率音源（本地音效等）逐文件不同，写死一个数反而是假信息。
+ * 注：真实采样率只在解码时从音频头解析（DefaultResultProcessor 的 audio format detected），
+ * 并不写回配置；多采样率音源逐文件不同，写死一个数反而是假信息——所以只有裸 PCM 才显示。
  */
 internal fun formatString(context: Context, format: BasicAudioFormat): String {
     return if (!format.isNeedDecode && format.sampleRate > 0)
         context.getString(R.string.systts_pcm_format, format.sampleRate)
     else
-        context.getString(R.string.systts_auto_detect_audio_format)
+        ""
 }
 
 abstract class ItemDescriptor {

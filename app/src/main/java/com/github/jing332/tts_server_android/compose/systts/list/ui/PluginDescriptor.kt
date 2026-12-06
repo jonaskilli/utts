@@ -39,11 +39,9 @@ class PluginDescriptor(
 
     override val name: String = systemTts.displayName
 
-    // 卡片行2：voice id（限一行，超20字符截断防换行，用户定稿）；行3=参数行（bodyMedium 同字号）。
-    // 参数行规律（用户 09-10 二稿 B 案）：与音频参数弹窗/日志快捷面板/编辑页内嵌终值行
-    // **完全统一**——「最终：」前缀 + 全角逗号分隔 + 不加粗 + 按实际精度（1.00→1.0、0.97→0.97）；
-    // 三维始终全显，无「无设置」占位行，层标后缀彻底消失。
-    // 终值=配置×插件×全局（pluginHandles 路由只在弹窗 applyDim 生效，卡片只展示已知层）。
+    // 卡片信息行（12-06 五稿）：desc 与 bottom 不再各占一行，由 Item 合成一行
+    // 「采样率 · voice id … 插件名」。desc 只负责 voice id（限 20 字符，用户定稿）；
+    // bottom 只负责采样率段（裸 PCM 才有值，带音频头返回空串）。
     override val desc: String
         get() {
             // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积。

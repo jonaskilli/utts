@@ -3,12 +3,13 @@ package com.github.jing332.tts_server_android.compose.systts.list
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
@@ -109,10 +110,12 @@ internal fun Item(
     val context = LocalContext.current
 
     val limitNameLen by remember { AppConfig.limitNameLength }
-    // 统一截断（10-06）：码点安全+竖线段回退，与日志/弹窗一口径；
+    // 统一截断（12-06 改口径）：走 limitByNameWidth —— 按显示宽度限宽 + 只丢"显示不全"的段
+    //（半截竖线「｜女」、半截括号「(P」一律整段不要），与日志/弹窗全站一口径。
+    // 旧实现走按码点截的 limitDisplayLength：中英一视同仁浪费宽度，且会留半截段。
     // 标记 emoji 拼在截断后名字后（同槽一起限长的口径见下 nameWithMarks）
     val limitedName = remember(name, limitNameLen) {
-        if (limitNameLen == 0) name else name.limitDisplayLength(limitNameLen)
+        if (limitNameLen == 0) name else name.limitByNameWidth(limitNameLen)
     }
     // 点亮的标记 emoji 拼在名字后（未点亮不占位；顺序固定 喜欢→路人→坏人，见 VoiceMarksFile.MARK_ITEMS）。
     // 名字超长被省略号吃掉时标记可能一并裁掉——与日志面板同取舍：名字优先，不额外占一行
@@ -158,18 +161,15 @@ internal fun Item(
         ) {
             val (
                 checkRef,
-                nameRef,
-                contentRef,
-                targetRef,
-                typeRef,
-                buttonsRef,
+                textBlockRef,
+                actionsRef,
             ) = createRefs()
             Row(
                 Modifier
                     .constrainAs(checkRef) {
                         start.linkTo(parent.start)
-                        top.linkTo(nameRef.top)
-                        bottom.linkTo(contentRef.bottom)
+                        top.linkTo(parent.top)
+                        bottom.linkTo(parent.bottom)
 
                         height = Dimension.fillToConstraints
                     }
@@ -194,57 +194,85 @@ internal fun Item(
                     onCheckedChange = onEnabledChange,
                 )
             }
-            Text(
-                nameWithMarks,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                textAlign = TextAlign.Start,
-                // 省略号截断（原 Clip 硬裁）；右边界收到标签左侧，长标题不再穿到标签底下
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .constrainAs(nameRef) {
-                        start.linkTo(checkRef.end)
-                        end.linkTo(targetRef.start)
-                        top.linkTo(parent.top)
-                        width = Dimension.fillToConstraints
-                    }
-                    .padding(bottom = 4.dp)
-            )
-
+            // 左侧文字块（12-06 五稿）：名字 + 信息行并成一列，整块相对卡片垂直居中。
+            // 只让文字按自身高度排、右侧动作列撑高的话，就会出现「字挤在顶上、底下空一块」——
+            // 三稿 eb3a8f07 记过同一个坑；这里是它的一般解：文字块与右侧列都 wrapContent、
+            // 各自居中，卡片高度取两者较大者。
             Column(
-                Modifier
-                    .constrainAs(contentRef) {
+                modifier = Modifier
+                    .constrainAs(textBlockRef) {
                         start.linkTo(checkRef.end)
-                        top.linkTo(nameRef.bottom)
+                        end.linkTo(actionsRef.start)
+                        top.linkTo(parent.top)
                         bottom.linkTo(parent.bottom)
-                    }
-                    .fillMaxWidth(),
-                horizontalAlignment = Alignment.Start
+                        width = Dimension.fillToConstraints
+                        height = Dimension.wrapContent
+                    },
+                horizontalAlignment = Alignment.Start,
             ) {
-                HtmlText(
-                    text = desc,
-                    // <small> 层标靠 RelativeSizeSpan 缩放，换算基准是 fontSize 参数；
-                    // 不传(默认 Unspecified)则相对缩放被静默丢弃、层标缩不了——必须显式传正文字号。
-                    // 特例许可（用户 2026-09-11 终裁）：回原版 13sp，与参数行 bodySmall 12sp 拉开一档
-                    fontSize = 13.sp,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    ),
+                Text(
+                    nameWithMarks,
+                    style = MaterialTheme.typography.titleMedium,
+                    // 12-06 五稿：撤掉显式 Bold，改用 titleMedium 自带的 Medium(500)。
+                    // 三行并两行后卡片整体变轻，再叠 Bold 会把名字压成「一块黑」，与右侧小字失衡。
+                    maxLines = 1,
+                    textAlign = TextAlign.Start,
+                    // 省略号截断（原 Clip 硬裁）；右边界收到右侧动作列左侧，长标题不再穿到标签底下
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp)
                 )
 
-                // 参数行（12-06 二稿）：formatString 在「带音频头」时返回空串，
-                // 这种零信息文案不再占一行高度；只有裸 PCM 的「PCM N Hz」才渲染。
-                if (params.isNotEmpty()) {
+                // 信息行（12-06 五稿，用户令「三行并两行」）：原来 desc/params 各占一行、插件名单独挂在
+                // 卡片右下角，右侧又有标签+试听+⋮ 三层叠着，排布不和谐。现合并成一行：
+                //   采样率 · 音色ID… · 插件名
+                // 顺序依据（用户令）：采样率若显示要排在「一串数」之前，不夹在 ID 与插件名中间。
+                // 截断口径：只有音色 ID 允许被省略号吃掉（weight+ellipsis）；插件名 ≤6 字、
+                // 不参与收缩，任何宽度下都完整可见（曾被整行 ellipsis 一并吃掉，用户 12-06 指正）。
+                val infoLine = remember(params, desc) {
+                    listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     HtmlText(
-                        text = params,
-                        // 11-10 十一改（用户令「就参照以前 hunyuan 分支的来改」）：
-                        // onSurfaceVariant → onBackground，与上方 desc 同级。
-                        // 混元分支的 desc 与 params 都是 onBackground——两者同属「卡的正文信息」，
-                        // 不该分两档灰。此前 params 被压成 onSurfaceVariant（中灰），
-                        // 造成同一张卡里正文两种深浅。
-                        style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onBackground),
+                        text = infoLine,
+                        modifier = Modifier.weight(1f),
+                        // <small> 层标靠 RelativeSizeSpan 缩放，换算基准是 fontSize 参数；
+                        // 不传(默认 Unspecified)则相对缩放被静默丢弃、层标缩不了——必须显式传正文字号。
+                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (standby) {
+                        Text(
+                            modifier = Modifier.padding(start = 6.dp),
+                            text = stringResource(id = R.string.systts_standby),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+
+                    Text(
+                        // 11-10 用户令：插件名遇符号即切（剪映_v12→剪映、讯飞（Pro）→讯飞），
+                        // 与角色列表/换声面板/日志统一走 limitByDisplayWidth，不再各自一套口径
+                        text = type.limitByDisplayWidth(),
+                        style = MaterialTheme.typography.labelMedium,
+                        // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
+                        // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符
+                        color = pluginChipColor(),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(start = 6.dp),
                     )
                 }
             }
@@ -253,37 +281,40 @@ internal fun Item(
             val limitedTagName = remember(tagName, limitLen) {
                 if (limitLen == 0) tagName else tagName.limitLength(limitLen)
             }
-            // 标签锚点常驻（无标签时 Box 为 0 宽），保证标题 end.linkTo(targetRef.start) 约束稳定
-            Box(
-                Modifier
-                    .constrainAs(targetRef) {
-                        top.linkTo(nameRef.top)
+            // 右侧动作列（12-06 五稿）：标签在上、试听/⋮ 在下，整列垂直居中。
+            // 原来标签挂顶部、按钮列撑满整高、插件名再挂右下——三样东西在右边缘各占一层，
+            // 谁也没跟谁对齐，是「不和谐」的主要来源。标签仍在最右（用户要求：点它改分类方便）。
+            Column(
+                modifier = Modifier
+                    .constrainAs(actionsRef) {
+                        top.linkTo(parent.top)
+                        bottom.linkTo(parent.bottom)
                         end.linkTo(parent.end)
+                        height = Dimension.wrapContent
                     }
-                    .padding(end = 4.dp)
+                    .padding(end = 4.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.Center,
             ) {
+                // 标签常驻锚点已并入本列：无标签时不渲染，标题的 end 仍收敛到 actionsRef.start
                 if (limitedTagName.isNotEmpty())
                     TagScreen(
                         Modifier.clickable { onSwitchTag() },
                         tag = limitedTagName,
                     )
-            }
 
-            Row(modifier = Modifier.constrainAs(buttonsRef) {
-                top.linkTo(parent.top)
-                bottom.linkTo(parent.bottom)
-                end.linkTo(parent.end)
-            }) {
-                val swapButton = AppConfig.isSwapListenAndEditButton.value
-                IconButton(
-                    modifier = Modifier,
-                    onClick = { if (swapButton) onAudition() else onEdit() }
-                ) {
-                    if (swapButton)
-                        Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
-                    else
-                        Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
-                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val swapButton = AppConfig.isSwapListenAndEditButton.value
+                    IconButton(
+                        // 与右侧 LongClickIconButton 的 40dp 视觉尺寸对齐（原一个 48 一个 40）
+                        modifier = Modifier.size(40.dp),
+                        onClick = { if (swapButton) onAudition() else onEdit() }
+                    ) {
+                        if (swapButton)
+                            Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
+                        else
+                            Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
+                    }
 
                 var showOptions by remember { mutableStateOf(false) }
                 LongClickIconButton(
@@ -384,41 +415,7 @@ internal fun Item(
                         )
                     }
                 }
-            }
-
-            Row(
-                modifier = Modifier
-                    .constrainAs(typeRef) {
-                        end.linkTo(parent.end)
-//                        top.linkTo(buttonsRef.bottom)
-                        bottom.linkTo(parent.bottom)
-                    }
-                    .padding(end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (standby) {
-                    Text(
-                        modifier = Modifier.padding(end = 4.dp),
-                        text = stringResource(id = R.string.systts_standby),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        fontWeight = FontWeight.Bold,
-                    )
                 }
-
-                Text(
-                    // 11-10 用户令：插件名遇符号即切（剪映_v12→剪映、讯飞（Pro）→讯飞），
-                    // 与角色列表/换声面板/日志统一走 limitByDisplayWidth，不再各自一套口径
-                    text = type.limitByDisplayWidth(),
-                    style = MaterialTheme.typography.labelMedium,
-                    // 11-10 用户令「参考日志里插件名的颜色」：改用日志插件牌的固定灰青，
-                    // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符
-                    color = pluginChipColor(),
-                    // 右侧留 8dp 空隙避免与左侧采样率标签贴死
-                    maxLines = 1,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.padding(end = 8.dp),
-                )
             }
 
         }
