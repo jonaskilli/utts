@@ -160,7 +160,11 @@ internal fun Item(
                     )
                 }
                 .defaultMinSize(minHeight = 72.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                // 12-07：左边 16dp 保持 M3 列表项内边距；右边收到 8dp——
+                // 用户要求卡内 ⋮ 与分组行右侧的 ⋮ 竖向对齐。分组那条 ⋮ 是 48dp Box + 行尾
+                // end=8dp，卡片外层另有 padding(horizontal=8)，故卡片内右边取 8dp 才让两处
+                // 图标中心落在同一条竖线上（原来 16dp 会偏左 8dp）。
+                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
@@ -242,126 +246,130 @@ internal fun Item(
                 }
             }
 
-            // 右侧 trailing：试听 🎧（或编辑✏，随倒置设置）→ 旁白 Chip → ⋮
-            // M3 触控 48dp，不再压到 40dp
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { if (swapButton) onAudition() else onEdit() }) {
-                    if (swapButton)
-                        Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
-                    else
-                        Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
-                }
-
-                val limitLen by remember { AppConfig.limitTagLength }
-                val limitedTagName = remember(tagName, limitLen) {
-                    if (limitLen == 0) tagName else tagName.limitLength(limitLen)
-                }
-                if (limitedTagName.isNotEmpty())
-                    TagScreen(
-                        Modifier.clickable { onSwitchTag() },
-                        tag = limitedTagName,
-                    )
-
-
-                var showOptions by remember { mutableStateOf(false) }
-                LongClickIconButton(
-                    onClick = { showOptions = true },
-                    onLongClick = { if (swapButton) onEdit() else onAudition() },
-                    onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
-                ) {
-                    Icon(
-                        Icons.Default.MoreVert,
-                        stringResource(id = R.string.more_options_desc, name)
-                    )
-
-                    AppDropdownMenu(
-                        expanded = showOptions,
-                        onDismissRequest = { showOptions = false }) {
-
-                        DropdownMenuItem(
-                            text = { Text(stringResource(id = if (swapButton) R.string.edit else R.string.audition)) },
-                            onClick = {
-                                showOptions = false
-                                if (swapButton)
-                                    onEdit()
-                                else
-                                    onAudition()
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    if (swapButton) Icons.Default.Edit else Icons.Default.Headphones,
-                                    null
-                                )
-                            }
-                        )
-
-                        DropdownMenuItem(
-                            text = { Text(stringResource(id = R.string.copy)) },
-                            onClick = {
-                                showOptions = false
-                                onCopy()
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Default.CopyAll, stringResource(R.string.copy))
-                            }
-                        )
-                        // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
-                        // 卡片⋮里的「音频参数」入口已移除。语速/音量改由设置页的
-                        // 「语速均衡 + 语速调节」「响度均衡 + 音量调节」接管，音高不再暴露。
-                        // 保留 showAudioParamsEntry 形参与 onAudioParams 回调（调用方仍传），
-                        // 但本处不再渲染任何 UI —— 彻底不响应。
-                        DropdownMenuItem(
-                            // 「其他分组」统称：选择器支持 同组换子分组/跨大分组/新建/回根目录，
-                            // 原名「移动到子分组」漏了跨大分组与根目录（用户 09-12 拍板改名）
-                            text = { Text("移动到其他分组") },
-                            onClick = {
-                                showOptions = false
-                                onMoveToSubGroup()
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Default.AccountTree, null)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(id = R.string.export_config)) },
-                            onClick = {
-                                showOptions = false
-                                onExport()
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Default.Output, stringResource(R.string.export_config))
-                            }
-                        )
-                        // 发音人标记（10-06 用户令：卡片⋮也可打标记，与换声弹窗行内 ⋮ 同源同款）：
-                        // 多选 toggle、点一次切一次菜单不关（可连点几个），点亮态即时反映到名字后 emoji
-                        VoiceMarksFile.MARK_ITEMS.forEach { (mark, emojiText, label) ->
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                leadingIcon = { Text(emojiText) },
-                                trailingIcon = {
-                                    if (mark in marks)
-                                        Icon(Icons.Default.Check, stringResource(R.string.tagged_mark_on))
-                                },
-                                onClick = { onToggleMark(mark) },
-                            )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text(stringResource(id = R.string.delete)) },
-                            onClick = {
-                                showOptions = false
-                                onDelete()
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Default.DeleteForever,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        )
+            // 右侧 trailing（12-07 定稿，会话初期已定，勿再改）：分两行
+            // 第一行：🎧 试听（或编辑✏，随倒置设置）+ 旁白 Chip —— 与名字同行、垂直居中
+            // 第二行：⋮ 更多选项 —— 与分组右侧的 ⋮ 竖向对齐
+            Column(horizontalAlignment = Alignment.End) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { if (swapButton) onAudition() else onEdit() }) {
+                        if (swapButton)
+                            Icon(Icons.Default.Headphones, stringResource(id = R.string.audition))
+                        else
+                            Icon(Icons.Default.Edit, stringResource(id = R.string.edit_desc, name))
                     }
 
+                    val limitLen by remember { AppConfig.limitTagLength }
+                    val limitedTagName = remember(tagName, limitLen) {
+                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
+                    }
+                    if (limitedTagName.isNotEmpty())
+                        TagScreen(
+                            Modifier.clickable { onSwitchTag() },
+                            tag = limitedTagName,
+                        )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    var showOptions by remember { mutableStateOf(false) }
+                    LongClickIconButton(
+                        onClick = { showOptions = true },
+                        onLongClick = { if (swapButton) onEdit() else onAudition() },
+                        onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
+                    ) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            stringResource(id = R.string.more_options_desc, name)
+                        )
+
+                        AppDropdownMenu(
+                            expanded = showOptions,
+                            onDismissRequest = { showOptions = false }) {
+
+                            DropdownMenuItem(
+                                text = { Text(stringResource(id = if (swapButton) R.string.edit else R.string.audition)) },
+                                onClick = {
+                                    showOptions = false
+                                    if (swapButton)
+                                        onEdit()
+                                    else
+                                        onAudition()
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (swapButton) Icons.Default.Edit else Icons.Default.Headphones,
+                                        null
+                                    )
+                                }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text(stringResource(id = R.string.copy)) },
+                                onClick = {
+                                    showOptions = false
+                                    onCopy()
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.CopyAll, stringResource(R.string.copy))
+                                }
+                            )
+                            // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
+                            // 卡片⋮里的「音频参数」入口已移除。语速/音量改由设置页的
+                            // 「语速均衡 + 语速调节」「响度均衡 + 音量调节」接管，音高不再暴露。
+                            // 保留 showAudioParamsEntry 形参与 onAudioParams 回调（调用方仍传），
+                            // 但本处不再渲染任何 UI —— 彻底不响应。
+                            DropdownMenuItem(
+                                // 「其他分组」统称：选择器支持 同组换子分组/跨大分组/新建/回根目录，
+                                // 原名「移动到子分组」漏了跨大分组与根目录（用户 09-12 拍板改名）
+                                text = { Text("移动到其他分组") },
+                                onClick = {
+                                    showOptions = false
+                                    onMoveToSubGroup()
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.AccountTree, null)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(id = R.string.export_config)) },
+                                onClick = {
+                                    showOptions = false
+                                    onExport()
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Output, stringResource(R.string.export_config))
+                                }
+                            )
+                            // 发音人标记（10-06 用户令：卡片⋮也可打标记，与换声弹窗行内 ⋮ 同源同款）：
+                            // 多选 toggle、点一次切一次菜单不关（可连点几个），点亮态即时反映到名字后 emoji
+                            VoiceMarksFile.MARK_ITEMS.forEach { (mark, emojiText, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    leadingIcon = { Text(emojiText) },
+                                    trailingIcon = {
+                                        if (mark in marks)
+                                            Icon(Icons.Default.Check, stringResource(R.string.tagged_mark_on))
+                                    },
+                                    onClick = { onToggleMark(mark) },
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(stringResource(id = R.string.delete)) },
+                                onClick = {
+                                    showOptions = false
+                                    onDelete()
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.DeleteForever,
+                                        null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            )
+                        }
+
+                    }
                 }
             }
 
