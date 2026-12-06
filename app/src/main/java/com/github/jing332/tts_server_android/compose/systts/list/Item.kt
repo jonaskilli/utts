@@ -32,10 +32,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 
@@ -59,7 +57,9 @@ import com.github.jing332.compose.widgets.AppDropdownMenu
 import com.github.jing332.compose.widgets.LongClickIconButton
 import com.github.jing332.compose.widgets.htmlcompose.HtmlText
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.tts_server_android.compose.theme.neutralCardColor
+import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
 import org.burnoutcrew.reorderable.ReorderableLazyListState
@@ -215,27 +215,37 @@ internal fun Item(
                         // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
                         // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
                         // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
-                        style = MaterialTheme.typography.bodyLarge,
+                        // 12-07 回改版前口径：改版前是 titleMedium（16sp/Medium/letterSpacing 0.15）。
+                        // 之前按「完全 MD3」换 bodyLarge —— 数值同 16sp，但项目 Type.kt 里的 bodyLarge
+                        // 带 letterSpacing 0.5sp，视觉上每个字都撑开一点、整行更宽（用户实机反馈
+                        // 「卡片内字号过大」）。这里回 titleMedium，字宽与改版前一致。
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        // weight(1f) 改成 fill=false：默认 fill=true 会让名字**撑满剩余空间**，
+                        // 把 🎧/标签顶到最右、中间留一大段空白（用户 12-07 实机截图即如此）。
+                        // fill=false 时只占文字实际宽度、但仍参与剩余空间分配——
+                        // 名字过长时它会被压缩、其余三件保持原宽，不会被挤没。
+                        modifier = Modifier.weight(1f, fill = false),
                     )
 
-                    // 🎧 试听：视觉只占 24dp（与名字同高），48dp 触控区叠在行上、不撑行高。
-                    // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp，两行合计 ~88dp、
+                    // 🎧 试听：视觉只占 28dp，48dp 触控区叠在行上、不撑行高。
+                    // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp、两行合计 ~88dp，
                     // 卡片比改版前高一倍（用户 12-07 实机反馈）。
-                    // 标准做法：外层 Box 固定 24dp 参与布局，内层 48dp 负责点击并向两侧溢出
-                    // （Compose 默认不裁剪，溢出区照样能收到指针事件），图标本身画 20dp。
+                    // ⚠️ 12-07 用户实机反馈「试听和标签的距离太远」：上一稿外层 24dp + 内层 48dp
+                    // 居中溢出，触控盒右缘溢出 10dp 压在标签左侧，视觉上🎧与标签之间空一截。
+                    // 现把视觉位放宽到 28dp、图标 20dp 靠左对齐（Alignment.CenterStart）：
+                    // 图标右边到视觉位右边留 4dp，标签紧接其后，间距回到紧凑档。
                     Box(
-                        modifier = Modifier.size(24.dp),
-                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(28.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clickable { if (swapButton) onAudition() else onEdit() },
-                            contentAlignment = Alignment.Center,
+                            contentAlignment = Alignment.CenterStart,
                         ) {
                             Icon(
                                 imageVector = if (swapButton) Icons.Default.Headphones else Icons.Default.Edit,
@@ -268,9 +278,13 @@ internal fun Item(
                         text = infoLine,
                         modifier = Modifier.weight(1f),
                         // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
-                        fontSize = 14.sp,
+                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
+                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
+                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
+                        fontSize = 13.sp,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onBackground,
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -291,9 +305,13 @@ internal fun Item(
                         // 11-10 用户令：插件名遇符号即切，与角色/换声/日志统一走 limitByDisplayWidth。
                         // 12-06 七稿：颜色由 pluginChipColor() 改 M3 的 onSurfaceVariant——
                         // A 案要求支持文字统一色阶，插件名不再单独上色（原色是为日志牌对齐而定的）。
+                        // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
+                        // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符。
+                        // 12-07 回改版前口径：之前按「完全 MD3」统一成 onSurfaceVariant，
+                        // 丢了来源标识的配色——用户实机反馈字号/配色都偏大偏重。
                         text = type.limitByDisplayWidth(),
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = pluginChipColor(),
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier.padding(start = 6.dp),
@@ -423,22 +441,21 @@ internal fun Item(
 
 @Composable
 private fun TagScreen(modifier: Modifier = Modifier, tag: String) {
-    // 12-06 七稿（A 案：完全 MD3）：由 OutlinedCard 改为 M3 Chip 度量——
-    // 高 32dp、圆角 8dp（shapes.small）、1dp outline 描边、labelLarge 14sp。
-    // 原来用 OutlinedCard 是「卡片当标签」，比官方 chip 高一圈、圆角也大。
-    OutlinedCard(
-        shape = MaterialTheme.shapes.small,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        colors = CardDefaults.outlinedCardColors(
-            containerColor = Color.Transparent,
-        ),
-        modifier = modifier,
-    ) {
+    // 12-07 回改版前口径（用户实机反馈「标签框太大」）：
+    // 紧凑小方框 = bodyMedium 14sp + Medium 字重 + secondary 色 + 6/2dp 内边距 + 8dp 圆角。
+    // 之前按「完全 MD3」改成 Chip 度量（12/6dp 内边距、labelLarge、outlineVariant 描边），
+    // 框高 32dp、宽出一大截——本页面是密集面板，标签按角色列表那档紧凑框才协调。
+    // 11-10 六改（用户令「标签全部回 8dp 方框」）：原用 MaterialTheme.shapes.small，
+    // 聚合后是 AppShapes.sm = 6dp，与角色列表标签（AppShapes.md = 8dp）差 2dp——
+    // 两个页面同属"分类标签"却不同形状。现统一到 AppShapes.md。
+    // Medium 字重与旁边 Bold 的显示名拉开层级（口径不变）。
+    OutlinedCard(shape = AppShapes.md, modifier = modifier) {
         Text(
             text = tag,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             overflow = TextOverflow.Clip,
             textAlign = TextAlign.Center,
             maxLines = 1,
