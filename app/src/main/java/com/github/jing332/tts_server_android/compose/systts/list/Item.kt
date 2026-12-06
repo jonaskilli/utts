@@ -159,9 +159,9 @@ internal fun Item(
                         CustomAccessibilityAction(context.getString(R.string.export_config)) { onExport(); true }
                     )
                 }
-                // 12-07：行高不再用 defaultMinSize(72) 下限——卡片高度现在完全由两行内容决定
-                // （第一行 24dp + 第二行 20dp + 上下 8dp ≈ 60dp）。M3 两行列表项的 72dp 是
-                // 给「文字两行」的默认高度，不含这两个 48dp 触控按钮；这里按实际内容算。
+                // 12-07：行高不用 defaultMinSize(72) 下限——卡片高度完全由三行内容决定
+                // （名字 24 + 音色ID 20 + 采样率 16 + 上下各 4dp ≈ 68dp）。
+                // 12-07 晚用户令「留白按以前」：上下 8dp → 4dp（改版前是 padding(vertical=4dp)）。
                 // 12-07 边距口径（三处都按「与改版前/分组行一致」核过，勿再各拍一个数）：
                 // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留
                 //   15dp 内衬，这层内衬本身即视觉留白。再叠 start=16 会让框距卡边变 31dp
@@ -171,7 +171,7 @@ internal fun Item(
                 //   右缘都落在距屏 8dp 同一条竖线上。（上一稿写 end=8 会让卡内 ⋮ 偏左 8dp。）
                 // · 标签右边距由第一行单独补 4dp：改版前标签是 parent.end + padding(end=4)，
                 //   即距屏 8+4=12dp；现由 8(外层)+0(卡内)+4(第一行) 复现同一个 12dp。
-                .padding(top = 8.dp, bottom = 8.dp),
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
@@ -256,9 +256,12 @@ internal fun Item(
                     )
 
                     // 🎧 试听：视觉 24dp，48dp 触控区叠在行上、不撑行高。
+                    // 12-07 晚用户令「图标间距按以前」：改版前两个按钮各占 48dp 位、
+                    // 图标中心距 ≈48dp；这里给 🎧 补 end=24dp，使两图标中心距回到 48dp
+                    // （🎧 中心 = 卡右 - 36(⋮盒) - 24(补) - 12 = 右-72；⋮ 中心 = 右-24）。
                     Box(
                         modifier = Modifier
-                            .padding(start = 4.dp)
+                            .padding(start = 4.dp, end = 24.dp)
                             .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
