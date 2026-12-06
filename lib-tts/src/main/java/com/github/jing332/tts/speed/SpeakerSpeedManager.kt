@@ -11,20 +11,19 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 语速均衡管理器（12-06 新增，架构：固定目标 + 开环测量 + 稀疏持续学习）
+ * 语速均衡管理器（12-06 新增；三审改为「原速为主 + 死区轻拉 + 开环测量」）
  *
- * ## 要解决什么
+ * ## 要解决什么（12-06 三审：原速为主 + 死区轻拉）
  *
- * 用户原话：「语速肯定要先像响度一样拉平，再起调整体」。不同发音人的基准语速差异很大
- * （讯飞各音色、克隆声、各插件之间实测能差 15% 以上），逐条手调配置项太烦。
- * 所以要做两件事，**分两层，不能混**：
+ * 用户诉求：尽量保留各发音人原本语速，只有「格外偏慢/偏快」的才统一，另加一根总滑杆。
+ * 之前「把每个发音人一律拉到同一个固定字/秒」是错的——字/秒相等 ≠ 听感一样快，
+ * 短对话测量还飘，硬拉反而把正常语速压坏。现在分两层：
  *
- * 1. **拉平层**（本类）：把每个发音人的实际语速自动拉到同一个固定目标。
- * 2. **总调节层**（设置页单根滑杆）：用户觉得整体快/慢时，只动这一根。
+ * 1. **死区层**（本类）：实测语速落在舒适带（中心 × 0.9 ~ × 1.2）内 → 原速不动（增益 1.0）；
+ *    只有明显超出才朝边界轻拉一把（增益夹 0.85~1.30），绝不重压。见 [deadBandGain]。
+ * 2. **总调节层**（设置页单根滑杆）：整体快/慢，对所有发音人同一个乘数。
  *
- * 两层相乘得到最终语速：`最终 = 拉平增益 × 用户总调节`。
- * 这正是用户要的「先拉平，再起调整体」——总调节不会破坏拉平效果，
- * 因为它对所有发音人是**同一个乘数**，拉平后的相等关系仍然保持。
+ * 两层相乘：`最终 = 死区增益 × 用户总调节`。总调节是同一乘数，不破坏死区后的相对关系。
  *
  * ## 和响度均衡的关键区别（为什么语速这套更简单）
  *
@@ -38,7 +37,7 @@ import java.util.Locale
  * 语速 = 有效字数 / 语音时长（字/秒）。两个细节：
  * - **必须扣掉静音**：TTS 输出前后常有静音垫，直接拿总时长算会把所有人都拉成一样慢。
  *   12-06 二稿起，语音时长由 [SpeedSamplingAudioProcessor] 用**相对峰值门限**
- *   （20ms 帧 RMS，参考峰值取 95 百分位，门限 = 峰值 -25dB）统计。
+ *   （20ms 帧 RMS，参考峰值取 90 百分位、门限 = 峰值 -30dB，并加 3 帧平滑与 ≤120ms 补洞）统计。
  *   ⚠️ 一稿用的是**固定绝对门限** 0.012，真机实测把「响度差异」误算成了「语速差异」：
  *   安静发音人（千嶂 -26.4dB）的语音时长被少算到一半，字/秒被高估 2 倍以上，
  *   拉平增益被夹到下限 ⇒ 整段按 0.55 倍播，慢一倍。详见该处理器类注释的实测数据。
@@ -48,7 +47,8 @@ import java.util.Locale
  * ## 学习节奏（与响度同款）
  *
  * 前 [FULL_LEARN_SAMPLES] 段全学，之后每 [SPARSE_LEARN_INTERVAL] 段抽 1 段持续学。
- * 加权平均权重上限 [MAX_AVERAGE_WEIGHT]，让新样本能追上漂移
+ * 每个发音人保存最近 [MAX_SAMPLE_BUFFER] 条原始样本，**当前语速取这些样本的中位数**
+ * （12-06 三审：由加权平均改为中位数，天然抗个别虚高读数），让新样本能追上漂移
  * （发音人换情绪/换插件版本/用户改了插件内语速，都会让基准漂移）。
  *
  * ## 存储
@@ -62,15 +62,21 @@ object SpeakerSpeedManager {
     /**
      * 一次测量最少要有的有效字数。
      *
-     * 12-06 二稿新增：短段（「滚。」「嗯。」这类）字数太少，字数/时长 的比值噪声极大
-     * ——多一个字的差异就能把字/秒拉偏 30% 以上。真机数据里 1~6 字的段测出 0.95~8.03
-     * 字/秒的离散值，直接污染加权平均。8 字以下的段**不参与测量**（仍然正常播放，
-     * 只是不学），把采样留给真正有统计意义的句子。
+     * 12-06 二稿新增、三审由 8 提到 20：短段（「滚。」「嗯。」这类）字数太少，字数/时长
+     * 的比值噪声极大；更关键的是 8~18 字的短对话会因句首/句尾轻音被门限切掉而把字/秒
+     * 虚高到 8+（真机同一「播客男声」逐条 4.3~8.3 乱跳）。20 字以下的段**不参与测量**
+     * （仍然正常播放，只是不学），把采样留给真正有统计意义的整句。
      */
-    private const val MIN_MEASURE_CHARS = 8
+    private const val MIN_MEASURE_CHARS = 20
 
     /**
-     * 固定目标语速：字/秒。
+     * 一次测量最少要有的语音时长（秒）。太短的段占比噪声大，同样不学。
+     * 与 [MIN_MEASURE_CHARS] 双门槛：字数或时长任一不达标都不学。
+     */
+    private const val MIN_MEASURE_SECONDS = 1.5f
+
+    /**
+     * 舒适带中心语速：字/秒（死区中心；5.0 → 舒适带 4.5~6.0）。
      *
      * ## 5.0 的来源（12-06 二稿已用真机数据校准过，不再是纯经验值）
      *
@@ -78,9 +84,9 @@ object SpeakerSpeedManager {
      * 段落文本按「提交时间 ↔ 文件写入时间」配对，用新的相对门限口径量出
      * 佩兰（旁白，16 段）的实际字/秒：**中位 5.40**，主体区间 4.41~6.31。
      * 另有一段 14 字的章标题（「053 裴砚宁以前疑似猥亵妇女？」）测得 8.24，
-     * 比中位高 50% —— 短句的起止停顿占比更高，不是发音人变快，属离群值：
-     * 它没有被 [MIN_MEASURE_CHARS] 挡住（14 > 8），而是由 [OUTLIER_RATIO] 在
-     * 并入加权平均时剔除。
+     * 比中位高 50% —— 短句的起止停顿占比更高，不是发音人变快，属离群值。
+     * 12-06 三审后这类短句（<[MIN_MEASURE_CHARS] 字）直接不学；更长的离群值再由
+     * 中位数与 [OUTLIER_RATIO] 兜底剔除。
      *
      * ⚠️ 口径一致性（改这里必须同步改实现）：本值按**首尾跨度**口径校准
      * （第一个语音帧到最后一个语音帧，含句中停顿）。若实现改成「超门限帧总数」口径，
@@ -106,12 +112,20 @@ object SpeakerSpeedManager {
     private const val MAX_TARGET = 8.0f
 
     /**
-     * 拉平增益的硬量程（±倍率范围）。
-     * 下限定 0.55（最多放慢到 55%）、上限定 1.9（最多加速到 1.9 倍）——
-     * 超出这个区间 Sonic 的变速不变调会有明显金属感/吞字，宁可少补一点。
+     * 死区（舒适带）：以 [targetCharsPerSec] 为中心，上下各留一段不动的区间。
+     * 带内一律按原速播（增益 1.0）；只有超出带子才朝边界轻拉一把。
+     * 中心 5.0 时 = 4.5 ~ 6.0 字/秒，落在「中文有声书 4~5.5、正常对话 4~6」的舒适区。
      */
-    private const val MIN_GAIN = 0.55f
-    private const val MAX_GAIN = 1.9f
+    private const val BAND_LO_RATIO = 0.9f   // 下沿 = 中心 × 0.9（5.0 → 4.5）
+    private const val BAND_HI_RATIO = 1.2f   // 上沿 = 中心 × 1.2（5.0 → 6.0）
+
+    /**
+     * 死区增益的夹幅（避免重压/猛拉产生 Sonic 金属感、吞字）。
+     * 明显偏快的最多只压到 85%、明显偏慢的最多只提到 130%，超出也到此为止——
+     * 「只拉一把」，保留原音色，不再像旧的 0.55~1.9 那样大幅改动。
+     */
+    private const val GAIN_SLOW_LIMIT = 0.85f
+    private const val GAIN_FAST_LIMIT = 1.30f
 
     /** 前多少段全学（每段都测），快速把发音人语速测准 */
     private const val FULL_LEARN_SAMPLES = 5
@@ -122,22 +136,22 @@ object SpeakerSpeedManager {
     /** 近期请求去重窗口大小（并发预取下要能记住多笔，单槽不够） */
     private const val RECENT_REQ_CAPACITY = 16
 
-    /** 加权平均的权重上限（等效时间常数约 9 段，与响度均衡一致） */
-    private const val MAX_AVERAGE_WEIGHT = 8
+    /** 每个发音人保留的原始语速样本条数上限（取中位数用；约等于 15 段的时间常数） */
+    private const val MAX_SAMPLE_BUFFER = 15
 
     /**
-     * 异常样本剔除阈值：新样本与已学值之比超出该倍数（或取倒数）就丢弃。
+     * 异常样本剔除阈值：新样本与「已学中位数」之比超出该倍数（或取倒数）就丢弃。
      *
-     * 真机实测同发音人正常段间波动在 ±20% 内（4.4~6.3 字/秒），
-     * 而章标题类短段能测出高 50% 的离群值。取 2.0 足够宽松，只拦真正的异常。
+     * 12-06 三审由 2.0 收紧到 1.5：旧值太松，短句虚高的 8 分读数（比中位高 50%+）
+     * 能钻进来把中位数也带偏。只在已积累 ≥3 个样本时启用，样本少时靠中位数本身抗离群。
      */
-    private const val OUTLIER_RATIO = 2.0f
+    private const val OUTLIER_RATIO = 1.5f
 
     /** 统计记录数软上限：超出按「学习次数少 + 久未更新」淘汰 */
     private const val MAX_STATS = 2000
 
-    /** 学习数据 schema 版本。**2 = 相对门限口径**（12-06 二稿），1 的数据全部作废 */
-    private const val SCHEMA_VERSION = 2
+    /** 学习数据 schema 版本。**3 = 样本列表+中位数**（12-06 三审）；1/2 的数据全部作废重学 */
+    private const val SCHEMA_VERSION = 3
 
     /**
      * 同插件均值预热需要的最少兄弟样本数（与 SpeakerLoudnessManager 同值）。
@@ -197,15 +211,18 @@ object SpeakerSpeedManager {
     )
 
     private data class SpeedStat(
-        /** 学习次数 */
+        /** 学习次数（累计） */
         val count: Int,
-        /** 已学语速（字/秒） */
-        val charsPerSec: Float,
+        /** 最近的原始语速样本（字/秒，最多 [MAX_SAMPLE_BUFFER] 条）；当前采用值取其中位数 */
+        val samples: List<Float>,
         /** 最后更新时间戳 */
         val updatedAt: Long,
         /** 展示名 */
         val displayName: String,
-    )
+    ) {
+        /** 当前采用的语速 = 样本中位数（天然抗个别离群/虚高读数） */
+        val charsPerSec: Float = medianOf(samples)
+    }
 
     fun init(
         enabledProvider: () -> Boolean,
@@ -222,14 +239,31 @@ object SpeakerSpeedManager {
         targetProvider().coerceIn(MIN_TARGET, MAX_TARGET)
 
     /**
-     * 计算当前配置应施加的最终变速倍率。
+     * 死区控制律：给一个「实测字/秒」，算应施加的拉平增益（12-06 三审）。
+     * - 带内 [lo, hi]（中心 × 0.9 ~ × 1.2）→ 1.0，原速不动；
+     * - 高于 hi → 压到 hi（增益 = hi/rate，夹在 [GAIN_SLOW_LIMIT, 1.0]）；
+     * - 低于 lo → 提到 lo（增益 = lo/rate，夹在 [1.0, GAIN_FAST_LIMIT]）。
+     */
+    private fun deadBandGain(rateCps: Float): Float {
+        if (rateCps <= 0f) return 1f
+        val center = targetCharsPerSec()
+        val lo = center * BAND_LO_RATIO
+        val hi = center * BAND_HI_RATIO
+        return when {
+            rateCps > hi -> (hi / rateCps).coerceIn(GAIN_SLOW_LIMIT, 1f)
+            rateCps < lo -> (lo / rateCps).coerceIn(1f, GAIN_FAST_LIMIT)
+            else -> 1f
+        }
+    }
+
+    /**
+     * 计算当前配置应施加的最终变速倍率（12-06 三审：死区控制律，以原速为主）。
      *
-     * 公式：`拉平增益 × 用户总调节`
-     * - 拉平增益 = 目标语速 / 已学语速，夹在 [MIN_GAIN, MAX_GAIN]
-     * - 用户总调节直接相乘，**不夹**（它是用户显式要的，夹了反而不跟手）
+     * 公式：`死区增益 × 用户总调节`
+     * - 死区增益见 [deadBandGain]：实测在舒适带内 → 1.0 原速；超出才朝边界轻拉，夹 0.85~1.30。
+     * - 用户总调节直接相乘，**不夹**（用户显式要的，夹了不跟手）。
      *
-     * 未学过（冷启动）时**先用同插件已学音色的均值作先验**（12-06 三稿），
-     * 让新音色第一段就接近到位，而不是按原始语速播 5 段；
+     * 未学过（冷启动）时先用同插件已学音色的均值作先验，走同一个死区函数；
      * 拿不到先验（同插件已学不足 2 个 / 非插件型）才只返回用户总调节。
      */
     fun speedFor(config: TtsConfiguration?): SpeedInfo {
@@ -240,18 +274,15 @@ object SpeakerSpeedManager {
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
         if (stat == null || stat.charsPerSec <= 0f) {
-            // 冷启动：该发音人还没学过。
-            // 与响度同款先验（12-06 三稿）：同插件其它音色的基准通常接近，先用它们的均值
-            // 算一个初始拉平增益，避免新音色头 5 段按原始语速播、让用户觉得「每次都要重新校对」。
-            // 之后照旧按自己的测量值持续学习覆盖。详见 [siblingCpsPrior]。
+            // 冷启动：该发音人还没学过。用同插件其它音色的均值作先验，走同一个死区函数，
+            // 避免新音色头几段按原始语速播、让用户觉得「每次都要重新校对」。详见 [siblingCpsPrior]。
             val priorCps = siblingCpsPrior(key)
             if (priorCps == null || priorCps <= 0f) {
                 return SpeedInfo(key, user, false)
             }
-            val warmup = (targetCharsPerSec() / priorCps).coerceIn(MIN_GAIN, MAX_GAIN)
-            return SpeedInfo(key, warmup * user, false)
+            return SpeedInfo(key, deadBandGain(priorCps) * user, false)
         }
-        val flatten = (targetCharsPerSec() / stat.charsPerSec).coerceIn(MIN_GAIN, MAX_GAIN)
+        val flatten = deadBandGain(stat.charsPerSec)
         return SpeedInfo(key, flatten * user, true)
     }
 
@@ -333,9 +364,10 @@ object SpeakerSpeedManager {
         reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
-        if (voicedSeconds <= 0.05f) return
-        // 短段不学（12-06 二稿）：字数太少时 字数/时长 的比值噪声极大。
-        // 真机实测 1~6 字的段测出 0.95~8.03 字/秒，直接把加权平均带偏。
+        if (voicedSeconds < MIN_MEASURE_SECONDS) return
+        // 短段不学（12-06 二稿；三审把门槛提到 20 字 + 1.5 秒）：字数太少时 字数/时长
+        // 的比值噪声极大。真机实测 1~6 字的段测出 0.95~8.03 字/秒；8~18 字的短对话也会
+        // 因句首尾轻音被切而虚高到 8+。这类段**不参与学习**（仍正常播放，只是不学）。
         // 注意这里**在去重登记之前**返回：短段既不学，也不该占用 reqId 名额。
         if (chars < MIN_MEASURE_CHARS) return
         val key = speakerKey(config)
@@ -376,12 +408,12 @@ object SpeakerSpeedManager {
         }
     }
 
-    /** 某个发音人当前的拉平增益（倍率，不含用户总调节）；未学过返回 null */
+    /** 某个发音人当前的拉平增益（死区控制律，倍率，不含用户总调节）；未学过返回 null */
     fun flattenGainFor(config: TtsConfiguration?): Float? {
         if (config == null) return null
         val stat = stats()[speakerKey(config)] ?: return null
         if (stat.charsPerSec <= 0f) return null
-        return (targetCharsPerSec() / stat.charsPerSec).coerceIn(MIN_GAIN, MAX_GAIN)
+        return deadBandGain(stat.charsPerSec)
     }
 
     /** 某个发音人已学语速（字/秒），供设置页/调试展示 */
@@ -394,28 +426,27 @@ object SpeakerSpeedManager {
         synchronized(lock) {
             val map = stats().toMutableMap()
             val old = map[key]
-            // 异常样本保护（12-06 二稿）：与已学值偏离过大的一次测量不并入平均。
-            // 真机实测里章标题类短段（「053 裴砚宁以前疑似猥亵妇女？」14 字）测出 8.24 字/秒，
-            // 比同发音人旁白中位 5.4 高出 50%——不是发音人变快了，是短句的起止停顿占比更高。
-            // 阈值取 2.0 倍：正常的段间波动实测在 4.4~6.3 之间（±20%），2 倍已足够宽松，
-            // 只拦真正的离群值。冷启动（old == null）时不拦，否则永远学不到第一个值。
-            if (old != null && old.charsPerSec > 0f) {
+            // 异常样本保护（12-06 三审）：已积累 ≥3 个样本时，用「中位数」做基准，偏离超过
+            // [OUTLIER_RATIO]（1.5 倍）就丢弃。样本不足时先收下（首样本必须收，否则学不到），
+            // 后续靠「取中位数」本身抗个别离群。
+            if (old != null && old.samples.size >= 3 && old.charsPerSec > 0f) {
                 val ratio = charsPerSec / old.charsPerSec
                 if (ratio > OUTLIER_RATIO || ratio < 1f / OUTLIER_RATIO) {
                     logger.debug {
                         "speed sample rejected as outlier: speaker=${displayName.ifBlank { key }} " +
-                                "sample=%.2f learned=%.2f ratio=%.2f"
+                                "sample=%.2f learnedMedian=%.2f ratio=%.2f"
                                     .format(charsPerSec, old.charsPerSec, ratio)
                     }
                     return
                 }
             }
-            val w = old?.count?.coerceAtMost(MAX_AVERAGE_WEIGHT) ?: 0
-            val avg = if (old == null) charsPerSec
-            else ((old.charsPerSec * w) + charsPerSec) / (w + 1)
+            // 追加样本、只保留最近 [MAX_SAMPLE_BUFFER] 条；当前语速 = 中位数（见 SpeedStat.charsPerSec）
+            val newSamples = ArrayList<Float>(old?.samples ?: emptyList())
+            newSamples.add(charsPerSec)
+            while (newSamples.size > MAX_SAMPLE_BUFFER) newSamples.removeAt(0)
             map[key] = SpeedStat(
                 count = ((old?.count ?: 0) + 1).coerceAtMost(9999),
-                charsPerSec = avg,
+                samples = newSamples,
                 updatedAt = System.currentTimeMillis(),
                 displayName = displayName.takeIf { it.isNotBlank() } ?: old?.displayName ?: "",
             )
@@ -501,9 +532,23 @@ object SpeakerSpeedManager {
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
             val inner = obj.optString("_内部key", "").takeIf { it.isNotBlank() } ?: return@forEach
+            // 优先读「样本」数组（v3 起）；缺失则回退旧「语速」单值（仅作容错，正常不会走到）
+            val arr = obj.optJSONArray("样本")
+            val samples = ArrayList<Float>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val f = arr.optDouble(i, Double.NaN)
+                    if (!f.isNaN()) samples.add(f.toFloat())
+                }
+            }
+            if (samples.isEmpty()) {
+                val one = obj.optString("语速", "").removeSuffix(" 字/秒").toFloatOrNull()
+                if (one != null && one > 0f) samples.add(one)
+            }
+            if (samples.isEmpty()) return@forEach
             result[inner] = SpeedStat(
                 count = obj.optInt("学习次数", 0),
-                charsPerSec = obj.optString("语速", "").removeSuffix(" 字/秒").toFloatOrNull() ?: 0f,
+                samples = samples,
                 updatedAt = obj.optLong("_更新时间戳", 0L),
                 displayName = obj.optString("发音人", ""),
             )
@@ -528,6 +573,7 @@ object SpeakerSpeedManager {
                     put("发音人", stat.displayName.ifBlank { key.substringAfterLast('|') })
                     put("学习次数", stat.count)
                     put("语速", "%.2f 字/秒".format(stat.charsPerSec))
+                    put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
                     put("_内部key", key)
                     put("_更新时间戳", stat.updatedAt)
@@ -550,4 +596,13 @@ object SpeakerSpeedManager {
         return if (displayName.isBlank()) voice.ifBlank { speakerKey }
         else "$displayName ($voice)"
     }
+}
+
+/** 中位数（空列表返回 0）。用于把「最近的原始语速样本」压成一个抗离群的采用值。 */
+private fun medianOf(values: List<Float>): Float {
+    if (values.isEmpty()) return 0f
+    val s = values.sorted()
+    val n = s.size
+    return if (n % 2 == 1) s[n / 2]
+    else (s[n / 2 - 1] + s[n / 2]) / 2f
 }

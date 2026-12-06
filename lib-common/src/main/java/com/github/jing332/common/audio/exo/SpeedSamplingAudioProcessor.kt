@@ -31,21 +31,29 @@ import kotlin.math.sqrt
  * 结论：**任何固定绝对幅度门限都会把「响度差异」误算成「语速差异」**，
  * 而响度差异恰恰是这套链路里最大的变量。
  *
- * ## 现在口径：20ms 帧 RMS + 相对峰值门限
+ * ## 现在口径：20ms 帧 RMS + 平滑 + 相对峰值门限 + 补洞（12-06 三审）
  *
  * 1. 按 20ms 切帧，算每帧 RMS（线性幅度）；
- * 2. 参考峰值取帧 RMS 的 [PEAK_PERCENTILE] 百分位（95），比取绝对最大更抗单点爆音；
- * 3. 门限 = 参考峰值 × 10^([GATE_BELOW_PEAK_DB]/20)，且不低于绝对地板 [FLOOR_RMS]；
- * 4. **第一个超门限帧 → 最后一个超门限帧的跨度** = 语音时长（扣首尾静音垫，保留句中停顿）。
+ * 2. 对帧 RMS 做 3 帧（60ms）滑动平均，抹平单帧毛刺、填平极短气口；
+ * 3. 参考峰值取平滑后帧 RMS 的 [PEAK_PERCENTILE] 百分位（90），比取绝对最大更抗单点爆音；
+ * 4. 门限 = 参考峰值 × 10^([GATE_BELOW_PEAK_DB]/20)（−30dB），且不低于绝对地板 [FLOOR_RMS]；
+ * 5. **第一个超门限帧 → 最后一个超门限帧的跨度** = 语音时长（扣首尾静音垫，保留句中停顿）；
+ * 6. 补洞：首末之间 ≤[GAP_FILL_MS]（120ms）的静音缺口桥接成语音，避免句中小气口被当成边界。
  *
- * ⚠️ 第 4 步是「首尾跨度」不是「超门限帧总数」：两者差 31%（真机 16 段实测，
+ * ⚠️ 第 5 步仍是「首尾跨度」不是「超门限帧总数」：两者差 31%（真机 16 段实测，
  * 跨度口径中位 5.50 字/秒 vs 帧数口径 7.34）。目标值 5.0 是按跨度口径校准的，
  * 换成帧数口径会让增益整体偏小三成 ⇒ 所有人被额外减速。详见 [voicedSeconds]。
  *
- * 实测不变性（同一段音频衰减 6/12/18/24 dB，与新口径结果之比）：
- * 1.000 / 1.000 / 0.998 / 0.996 —— **音量怎么变，量出来的语速都不变**，
- * 这是语速均衡能成立的前提。百分位取 100（纯最大值）不变性同样好，
- * 但对单点爆音不如 95 稳，故取 95。
+ * ## 12-06 三审：为什么从「−25dB/无平滑/无补洞」改成现在这样
+ *
+ * 上一稿在**短对话句**上系统性把语音时长量短：句首/句尾的轻音、连读气口低于 −25dB
+ * 门限被切掉，跨度只量到实说的一半 ⇒ 字/秒虚高。真机实测同一「播客男声」逐条在
+ * 4.3~8.3 字/秒之间乱跳（18 字有时只记到 2.2 秒），平均被抬到 6.58，于是正常语速被
+ * 误判「偏快」而压慢。改宽门限(−30dB)+平滑+补洞后，只在「该算语音却被误切」处补回来，
+ * 干净音频几乎不动：真机 4 段佩兰校验 新/旧口径 ≈ 0.99，故目标值维持 5.0（4.9~5.0 均可）。
+ *
+ * 实测不变性（同一段音频衰减 6/12/18/24 dB，结果之比）：
+ * 1.000 / 1.000 / 0.998 / 0.996 —— **音量怎么变，量出来的语速都不变**。
  *
  * ## 为什么放在管线最前端（解码输出处）
  *
@@ -156,28 +164,61 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
      */
     fun voicedSeconds(sampleRate: Int): Float {
         if (sampleRate <= 0) return 0f
-        val frames = ArrayList<Float>(frameRms.size + 1)
+        val raw = ArrayList<Float>(frameRms.size + 1)
         val leftoverSum: Double
         val leftoverCount: Int
         synchronized(this) {
-            frames.addAll(frameRms)
+            raw.addAll(frameRms)
             leftoverSum = frameSumSquares
             leftoverCount = frameSamples
         }
         // 末尾不足一帧的余量也参与统计，否则短段会被整帧截掉
-        if (leftoverCount > 0) frames.add(sqrt(leftoverSum / leftoverCount).toFloat())
-        if (frames.isEmpty()) return 0f
+        if (leftoverCount > 0) raw.add(sqrt(leftoverSum / leftoverCount).toFloat())
+        if (raw.isEmpty()) return 0f
 
-        // 参考峰值取分位数，抗单点爆音
-        val sorted = frames.sorted()
+        // 3 帧（60ms）滑动平均：抹平单帧毛刺、填平极短气口（边缘用可用邻居平均，不补零）
+        val frames = FloatArray(raw.size)
+        for (i in raw.indices) {
+            var sum = 0f
+            var cnt = 0
+            for (j in (i - SMOOTH_RADIUS)..(i + SMOOTH_RADIUS)) {
+                if (j in raw.indices) {
+                    sum += raw[j]
+                    cnt++
+                }
+            }
+            frames[i] = sum / cnt
+        }
+
+        // 参考峰值取分位数（90），抗单点爆音
+        val sorted = frames.sortedArray()
         val idx = (((sorted.size - 1) * PEAK_PERCENTILE).toInt()).coerceIn(0, sorted.size - 1)
         val referencePeak = sorted[idx]
         if (referencePeak < FLOOR_RMS) return 0f
         val gate = maxOf(referencePeak * GATE_RATIO, FLOOR_RMS)
 
-        val first = frames.indexOfFirst { it >= gate }
+        // 超门限帧
+        val voiced = BooleanArray(frames.size) { frames[it] >= gate }
+        // 补洞：把首末之间 ≤GAP_FILL_MS 的静音缺口桥接成语音（避免句中小气口被当成边界）
+        val filled = voiced.copyOf()
+        var lastVoiced = -1
+        for (i in voiced.indices) {
+            if (!voiced[i]) continue
+            if (lastVoiced >= 0 && (i - lastVoiced - 1) in 1..GAP_FILL_FRAMES) {
+                for (k in (lastVoiced + 1) until i) filled[k] = true
+            }
+            lastVoiced = i
+        }
+
+        var first = -1
+        var last = -1
+        for (i in filled.indices) {
+            if (filled[i]) {
+                if (first < 0) first = i
+                last = i
+            }
+        }
         if (first < 0) return 0f
-        val last = frames.indexOfLast { it >= gate }
         val frameSeconds = samplesPerFrame.toFloat() / sampleRate.toFloat()
         return (last - first + 1) * frameSeconds
     }
@@ -200,14 +241,23 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         private const val FRAME_MS = 20
 
         /** 参考峰值取该百分位（0~100），抗单点爆音 */
-        private const val PEAK_PERCENTILE = 95f
+        private const val PEAK_PERCENTILE = 90f
 
-        /** 门限比参考峰值低多少 dB，低于此视为静音 */
-        private const val GATE_BELOW_PEAK_DB = -25.0
+        /** 门限比参考峰值低多少 dB，低于此视为静音（−30：多纳入句首尾轻音，见类文档三审） */
+        private const val GATE_BELOW_PEAK_DB = -30.0
 
         /** 门限相对参考峰值的线性倍率 */
         private val GATE_RATIO =
             10.0.pow(GATE_BELOW_PEAK_DB / 20.0).toFloat()
+
+        /** 帧 RMS 滑动平均半径（帧）：1 = 3 帧窗口（60ms） */
+        private const val SMOOTH_RADIUS = 1
+
+        /** 补洞窗口（毫秒）：首末之间短于此的静音缺口桥接成语音 */
+        private const val GAP_FILL_MS = 120
+
+        /** 补洞窗口折算帧数 */
+        private const val GAP_FILL_FRAMES = GAP_FILL_MS / FRAME_MS
 
         /** 绝对地板：整段几乎无声时不算「有语音」，避免放大底噪 */
         private const val FLOOR_RMS = 0.003f
