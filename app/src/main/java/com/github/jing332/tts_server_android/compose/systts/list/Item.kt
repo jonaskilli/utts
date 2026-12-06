@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -135,15 +136,25 @@ internal fun Item(
         // 卡片中间区域单击：与右侧显式按钮互补
         // 默认(swapButton=false,右侧是编辑)：单击=试听；交换后(swapButton=true,右侧是试听)：单击=编辑
         val swapButton = AppConfig.isSwapListenAndEditButton.value
-        // 12-06 七稿（用户定 A 案：完全 MD3 卡片 + M3 列表项度量）：
-        // 容器/圆角/阴影本来就是 M3 默认（surfaceContainerLow / CornerMedium 12dp / Level1 1dp），
-        // 真正偏离的是度量，这里全部对齐官方值：
-        //   标题 bodyLarge 16sp/400、支持文字 bodyMedium 14sp/onSurfaceVariant、
-        //   内边距 16dp、行高下限 72dp（M3 两行列表项）、触控 48dp、标签改 32dp Chip。
-        // 结构也从 ConstraintLayout 换成一列 Row：M3 列表项就是 leading/title/support/trailing，
-        // 不再需要按坐标摆位——原来那套 ref 摆法正是「标签比名字高半行」的来源。
-        // ⚠️ 顺序按用户先前的明确要求：试听 🎧 在「旁白」标签左边，⋮ 最右。
-        Row(
+
+        // 12-07 八稿（用户给原版截图，定「参考原样式改出来个和谐」）：
+        // 原版骨架 = 名字行（标签在右上角）／ voice 行 ／ 参数行（插件名在右下），
+        // 🎧 与 ⋮ **水平相邻**放在卡片右侧、垂直居中于整张卡。
+        // 我前几稿把 🎧/标签/⋮ 拆散塞进文字行、或堆成右侧竖列，都偏离了这个骨架。
+        //
+        // 落地用两层：
+        //   外层 Box —— 标签要 align(TopEnd) 叠在右上角、右侧列要 align(CenterEnd)
+        //              垂直居中于整卡，这两样都只能在 BoxScope 里定位（RowScope 没有）。
+        //   内层 Row —— 复选框 + 文字两行（名字 / voice+插件名），整列在左。
+        //
+        // 边距口径（12-07 核过，与改版前/分组行一致，勿再各拍一个数）：
+        // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留 15dp
+        //   内衬，这层内衬本身即视觉留白。再叠 start=16 会让框距卡边变 31dp（用户实报）。
+        // · 右 end=0：分组行 ⋮ 是「48dp Box + 行尾 end=8」即盒右缘距屏 8dp；卡片外层另有
+        //   padding(horizontal=8)，故卡内 end 必须为 0，两处 ⋮ 右缘才落在同一条竖线。
+        // · 文字右让 88dp：右侧列（🎧40 + ⋮40 = 80dp）叠在 Box 层，不占内层 Row 的布局，
+        //   文字若撑满会被它压住，故文字列留出等宽的右内边距。
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .combinedClickable(
@@ -159,285 +170,264 @@ internal fun Item(
                         CustomAccessibilityAction(context.getString(R.string.export_config)) { onExport(); true }
                     )
                 }
-                // 12-07：行高不再用 defaultMinSize(72) 下限——卡片高度现在完全由两行内容决定
-                // （第一行 24dp + 第二行 20dp + 上下 8dp ≈ 60dp）。M3 两行列表项的 72dp 是
-                // 给「文字两行」的默认高度，不含这两个 48dp 触控按钮；这里按实际内容算。
-                // 12-07 边距口径（三处都按「与改版前/分组行一致」核过，勿再各拍一个数）：
-                // · 左 start=0：M3 Checkbox 是「48dp 触控盒 + 18dp 框居中」，框左右天然各留
-                //   15dp 内衬，这层内衬本身即视觉留白。再叠 start=16 会让框距卡边变 31dp
-                //   （用户实报「复选框左边距太靠右」）；取 0 后 15dp，与改版前一致。
-                // · 右 end=0：分组行 ⋮ 是「48dp Box + 行尾 end=8」，即盒右缘距屏 8dp；
-                //   卡片外层另有 padding(horizontal=8)，故卡内 end 必须为 0 才能让两处 ⋮
-                //   右缘都落在距屏 8dp 同一条竖线上。（上一稿写 end=8 会让卡内 ⋮ 偏左 8dp。）
-                // · 标签右边距由第一行单独补 4dp：改版前标签是 parent.end + padding(end=4)，
-                //   即距屏 8+4=12dp；现由 8(外层)+0(卡内)+4(第一行) 复现同一个 12dp。
                 .padding(top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
-            Row(Modifier.detectReorder(reorderState)) {
-                Checkbox(
-                    modifier = Modifier.semantics {
-                        role = Role.Switch
-                        context
-                            .getString(
-                                if (enabled) R.string.config_enabled_desc else R.string.config_disabled_desc,
-                                limitedName
+            // ── 标签：叠在卡片右上角（原版位置），不占文字行 ──
+            val limitLen by remember { AppConfig.limitTagLength }
+            val limitedTagName = remember(tagName, limitLen) {
+                if (limitLen == 0) tagName else tagName.limitLength(limitLen)
+            }
+            if (limitedTagName.isNotEmpty())
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 4.dp),
+                ) {
+                    TagScreen(
+                        Modifier.clickable { onSwitchTag() },
+                        tag = limitedTagName,
+                    )
+                }
+
+            // ── 右侧列：🎧 与 ⋮ 水平相邻，垂直居中于整卡 ──
+            // 叠在 Box 层（align(CenterEnd)），文字列右让 88dp 避免被压住。
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(88.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 🎧 试听（或编辑✏，随倒置设置）
+                Box(
+                    modifier = Modifier.size(40.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clickable { if (swapButton) onAudition() else onEdit() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (swapButton) Icons.Default.Headphones else Icons.Default.Edit,
+                            contentDescription = stringResource(
+                                id = if (swapButton) R.string.audition else R.string.edit_desc,
+                                name
+                            ),
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+
+                // ⋮ 更多选项
+                Box(
+                    modifier = Modifier.size(40.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier.size(48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        var showOptions by remember { mutableStateOf(false) }
+                        LongClickIconButton(
+                            onClick = { showOptions = true },
+                            onLongClick = { if (swapButton) onEdit() else onAudition() },
+                            onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                stringResource(id = R.string.more_options_desc, name),
+                                modifier = Modifier.size(22.dp),
                             )
-                            .let {
-                                contentDescription = it
-                                stateDescription = it
+
+                            AppDropdownMenu(
+                                expanded = showOptions,
+                                onDismissRequest = { showOptions = false }) {
+
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(id = if (swapButton) R.string.edit else R.string.audition)) },
+                                    onClick = {
+                                        showOptions = false
+                                        if (swapButton)
+                                            onEdit()
+                                        else
+                                            onAudition()
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (swapButton) Icons.Default.Edit else Icons.Default.Headphones,
+                                            null
+                                        )
+                                    }
+                                )
+
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.copy)) },
+                                    onClick = {
+                                        showOptions = false
+                                        onCopy()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CopyAll, stringResource(R.string.copy))
+                                    }
+                                )
+                                // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
+                                // 卡片⋮里的「音频参数」入口已移除。语速/音量改由设置页的
+                                // 「语速均衡 + 语速调节」「响度均衡 + 音量调节」接管，音高不再暴露。
+                                // 保留 showAudioParamsEntry 形参与 onAudioParams 回调（调用方仍传），
+                                // 但本处不再渲染任何 UI —— 彻底不响应。
+                                DropdownMenuItem(
+                                    // 「其他分组」统称：选择器支持 同组换子分组/跨大分组/新建/回根目录，
+                                    // 原名「移动到子分组」漏了跨大分组与根目录（用户 09-12 拍板改名）
+                                    text = { Text("移动到其他分组") },
+                                    onClick = {
+                                        showOptions = false
+                                        onMoveToSubGroup()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.AccountTree, null)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.export_config)) },
+                                    onClick = {
+                                        showOptions = false
+                                        onExport()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Output, stringResource(R.string.export_config))
+                                    }
+                                )
+                                // 发音人标记（10-06 用户令：卡片⋮也可打标记，与换声弹窗行内 ⋮ 同源同款）：
+                                // 多选 toggle、点一次切一次菜单不关（可连点几个），点亮态即时反映到名字后 emoji
+                                VoiceMarksFile.MARK_ITEMS.forEach { (mark, emojiText, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        leadingIcon = { Text(emojiText) },
+                                        trailingIcon = {
+                                            if (mark in marks)
+                                                Icon(Icons.Default.Check, stringResource(R.string.tagged_mark_on))
+                                        },
+                                        onClick = { onToggleMark(mark) },
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.delete)) },
+                                    onClick = {
+                                        showOptions = false
+                                        onDelete()
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.DeleteForever,
+                                            null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                )
                             }
-                    },
-                    checked = enabled,
-                    onCheckedChange = onEnabledChange,
-                )
+                        }
+                    }
+                }
             }
 
-            // M3 列表项正文：标题(bodyLarge) + 支持文字(bodyMedium)。
-            // 左 4dp 是叠在 Checkbox 的 48dp 触控盒之后：框右缘在卡边 33dp（15dp 内衬 + 18dp 框），
-            // 正文起点 48+4=52dp，与框之间留 19dp，和 M3 列表项 leading→text 的观感一致。
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 4.dp),
+            // ── 内层 Row：复选框 + 文字两行 ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 第一行（12-07 定稿）：名字 + 🎧 试听 + 旁白标签，三者同一行、垂直居中。
-                // 用户实机反馈：上一稿把 🎧/标签/⋮ 堆成右侧独立一列，卡片被撑到 118dp、
-                // 名字与 🎧 不对齐、⋮ 掉到最底。正确做法是让右侧件分别并入文字的两行，
-                // 对齐由行内布局自然成立，不再靠外部摆位。
-                Row(
-                    modifier = Modifier.padding(end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                // M3 Checkbox：自带 48dp 触控盒 + 18dp 框 / 2dp 描边 / 2dp 圆角，不要人为拉高
+                Row(Modifier.detectReorder(reorderState)) {
+                    Checkbox(
+                        modifier = Modifier.semantics {
+                            role = Role.Switch
+                            context
+                                .getString(
+                                    if (enabled) R.string.config_enabled_desc else R.string.config_disabled_desc,
+                                    limitedName
+                                )
+                                .let {
+                                    contentDescription = it
+                                    stateDescription = it
+                                }
+                        },
+                        checked = enabled,
+                        onCheckedChange = onEnabledChange,
+                    )
+                }
+
+                // 文字两行。右让 88dp：右侧的 🎧⋮ 叠在 Box 层、不占本行布局宽度，
+                // 不让开的话文字会被它压住。
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 4.dp, end = 88.dp),
                 ) {
+                    // 第一行：名字
                     Text(
                         nameWithMarks,
-                        // M3 bodyLarge = 16sp / lineHeight 24 / weight 400。
-                        // 12-06 七稿：由 18sp/500 回官方档——用户选 A 即「完全 MD3」，
-                        // 代价是比自己页面的分组标题(18sp)小一档，这是官方规范，不是漏改。
-                        // 12-07 回改版前口径：改版前是 titleMedium（16sp/Medium/letterSpacing 0.15）。
-                        // 之前按「完全 MD3」换 bodyLarge —— 数值同 16sp，但项目 Type.kt 里的 bodyLarge
-                        // 带 letterSpacing 0.5sp，视觉上每个字都撑开一点、整行更宽（用户实机反馈
+                        // 12-07 回改版前口径：titleMedium（16sp/Medium/letterSpacing 0.15），
+                        // 改版前就是这个。之前换 bodyLarge 虽同 16sp，但项目 Type.kt 里 bodyLarge
+                        // 带 letterSpacing 0.5sp，每字撑开一点、整行更宽（用户实机反馈
                         // 「卡片内字号过大」）。这里回 titleMedium，字宽与改版前一致。
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        // weight(1f) 改成 fill=false：默认 fill=true 会让名字**撑满剩余空间**，
-                        // 把 🎧/标签顶到最右、中间留一大段空白（用户 12-07 实机截图即如此）。
-                        // fill=false 时只占文字实际宽度、但仍参与剩余空间分配——
-                        // 名字过长时它会被压缩、其余三件保持原宽，不会被挤没。
-                        modifier = Modifier.weight(1f, fill = false),
                     )
 
-                    // 🎧 试听：视觉只占 28dp，48dp 触控区叠在行上、不撑行高。
-                    // 直接用 IconButton 会强制 48dp 最小触控 → 行高被撑到 48dp、两行合计 ~88dp，
-                    // 卡片比改版前高一倍（用户 12-07 实机反馈）。
-                    // ⚠️ 12-07 用户实机反馈「试听和标签的距离太远」：上一稿外层 24dp + 内层 48dp
-                    // 居中溢出，触控盒右缘溢出 10dp 压在标签左侧，视觉上🎧与标签之间空一截。
-                    // 现把视觉位放宽到 28dp、图标 20dp 靠左对齐（Alignment.CenterStart）：
-                    // 图标右边到视觉位右边留 4dp，标签紧接其后，间距回到紧凑档。
-                    Box(
-                        modifier = Modifier.size(28.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clickable { if (swapButton) onAudition() else onEdit() },
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Icon(
-                                imageVector = if (swapButton) Icons.Default.Headphones else Icons.Default.Edit,
-                                contentDescription = stringResource(
-                                    id = if (swapButton) R.string.audition else R.string.edit_desc,
-                                    name
-                                ),
-                                modifier = Modifier.size(20.dp),
+                    // 第二行：voice ID（+ 插件名在右端，青蓝）
+                    val infoLine = remember(params, desc) {
+                        listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        HtmlText(
+                            text = infoLine,
+                            modifier = Modifier.weight(1f),
+                            // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
+                            // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板、
+                            // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为它改口径。
+                            fontSize = 13.sp,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        if (standby) {
+                            Text(
+                                modifier = Modifier.padding(start = 6.dp),
+                                text = stringResource(id = R.string.systts_standby),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
                             )
                         }
-                    }
 
-                    val limitLen by remember { AppConfig.limitTagLength }
-                    val limitedTagName = remember(tagName, limitLen) {
-                        if (limitLen == 0) tagName else tagName.limitLength(limitLen)
-                    }
-                    if (limitedTagName.isNotEmpty())
-                        TagScreen(
-                            Modifier.clickable { onSwitchTag() },
-                            tag = limitedTagName,
-                        )
-                }
-
-                // 支持文字行：采样率 · 音色ID … 插件名（插件名不参与收缩，永远完整）
-                val infoLine = remember(params, desc) {
-                    listOf(params, desc).filter { it.isNotBlank() }.joinToString(" · ")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    HtmlText(
-                        text = infoLine,
-                        modifier = Modifier.weight(1f),
-                        // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
-                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
-                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
-                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
-                        fontSize = 13.sp,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    if (standby) {
                         Text(
-                            modifier = Modifier.padding(start = 6.dp),
-                            text = stringResource(id = R.string.systts_standby),
+                            // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
+                            // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符。
+                            // 12-07 回改版前口径：之前按「完全 MD3」统一成 onSurfaceVariant，
+                            // 丢了来源标识的配色——用户实机反馈配色偏重。
+                            text = type.limitByDisplayWidth(),
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.Bold,
+                            color = pluginChipColor(),
                             maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(start = 6.dp),
                         )
                     }
-
-                    Text(
-                        // 11-10 用户令：插件名遇符号即切，与角色/换声/日志统一走 limitByDisplayWidth。
-                        // 12-06 七稿：颜色由 pluginChipColor() 改 M3 的 onSurfaceVariant——
-                        // A 案要求支持文字统一色阶，插件名不再单独上色（原色是为日志牌对齐而定的）。
-                        // 11-10 用户令「参考日志里插件名的颜色」：用日志插件牌的固定灰青，
-                        // 原 tertiary 会随主题变（青蓝/绿/紫），与"来源标识"语义不符。
-                        // 12-07 回改版前口径：之前按「完全 MD3」统一成 onSurfaceVariant，
-                        // 丢了来源标识的配色——用户实机反馈字号/配色都偏大偏重。
-                        text = type.limitByDisplayWidth(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = pluginChipColor(),
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
-
-                    // 第二行的 ⋮：与信息行同一行，右缘即卡内 end=0 → 距屏 8dp，
-                    // 与分组行右侧的 ⋮（48dp 盒 + 行尾 end=8dp）落在同一条竖线上。
-                    // ⋮ 同 🎧：外层 24dp 参与布局，内层 48dp 负责点击/长按。
-                    var showOptions by remember { mutableStateOf(false) }
-                    Box(
-                        modifier = Modifier.size(24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier.size(48.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LongClickIconButton(
-                                onClick = { showOptions = true },
-                                onLongClick = { if (swapButton) onEdit() else onAudition() },
-                                onLongClickLabel = stringResource(id = if (swapButton) R.string.edit else R.string.audition)
-                            ) {
-                                Icon(
-                                    Icons.Default.MoreVert,
-                                    stringResource(id = R.string.more_options_desc, name),
-                                    modifier = Modifier.size(20.dp),
-                                )
-
-                        AppDropdownMenu(
-                            expanded = showOptions,
-                            onDismissRequest = { showOptions = false }) {
-
-                            DropdownMenuItem(
-                                text = { Text(stringResource(id = if (swapButton) R.string.edit else R.string.audition)) },
-                                onClick = {
-                                    showOptions = false
-                                    if (swapButton)
-                                        onEdit()
-                                    else
-                                        onAudition()
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        if (swapButton) Icons.Default.Edit else Icons.Default.Headphones,
-                                        null
-                                    )
-                                }
-                            )
-
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.copy)) },
-                                onClick = {
-                                    showOptions = false
-                                    onCopy()
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.CopyAll, stringResource(R.string.copy))
-                                }
-                            )
-                            // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
-                            // 卡片⋮里的「音频参数」入口已移除。语速/音量改由设置页的
-                            // 「语速均衡 + 语速调节」「响度均衡 + 音量调节」接管，音高不再暴露。
-                            // 保留 showAudioParamsEntry 形参与 onAudioParams 回调（调用方仍传），
-                            // 但本处不再渲染任何 UI —— 彻底不响应。
-                            DropdownMenuItem(
-                                // 「其他分组」统称：选择器支持 同组换子分组/跨大分组/新建/回根目录，
-                                // 原名「移动到子分组」漏了跨大分组与根目录（用户 09-12 拍板改名）
-                                text = { Text("移动到其他分组") },
-                                onClick = {
-                                    showOptions = false
-                                    onMoveToSubGroup()
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.AccountTree, null)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.export_config)) },
-                                onClick = {
-                                    showOptions = false
-                                    onExport()
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Output, stringResource(R.string.export_config))
-                                }
-                            )
-                            // 发音人标记（10-06 用户令：卡片⋮也可打标记，与换声弹窗行内 ⋮ 同源同款）：
-                            // 多选 toggle、点一次切一次菜单不关（可连点几个），点亮态即时反映到名字后 emoji
-                            VoiceMarksFile.MARK_ITEMS.forEach { (mark, emojiText, label) ->
-                                DropdownMenuItem(
-                                    text = { Text(label) },
-                                    leadingIcon = { Text(emojiText) },
-                                    trailingIcon = {
-                                        if (mark in marks)
-                                            Icon(Icons.Default.Check, stringResource(R.string.tagged_mark_on))
-                                    },
-                                    onClick = { onToggleMark(mark) },
-                                )
-                            }
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.delete)) },
-                                onClick = {
-                                    showOptions = false
-                                    onDelete()
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        Icons.Default.DeleteForever,
-                                        null,
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            )
-                        }          // AppDropdownMenu
-                    }              // LongClickIconButton
-                }                  // 内层 Box（48dp 触控）
-            }                      // 外层 Box（24dp 布局位）
-                }                  // 第二行 Row（信息 + 插件名 + ⋮）
-            }                      // 文字 Column（两行）
-
-
+                }
+            }
         }
 
     }
 }
+
 
 @Composable
 private fun TagScreen(modifier: Modifier = Modifier, tag: String) {
