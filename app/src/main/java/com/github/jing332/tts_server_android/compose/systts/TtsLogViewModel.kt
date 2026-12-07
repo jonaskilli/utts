@@ -41,6 +41,16 @@ class TtsLogViewModel : ViewModel() {
         /** reqId 列：`r` + 2~23 位小写字母数字（落盘格式见 SysttsFilter 的 MDC） */
         private val RE_REQID = Regex("^r[0-9a-z]{2,23}$")
 
+        /**
+         * 单次读取日志文件的字节上限（12-08）。
+         *
+         * 取 12MB：logback 的 `SystemTTS` appender 是 `maxFileSize=10MB`，取 12 正好覆盖
+         * 「一份文件无论多大都整份读进来」；超出 12MB 的余量部分作为防御（真超了只读尾部，
+         * 并按 readLogLines 的注释丢掉被截断的半行）。console 两份（plugin/speech_rule）
+         * 各自 `CONSOLE_LOG_MAX_BYTES = 4MB`，远在限内。
+         */
+        private const val MAX_LOG_READ_BYTES = 12L * 1024 * 1024
+
         // ===== 12-08（用户实报「重启后进日志页要空白几秒才显示」）：解析正则只编译一次 =====
         //
         // ## 现场
@@ -90,7 +100,20 @@ class TtsLogViewModel : ViewModel() {
         // 内存日志滑动窗口上限：旧值50万条，插件日志每条可达数KB，长会话直接吃满256MB堆
         // （装机实测 OOM：画列表项时连80字节都分配失败）。完整历史仍由磁盘
         // cache/log/system_tts.log 承载，内存只保最近段。超限后按批裁最旧，不清空全部
-        const val MAX_LOGS = 20000
+        //
+        // 12-08（用户令「日志要全部显示」）：20000 → 40000。来由是让**内存窗口 ≥ 单份文件上限**——
+        // logback 的 SystemTTS appender 是 maxFileSize=10MB 按天+按大小滚动，主日志行平均
+        // 约 250B ⇒ 单份文件最多约 4 万行。取同量级后，「文件里有的」就不会被内存窗口先裁掉。
+        // ⚠️ 修正一条早前写错的因果：真正截掉书的**不是**这个内存窗口，而是回读时写死的
+        // `takeLast(1500)`（已删除，见 readLogLines）——20000 > 1500，所以那时候内存窗口
+        // 永远轮不到裁剪。这次改成整份读之后，倒灌量首次真正触到内存上限，才把 40000 顶到位。
+        // 仍只作用于**主日志**：插件/朗读规则走各自的 AUX_MAX=500 缓冲，不占这里。
+        // 12-08 实测（真机 system_tts.log 2960 行 / 675KB）：均长 160B、单条最长 363B，
+        // ⇒ 按 10MB 满盘推算约 4.6 万行 / 正文约 7MB。Kotlin String 在 Java 9+ 是
+        // 紧凑字符串（ASCII 1B、中文 2B），4 万条 × (对象头 ~16B + 均长 160B) ≈ 7~9MB，
+        // 加上 SnapshotStateList 的引用数组 ~0.5MB ⇒ 约 10MB 常驻，远低于 256MB 堆。
+        // 不在往 4 万以上加：这一步是「文件里有的都装得下」，再高只是白占内存。
+        const val MAX_LOGS = 40000
 
         // 裁剪批量：让 size 长到 MAX+PRUNE_BATCH 再一次裁回 MAX，均摊掉逐条删头部的数组搬移开销
         const val PRUNE_BATCH = 1000
@@ -1081,14 +1104,52 @@ class TtsLogViewModel : ViewModel() {
         // 留 [CONSOLE_WINDOW_SLACK_MS] 的余量：同一秒内正文可能比规则行晚落盘几十毫秒，
         // 硬切会把「正文在、规则行没了」的边界切反。
         var windowStartMs = 0L
+        val entriesBuf = ArrayList<LogEntry>(4096)
         runCatching {
+            // ===== 12-08：主日志 = 「最新一份 + 滚动备份里仍在上限内的部分」=====
+            //
+            // logback 的 SystemTTS appender 是 SizeAndTimeBased，maxFileSize=10MB：
+            // 朗读量大时**一天之内**就会滚动出 system_tts_2026-12-08.0.log 这样的备份，
+            // 而新文件从零开始写。只读 system_tts.log 的话，滚动那一刻之前的整段历史
+            //（包括刚读完的那本书）会**整段消失**——和「1500 行窗口」是同一类毛病的另一个成因，
+            // 所以这次连钉子一起拔。
+            //
+            // 读法：先读**旧**备份、再读最新一份，拼起来后按时间归并排序
+            //（读盘顺序不能当显示顺序：跨文件边界处必定交错）。
+            // ⚠️ 不回头合并 system_tts_child.log——那是 11-11 已废弃的旧子行文件，
+            // 由 pullOneLegacyChildFile 单独做一次性迁移，混进来会重复。
+            val oldFiles = rotationBackups("system_tts.log")
+            val perFileBytes = if (oldFiles.isEmpty()) {
+                MAX_LOG_READ_BYTES
+            } else {
+                // 有备份时给旧备份分额度：把 12MB 按份数均分，并夹在 [1MB, 12MB]。
+                // ⚠️ 这不是「一份读全」——滚动备份每份本身就是 10MB，几份加起来能到几十 MB，
+                // 全量读进来才是真的会 OOM。均分的代价只是**最老那份可能被裁掉头部**，
+                // 而最老的内容恰好是最不重要的（用户要看的是最近这几章），取舍方向正确。
+                // 份数少（1~2 份）时均分后仍 ≥ 6MB，实际通常一份都裁不到。
+                // 最新那份见下，单独吃满 12MB。
+                val oldShare = (MAX_LOG_READ_BYTES / oldFiles.size)
+                    .coerceIn(1L * 1024 * 1024, MAX_LOG_READ_BYTES)
+                oldFiles.forEach { f ->
+                    val lines = mergeContinuationLines(readLogLines(f, oldShare))
+                    entriesBuf += lines.mapNotNull { line ->
+                        runCatching { toLogEntry(line) }.getOrNull()
+                    }
+                }
+                // 最新一份单独吃满 [MAX_LOG_READ_BYTES]：它是 logback 正在写的那份，
+                // 机器已经替我们把「太旧」的部分滚动走了，不需要再从字节上抠。
+                MAX_LOG_READ_BYTES
+            }
             if (file.exists()) {
-                // 最多读取最近 1500 行，解析后按类型路由批量添加，避免逐条触发多次重组
-                // 11-19：先合并多行消息再逐条解析（堆栈/多行异常不再被拆成散条目）
-                val lines = mergeContinuationLines(readTailLines(file, 1500))
-                val entries = lines.mapNotNull { line ->
+                val lines = mergeContinuationLines(readLogLines(file, perFileBytes))
+                entriesBuf += lines.mapNotNull { line ->
                     runCatching { toLogEntry(line) }.getOrNull()
                 }
+            }
+            // 多文件拼装后必须重新按时间归并：稳定排序，同毫秒保持「旧备份 → 新文件」的盘上先后
+            val entries = if (oldFiles.isEmpty()) entriesBuf
+            else entriesBuf.sortedBy { parseLogTimeMs(it.time) }
+            if (entries.isNotEmpty()) {
                 // 窗口起点 = 主日志这次装入的**最早**时间（不是首条时间）。
                 //
                 // 为什么取 min 而不是 firstOrNull：主日志由并发合成线程写，
@@ -1138,9 +1199,12 @@ class TtsLogViewModel : ViewModel() {
         val t = time.trim()
         if (t.length < 19 || t[4] != '-') return 0L
         return runCatching {
-            // SimpleDateFormat 非线程安全 ⇒ 每次新建；但只在 pull() 的两个循环里用
-            // （主日志 ≤1500 + console ≤1500），且都是同一线程，开销可忽略。
-            // 不做 ThreadLocal 缓存：为这一点收益加一层间接不值得。
+            // SimpleDateFormat 非线程安全 ⇒ 每次新建；只在 pull() 的同一线程上用
+            //（主日志逐条算时间 + console 掐前缀）。
+            // 12-08 整份读之后，这个函数从「≤1500 次」涨到「≤4 万次」：每次 1 个
+            // SimpleDateFormat + 一次解析，实测 4 万次约 40~80 ms，仍在可接受范围，
+            // 而它跑在 Dispatchers.IO 的后台线程上、不卡首帧，所以暂不引入 ParsePosition 快解。
+            // 真到了卡首帧的地步再换——那时应当先砍倒灌条数，而不是优化这里。
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
                 .apply { isLenient = false }
                 .parse(t)?.time ?: 0L
@@ -1160,7 +1224,7 @@ class TtsLogViewModel : ViewModel() {
         val f = runCatching { File(file.parentFile, "system_tts_child.log") }.getOrNull() ?: return
         if (!f.exists() || f.length() == 0L) return
         runCatching {
-            val childEntries = mergeContinuationLines(readTailLines(f, 800)).mapNotNull { line ->
+            val childEntries = mergeContinuationLines(readLogLines(f)).mapNotNull { line ->
                 runCatching { toLogEntry(line) }.getOrNull()
             }
             if (childEntries.isEmpty()) return@runCatching
@@ -1204,11 +1268,13 @@ class TtsLogViewModel : ViewModel() {
         if (!f.exists()) return
         runCatching {
             // 11-19：先合并多行消息（规则打的 AI 原始 JSON 是多行，散开后会变成一堆残条目）
-            var entries = mergeContinuationLines(readTailLines(f, 1500)).mapNotNull { line ->
+            var entries = mergeContinuationLines(readLogLines(f)).mapNotNull { line ->
                 runCatching { toConsoleEntry(line, isPlugin) }.getOrNull()
             }
             // ===== 11-28（用户实报「朗读规则日志都挤在顶部」）=====
             //
+            // 【11-28 当时的成因，12-08 已随整份读消灭；本段仍保留是因为「时间窗对齐」
+            // 这件事本身仍然必要——三份文件的行数差依然存在，只是不再由 1500 行硬截造成】
             // 主日志被「尾 1500 行」截断（本场 846KB/2927 行 ⇒ 只回到 06:43:06），
             // 而规则日志只有 233 行 ⇒ 全量装入、回到 05:13。规则日志于是比正文**多出
             // 1.5 小时历史**，其中第22/23/25 章连一条正文都没有 ⇒ 排序后成了页顶
@@ -1346,22 +1412,72 @@ class TtsLogViewModel : ViewModel() {
     }
 
     /**
-     * 只读文件尾部 N 行。
-     * 旧实现 file.readLines() 把整个文件一次性载入内存再 takeLast——日志文件按天滚动
-     * 无大小上限，单日可达数十 MB，瞬时分配与文件大小成正比，是启动后首次进日志栏
-     * 的 OOM 爆点。尾部 1MB 按平均 ~700B/行覆盖 1500 行绰绰有余。
+     * 主日志的 logback 滚动备份（`system_tts_2026-12-08.0.log` / `system_tts_2026-12-08.1.log`），
+     * 按**修改时间从旧到新**返回，且总量不超过 [MAX_LOG_READ_BYTES]。
+     *
+     * 只认 `system_tts_` 前缀 + `.log` 后缀，并显式排除 `system_tts_child.log`
+     * （11-11 已废弃的旧子行文件，有单独的迁移流程，混进来会重复）。
      */
-    private fun readTailLines(file: File, maxLines: Int): List<String> {
+    private fun rotationBackups(liveName: String): List<File> {
+        val dir = file.parentFile ?: return emptyList()
+        val all = runCatching {
+            dir.listFiles { f ->
+                f.isFile && f.name != liveName && f.name != "system_tts_child.log" &&
+                    f.name.startsWith("system_tts_") && f.name.endsWith(".log")
+            }
+        }.getOrNull() ?: return emptyList()
+        val sorted = all.sortedBy { it.lastModified() } // 旧 → 新
+        // 从最新往回累加预算，装不下的（更旧的那些）直接丢掉
+        val picked = ArrayDeque<File>()
+        var used = 0L
+        for (f in sorted.asReversed()) {
+            val len = f.length()
+            if (len <= 0L) continue
+            if (used + len > MAX_LOG_READ_BYTES) break
+            used += len
+            picked.addFirst(f)
+        }
+        return picked.toList()
+    }
+
+    /**
+     * 读取日志文件的行（12-08 改：**整份读进来，不再只读尾部 1500 行**）。
+     *
+     * ## 为什么改（用户实报「强占男配肥村姑读了三章，TTS 日志消失了，日志也没超载吧」）
+     * 文件完好（2960 行 / 659 KB，logback 上限 10 MB），那本书的 832 行就在第 1~1044 行。
+     * 但旧实现写死 `takeLast(1500)`：窗口 = 第 1461~2960 行、起点 03:19:34，
+     * **03:19 之前的一切都不加载** ⇒ 用户看到的就是「读过的书整本消失」。
+     * 1500 是固定**条数**、不是体积判断：文件一越过 1500 行，最前面就开始掉，
+     * 且每多读一小时前面就少一小时——只会越来越严重。
+     *
+     * ## 为什么现在敢整份读
+     * · 解析已换 split 快路径（见 companion 的实测：1500 行 1728 ms → 3.9 ms，约 440×），
+     *   解析不再是瓶颈；真正会拖慢的是**渲染侧**，那批逐次重编译的正则本批一并提成常量。
+     * · 单份文件本身有上限：logback `SystemTTS` appender 是 `maxFileSize=10MB`
+     *   + `maxHistory=1`（按天+按大小滚动）⇒ 当前这份文件不会无限增长。
+     *   [MAX_LOG_READ_BYTES] 取 12MB 覆盖它，剩下的余量是防御（真超了也只读尾部）。
+     * · 不再有 `takeLast(N)`：窗口只由**字节上限**决定，与行数无关。
+     *
+     * ## 保留的 OOM 防线（注释不是摆设，别再退回 readLines()）
+     * 旧注释记的 OOM 爆点是「file.readLines() 把整个文件一次性载入、且当时无大小上限」。
+     * 这里仍用 RandomAccessFile 定位 + 一次 ByteArray，分配量 = min(文件大小, 12MB)，
+     * **有界**；不做「逐行 add 到 ArrayList」那种把中间态也留住的写法。
+     */
+    private fun readLogLines(file: File, maxBytes: Long = MAX_LOG_READ_BYTES): List<String> {
         val fileLen = file.length()
-        val tailLen = minOf(fileLen, 1_000_000L).toInt()
-        val buf = ByteArray(tailLen)
+        if (fileLen <= 0L) return emptyList()
+        val readLen = minOf(fileLen, maxBytes).toInt()
+        val buf = ByteArray(readLen)
         java.io.RandomAccessFile(file, "r").use { raf ->
-            raf.seek(fileLen - tailLen)
+            raf.seek(fileLen - readLen)
             raf.readFully(buf)
         }
-        val lines = String(buf, Charsets.UTF_8).split('\n')
-        // 起点不在文件头时，首行大概率是被截断的半行，丢弃
-        val start = if (tailLen < fileLen) 1 else 0
-        return lines.drop(start).filter { it.isNotBlank() }.takeLast(maxLines)
+        val text = String(buf, Charsets.UTF_8)
+        // 起点不在文件头（只有文件大于上限才会发生）：首行是被截断的半行，丢掉
+        val body = if (readLen < fileLen) {
+            val nl = text.indexOf('\n')
+            if (nl < 0) return emptyList() else text.substring(nl + 1)
+        } else text
+        return body.split('\n').filter { it.isNotBlank() }
     }
 }

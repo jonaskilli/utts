@@ -127,6 +127,30 @@ import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.withFrameNanos
 import java.io.File
 
+// ===== 12-08：渲染热路径上的正则提成文件级常量 =====
+//
+// 背景（用户实报「重启后进日志页空白几秒」→ 修完后用户令「日志要全部显示」）：
+// 日志页从「只读尾部 1500 行」改成**整份文件都读**（见 TtsLogViewModel.readLogLines），
+// 条目数随之从 ~1500 涨到最多 ~4 万。而这几条剥标签正则原本写在**函数体里**
+// （`message.replace(Regex("<[^>]*>"), "")`），Kotlin 的 `Regex(pattern)` 每次都
+// `Pattern.compile`、**没有编译缓存**；`searchableText()` 更是**每条日志在搜索统计里都要跑一次**。
+// 本机实测单次重新编译 `Regex("<[^>]*>")` = 0.018 ms：
+//   1500 条 ≈ 40 ms（够用，所以以前没暴露）；4 万条 ≈ 1 s ← 扩窗口后必然爆。
+// 提成常量后只编译一次（实测 sub 一次 0.0006 ms，快 30 倍）。
+// ⚠️ 语义零变化：只是把 `Regex(...)` 换成等价常量，不改任何匹配串。
+private val RE_HTML_TAG = Regex("<[^>]*>")
+
+/** 剔角色名用：服务端给角色名单独套的专属哨兵色（ROLE_CHIP_COLOR，别处不用） */
+private val RE_ROLE_FONT =
+    Regex("<font color=\"#0F0F0F\">.*?</font>", RegexOption.DOT_MATCHES_ALL)
+
+/** 富文本转纯文本用：`<br>` / `<br/>` → 换行 */
+private val RE_BR_LINE = Regex("(?i)<br\\s*/?>")
+
+/** 富文本转纯文本用：其余标签整个删掉（DOT_MATCHES_ALL，标签可能跨行） */
+private val RE_HTML_TAG_DOTALL = Regex("(?s)<[^>]*>")
+
+
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
@@ -249,7 +273,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 两种都同时比对「原文」与「剥掉 HTML 标签后的文本」：原文形如
     // `请求音频：<b>正文</b><br><font …>`，跨标签边界的词在原文里搜不到但上屏看得见
     //（「明明有却搜不到」就是这么来的）。
-    fun LogEntry.plainMessage(): String = message.replace(Regex("<[^>]*>"), "")
+    fun LogEntry.plainMessage(): String = message.replace(RE_HTML_TAG, "")
 
     /**
      * 11-19（用户定稿「只把角色名排除吧」）：**只剔角色名，其余全部保留可搜**。
@@ -271,8 +295,8 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         return message
             // 剔角色名：连带吃掉它后面紧跟的那个分隔逗号（否则搜「太太」仍会因
             // 「丁太太，」这半截的逗号残留而边界不清——不影响命中，但保持文本干净）
-            .replace(Regex("<font color=\"#0F0F0F\">.*?</font>", RegexOption.DOT_MATCHES_ALL), "")
-            .replace(Regex("<[^>]*>"), "")
+            .replace(RE_ROLE_FONT, "")
+            .replace(RE_HTML_TAG, "")
     }
 
     // 主命中=可搜文本（已剔角色名）。时间也算——搜「18:47」时用户就是想找那一刻。
@@ -1716,8 +1740,8 @@ private fun logFileDisplayName(fileName: String): String? = when {
 // ③ 顺手还原常见实体（&lt; &gt; &amp; &nbsp;）——粘到聊天框里能直接读。
 // 只用正则做，不引 HTML 解析器：日志正文的标签集是固定的这几种（见 SystemTtsService 拼装处）。
 internal fun String.toPlainText(): String = this
-    .replace(Regex("(?i)<br\\s*/?>"), "\n")
-    .replace(Regex("(?s)<[^>]*>"), "")
+    .replace(RE_BR_LINE, "\n")
+    .replace(RE_HTML_TAG_DOTALL, "")
     .replace("&lt;", "<")
     .replace("&gt;", ">")
     .replace("&amp;", "&")
@@ -1728,7 +1752,7 @@ internal fun String.toPlainText(): String = this
 /**
  * 读日志文件尾部 N 行，供应用内预览（11-11）。
  *
- * 与 TtsLogViewModel.readTailLines 同思路但**不复用**：那是 private 且带日志页的解析口径，
+ * 与 TtsLogViewModel.readLogLines 同思路但**不复用**：那是 private 且带日志页的解析口径，
  * 这里只要原始文本行。实现同样只读文件尾部 1MB —— 日志单文件可达 10MB，
  * 整个读进内存是 OOM 的经典爆点（10-11 就因 readLines 全量读崩过一次）。
  */

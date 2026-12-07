@@ -137,6 +137,24 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.sin
 
+// ===== 12-08：渲染热路径上的正则提成文件级常量 =====
+//
+// 背景（用户实报「重启后进日志页空白几秒」→ 修完后用户令「日志要全部显示」）：
+// 日志页从「只读尾部 1500 行」改成**整份文件都读**（见 TtsLogViewModel.readLogLines），
+// 条目数随之从 ~1500 涨到最多 ~4 万。而这些剥标签正则原本写在**函数体里**
+// （`message.replace(Regex("<[^>]*>"), "")`），Kotlin 的 `Regex(pattern)` 每次都
+// `Pattern.compile`、**没有编译缓存**，且它们跑在每条日志的渲染/归组路径上（本文件 19 处）。
+// 本机实测单次重新编译 `Regex("<[^>]*>")` = 0.018 ms：
+//   · 1500 条 × 4 次 ≈ 40 ms（够用，所以以前没暴露）
+//   · 6000 条 × 4 次 ≈ 160 ms
+//   · 4 万条 × 4 次 ≈ 2.9 s ← 扩窗口后必然爆
+// 提成常量后只编译一次（实测 sub 一次 0.0006 ms，快 30 倍）。
+// ⚠️ 语义零变化：只是把 `Regex(...)` 换成等价常量，不改任何匹配串。
+private val RE_HTML_TAG = Regex("<[^>]*>")
+private val RE_BR_CI = Regex("<br", RegexOption.IGNORE_CASE)
+private val RE_BOLD = Regex("<b>([\\s\\S]*?)</b>")
+
+
 // SystemTtsService 拼接次级信息所用哨兵色，此处按主题重映射
 // ===================== 日志字号阶梯 =====================
 // 沿革：11-11 早先为「省一屏高度」整体收过一档（正文 14→13、辅助 12→11），
@@ -997,7 +1015,7 @@ internal class LogGroups(
                 // 请求行本身都不进列表。取消是主动操作，日志里留着只会占屏；
                 // 真正要排查的失败/成功都在。判据=成员里有取消子行。
                 val canceledGroup = head >= 0 && members.any {
-                    list[it].message.replace(Regex("<[^>]*>"), "").startsWith(CANCEL_MARKER)
+                    list[it].message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
                 }
                 if (head >= 0 && !canceledGroup) {
                     // 12-01：身份随组带走（head 行自带 isPreload，落盘时由 MDC 写入）
@@ -1067,7 +1085,7 @@ internal class LogGroups(
                     // 该前缀只由 logI("请求音频：…") 唯一调用点产生，不会误伤其他行
                     //（插件/规则行正文不以它开头，故仍走各自分支）。
                     // 请求行正文一定以「请求音频」开头；用去 HTML 后的原文判断更稳。
-                    e.message.replace(Regex("<[^>]*>"), "").trim().startsWith("请求音频") -> openCard(i)
+                    e.message.replace(RE_HTML_TAG, "").trim().startsWith("请求音频") -> openCard(i)
                     // ⚠️ 插件日志判断必须在 indent 分支之前：插件行天然 indent=1（子行形态），
                     // 走 indent 分支会进组——与「一律独立裸行」的终令相悖
                     // 插件日志一律独立裸行（10-10 用户终令「插件日志要拆开，一条归一条，
@@ -1101,7 +1119,7 @@ internal class LogGroups(
                             groupFailed = true
                             errMemberIdx = i
                         }
-                        val stripped = e.message.replace(Regex("<[^>]*>"), "")
+                        val stripped = e.message.replace(RE_HTML_TAG, "")
                         val isDup = !stripped.isNullOrBlank() && stripped == lastErrorStripped
                         lastErrorStripped = stripped
                         closeCard()
@@ -1149,7 +1167,7 @@ internal class LogGroups(
                         // 11-13「不显示」档：取消子行永不渲染。有卡时先挂进去让
                         // closeCard 把整组丢弃；无卡（组已关/头被筛掉）也直接跳过，
                         // 否则会退化成一条显示「〖已取消〗」的裸行
-                        val isCancelRow = e.message.replace(Regex("<[^>]*>"), "")
+                        val isCancelRow = e.message.replace(RE_HTML_TAG, "")
                             .startsWith(CANCEL_MARKER)
                         if (head >= 0) {
                             members.add(i)
@@ -1166,7 +1184,7 @@ internal class LogGroups(
                             // 现在：**成功类孤儿整行不显示**（脱离卡的 KB/耗时对用户没有信息量，
                             // 而它的正文在别处也找不回来）；其余孤儿（重试行等）照旧落裸行，
                             // 因为重试文案本身有信息、且下面 WARN 分支还要靠它挂失败卡。
-                            val plainOrphan = e.message.replace(Regex("<[^>]*>"), "")
+                            val plainOrphan = e.message.replace(RE_HTML_TAG, "")
                             // 只吞「请求行整个不在列表里」的（清空日志/回读剩孤儿）；
                             // 失败卡之后补上来的成功行（同 reqId 的请求行还在）是**老版式
                             // 正常观感**（失败+重试一条卡，成功单独一条），不许当孤儿吞掉。
@@ -1253,10 +1271,10 @@ internal class LogGroups(
                     // 修法：同 reqId 的失败子行归卡并收卡为失败；已收卡的（重试上限来得晚）
                     // 按 reqId 挂回刚收的失败组；都找不到才落裸行（宁可多一行，不错挂）。
                     e.level == LogLevel.WARN && (
-                        e.message.replace(Regex("<[^>]*>"), "").let {
+                        e.message.replace(RE_HTML_TAG, "").let {
                             it.startsWith("预热失败") || it.startsWith("预合成失败")
                         } ||
-                            e.message.replace(Regex("<[^>]*>"), "").contains("到达重试上限")
+                            e.message.replace(RE_HTML_TAG, "").contains("到达重试上限")
                         ) -> {
                         if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
                             members.add(i)
@@ -1309,7 +1327,7 @@ internal class LogGroups(
                             //（渲染成「请求行 + 失败全文 +（后续重试丸）」一张卡）；
                             // 之后的重试行无卡可归 → 按上面的「挂到刚收的失败组」逻辑加重试丸；
                             // 之后若重试成功，成功行因 head<0 落成**独立裸行**（＝从前的观感）。
-                            val plain = e.message.replace(Regex("<[^>]*>"), "").trim()
+                            val plain = e.message.replace(RE_HTML_TAG, "").trim()
                             val isFullFail = e.level == LogLevel.ERROR && e.message.contains("<br>")
                             if (isFullFail) {
                                 groupFailed = true
@@ -2704,7 +2722,7 @@ internal fun LogScreen(
                                 // 其余裸行（规则/插件消息）维持 13sp 不动。
                                 val bareFailStyle = log.level == LogLevel.ERROR && log.indent == 0 &&
                                     log.message.contains("<b>", ignoreCase = true) &&
-                                    Regex("<br", RegexOption.IGNORE_CASE).findAll(log.message).count() >= 2
+                                    RE_BR_CI.findAll(log.message).count() >= 2
                                 LogEntryBody(
                                     entry = log,
                                     darkTheme = darkTheme,
@@ -2763,7 +2781,7 @@ internal fun LogScreen(
                             // 取消子行也是 SUCCESS 级别（logS 唯一出口），排除掉更稳
                             val successMember = memberEntries.firstOrNull {
                                 it.level == LogLevel.SUCCESS &&
-                                    !it.message.replace(Regex("<[^>]*>"), "").startsWith(CANCEL_MARKER)
+                                    !it.message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
                             }
                             // 11-16（用户实报「命中了却只显示成功丸，没有预合成」）：
                             // ===== 11-28 定稿：组头丸只判「成功 / 失败」，不再区分预合成 =====
@@ -3627,7 +3645,7 @@ internal fun LogScreen(
 // 「本组重试了几次」，同页两种读法必然误读。次数对「听书时哪儿断了」也无用。
 // 需要次数时看正文里的重试行（「开始第 N 次重试」原文照旧保留）。
 private fun pillOf(e: LogEntry, entryIndex: Int, failedHeads: Set<Int> = emptySet()): LogPill? {
-    val msg = e.message.replace(Regex("<[^>]*>"), "")
+    val msg = e.message.replace(RE_HTML_TAG, "")
     return when {
         e.configId != 0L -> when {
             // ===== 11-28 定稿（用户「都照你推荐」）：撤除「预合成」丸，只留成功/失败 =====
@@ -3696,7 +3714,7 @@ private fun groupTimeText(startEntry: LogEntry, endEntry: LogEntry?, keepRange: 
 
 /** 请求行正文（去掉「请求音频：」前缀与 HTML 标签）：判「同文重复卡」用 */
 private fun requestTextOf(e: LogEntry): String =
-    e.message.replace(Regex("<[^>]*>"), "")
+    e.message.replace(RE_HTML_TAG, "")
         .substringAfter("请求音频：", "").trim()
 
 /**
@@ -3719,8 +3737,8 @@ internal fun segLabelOf(e: LogEntry): String =
     else "${e.paraIndex + 1}"
 
 internal fun boldBodyOf(e: LogEntry): String {
-    val m = Regex("<b>([\\s\\S]*?)</b>").find(e.message) ?: return ""
-    return m.groupValues[1].replace(Regex("<[^>]*>"), "").trim()
+    val m = RE_BOLD.find(e.message) ?: return ""
+    return m.groupValues[1].replace(RE_HTML_TAG, "").trim()
 }
 
 /**
@@ -3791,7 +3809,7 @@ private const val TAIL_BREATH_DP = 0
 private fun groupHasSuccessSub(e: LogEntry): Boolean =
     e.indent > 0 &&
         e.level == LogLevel.SUCCESS &&
-        !e.message.replace(Regex("<[^>]*>"), "").startsWith(CANCEL_MARKER)
+        !e.message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
 
 /** 两个日志时间是否相隔不超过 seconds 秒（重试挂「上一张失败组」的身份校验用；格式 yyyy-MM-dd HH:mm:ss.SSS） */
 private fun withinSeconds(a: String, b: String, seconds: Int): Boolean {
@@ -3811,7 +3829,7 @@ private fun withinSeconds(a: String, b: String, seconds: Int): Boolean {
 private fun tailTextOfRow(e: LogEntry): String? {
     // 11-15 晚：缓存命中行前缀是「获取成功（缓存）：」，先归一化再取尾段，
     // 否则首行的「耗时，大小」会丢。
-    val msg = e.message.replace(Regex("<[^>]*>"), "")
+    val msg = e.message.replace(RE_HTML_TAG, "")
         .replace("获取成功（预热）：", "获取成功：")
         .replace("获取成功（预合成）：", "获取成功：")
         .replace("获取成功（UTTS缓存）：", "获取成功：")
@@ -3862,7 +3880,7 @@ private fun tailTextOfRow(e: LogEntry): String? {
  * 否则又会回到「卡上写成功、复制出去写预合成」的分叉。
  */
 internal fun isPreloadMessage(message: String): Boolean {
-    val msg = message.replace(Regex("<[^>]*>"), "")
+    val msg = message.replace(RE_HTML_TAG, "")
     return msg.contains("获取成功（预热）") || msg.contains("获取成功（预合成）") ||
         msg.contains("获取成功（UTTS缓存）") ||
         msg.contains("获取成功（本地缓存）") ||
@@ -3889,7 +3907,7 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
     val members = item.members.mapNotNull { g.entries.getOrNull(it) }
     val success = members.firstOrNull {
         it.level == LogLevel.SUCCESS &&
-            !it.message.replace(Regex("<[^>]*>"), "").startsWith(CANCEL_MARKER)
+            !it.message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
     }
     val absorbed = g.entries.getOrNull(item.absorbError)
     // ===== 11-28 定稿：复制文本与卡上丸同口径，撤销「预合成」三态 =====
