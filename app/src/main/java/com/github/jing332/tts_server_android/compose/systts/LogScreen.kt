@@ -727,47 +727,90 @@ internal class LogGroups(
                     if (e.reqId.isEmpty() || e.paraIndex < 0) continue
                     if (!reqSegOf.containsKey(e.reqId)) reqSegOf[e.reqId] = e.paraIndex
                 }
-                // ===== 12-07（用户实拍「重读一遍的卡插进上一遍中间」）：章内加「遍」排序层 =====
+                // ===== 12-07（用户实拍「重读的卡插进上一遍中间」＋「底部看不到最新合成」）=====
                 //
-                // ## 现场
+                // ## 现场一：重读的卡插进上一遍中间
                 // 同一章读两遍（中间清空音频缓存、换发音人重读），第二遍的卡按段号
                 // 插进第一遍段4与段5之间。数据层没合并——两张卡 reqId 各自独立——
-                // 纯属排序键撞车：键里「第几遍朗读」这个维度不存在，同章同段号的两笔
-                // 必然按段号互相穿插（时间只是同段号内的末位键，管不了跨段插入）。
+                // 纯属排序键撞车：键里「第几遍朗读」这个维度不存在。
                 //
-                // ## 修法：书 → 章 → 遍 → 段号 → 时间
-                // 按首见下标扫，同章内满足任一 ⇒ 开新遍（pass+1）：
-                //   ① 与上一行隔了 3 分钟以上（隔久了回头重读/暂停很久再继续）；
-                //   ② 本行是播放请求（非预合成、带段号）、段号在本遍已出现过，
-                //      且与上一行隔了 5 秒以上（清缓存后马上重读；5 秒挡住同段
-                //      并发双卡——双角色同段两笔只差几十毫秒，不构成重读）。
-                // 预合成行（isPreload）不切遍：预取让落盘顺序乱（11-30「段9夹在
-                // 段5和段6之间」那批），若参与判定，乱序到达的旧段号会被误判成重读；
-                // 且 playedSegs 只收播放行，预合成先到的旧段号也不会让后续播放行误判。
-                // 无段号行（规则行/章首宣告/子行）跟定当前遍，只参与①的间隔判定。
-                // ① 的间隔基线用「任意行」而不只段号行：重读的章首宣告比第一笔请求
-                // 早落盘（竞态，见 11-22 注），只认段号行会把宣告行留到旧遍章首。
-                // 正常连读、暂停几分钟再继续（段号不回头、间隔不足 3 分钟）行为与
-                // 旧版一致。请求行的受理抖动是毫秒级（受理即日志，慢的是合成不是
-                // 受理），5 秒闸门不会把 11-30 那种落盘乱序误判成重读。
-                // 阈值 12-07 用户拍板：3 分钟 / 5 秒，仅此一处使用。
+                // ## 现场二（用户当场追问）：底部看不到刚合成的日志
+                // 读 A 书 2~5 章 → 换 B 书 → 清缓存重读 A 书第 2 章：新合成的行被
+                // 书名的**首见顺序**塞回 A 书那一块（列表顶部），拉到最底看到的还是
+                // B 书的旧日志。只要「书」比「遍」高一层，这个问题必然存在。
+                //
+                // ## 修法：遍 → 书 → 章 → 段号 → 时间
+                // ① 遍按时间先后推进：新一遍整体排在旧一遍之后 ⇒ 底部永远是最新那
+                //    一遍（对上用户口径「拉到最底下就是实时日志」）。
+                // ② 遍内仍按 书 → 章 → 段 排（11-23 定稿的正文顺序不受影响）。
+                // ③ 重读的卡属于新的一遍 ⇒ 不会再插进旧遍的段与段之间。
+                //
+                // 开新一遍的判据（任一，按时间序扫一遍）：
+                //   · 与上一行隔了 3 分钟以上（用户拍板）；
+                //   · 回到本遍**已读过**的书章（换书后回来重读 / 重读同一章）；
+                //   · 播放请求的段号**比本遍该章已读到的最大段号还小**（段号倒退）：
+                //     清缓存后重读、跳回前面已读段，都属于这一条；用「倒退」而不是
+                //     「出现过 + 间隔 5 秒」，是因为同段双角色并发时后一笔请求可能
+                //     晚于前一笔 5 秒以上，按间隔判会把同一段的第二笔误切成新一遍。
+                // ⚠️ 预合成行（isPreload）不参与后两条判定、也不记「已读过」：预取会让
+                //    下一章的行提前插进时间序，若让它把该章记上，正常连读到那一章时会被
+                //    误判成重读、每章都切成新一遍。① 的间隔基线仍用任意行（含预合成）。
+                // ⚠️ 同 reqId 的行强制同遍（取首见）：否则排序把一张卡的行拆到两遍、
+                //    regroupByReqId 再把整卡拽回首条位置，等于白改（与 11-30 reqSegOf 同理）。
+                // 阈值 12-07 用户拍板：3 分钟，仅此一处使用。
                 val PASS_LONG_GAP_MS = 3 * 60_000L
-                val PASS_REREAD_GAP_MS = 5_000L
                 val tsFmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
                 // 行时间→毫秒（现场与落盘同格式，见 SystemTtsService 的 time 生成处）。
                 // 只做差值比较，统一按 UTC 折算不影响结果；解析失败的行置 MIN_VALUE，
-                // 不参与两个间隔判定（也不会污染 lastRowMs 基线）。
+                // 不参与间隔判定（也不污染间隔基线）。
                 val tsMs = LongArray(n) { i ->
                     runCatching {
                         java.time.LocalDateTime.parse(input[i].time, tsFmt)
                             .toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
                     }.getOrDefault(Long.MIN_VALUE)
                 }
+                // 遍号预扫：input 已按时间排序（TtsLogViewModel.filteredLogs 保证），顺扫即可。
+                val sessOf = IntArray(n)
+                run {
+                    var sess = 0
+                    var prevMs = Long.MIN_VALUE
+                    val seenChapters = HashSet<String>()          // 本遍已读过的书章（只记播放行）
+                    val maxSegOf = HashMap<String, Int>()          // 书章 → 本遍已读到的最大段号
+                    for (i in 0 until n) {
+                        val e = input[i]
+                        val b = bookOf(i)
+                        val c = chapterOf(i)
+                        val ms = tsMs[i]
+                        // 无书章的系统行不推进遍号（它们没有「在读哪一章」的语义）
+                        if (b.isNotBlank() || c.isNotBlank()) {
+                            val sc = "$b\u0000$c"
+                            val gap = if (prevMs != Long.MIN_VALUE && ms != Long.MIN_VALUE) {
+                                ms - prevMs
+                            } else Long.MIN_VALUE
+                            val backToReadChapter = !e.isPreload && seenChapters.contains(sc)
+                            val segWentBack = !e.isPreload && e.paraIndex >= 0 &&
+                                (maxSegOf[sc]?.let { e.paraIndex < it } == true)
+                            val longGap = gap != Long.MIN_VALUE && gap > PASS_LONG_GAP_MS
+                            if (longGap || backToReadChapter || segWentBack) {
+                                sess++
+                                seenChapters.clear()
+                                maxSegOf.clear()
+                            }
+                            if (!e.isPreload) {
+                                seenChapters.add(sc)
+                                if (e.paraIndex >= 0) {
+                                    val cur = maxSegOf[sc]
+                                    if (cur == null || e.paraIndex > cur) maxSegOf[sc] = e.paraIndex
+                                }
+                            }
+                        }
+                        sessOf[i] = sess
+                        if (ms != Long.MIN_VALUE) prevMs = ms
+                    }
+                }
+                // 同一 reqId 的行沿用首见遍号（见上方 ⚠️）
+                val reqSessOf = HashMap<String, Int>()
                 val keys = ArrayList<IntArray>(n)
-                var curPass = 0
-                var curPassKey = ""                // 当前遍所属书章；换书/换章遍号归零
-                var lastRowMs = Long.MIN_VALUE     // 本章上一行的时间（①②共用基线）
-                val playedSegs = HashSet<Int>()    // 本遍已出现过的段号（只收非预合成的播放行）
                 for (i in 0 until n) {
                     val e = input[i]
                     // 书章皆空 ⇒ 用时间邻近继承值（见上方 11-28 晚注释）。
@@ -775,42 +818,22 @@ internal class LogGroups(
                     val b = bookOf(i)
                     val c = chapterOf(i)
                     if (b.isBlank() && c.isBlank()) {
-                        keys.add(intArrayOf(SYSTEM_ROW_BOOK_RANK, 0, 0, 0, i))
+                        // 系统行沉底：遍号取 MAX，保证排在所有真实朗读之后
+                        keys.add(intArrayOf(Int.MAX_VALUE, SYSTEM_ROW_BOOK_RANK, 0, 0, i))
                         continue
                     }
-                    val bk = bookSeq.getOrPut(b) { bookSeq.size }
-                    val ck = chapSeq.getOrPut("$b\u0000$c") { chapSeq.size }
+                    val sess = if (e.reqId.isEmpty()) sessOf[i]
+                    else reqSessOf.getOrPut(e.reqId) { sessOf[i] }
+                    // 书序/章序**按遍重新取首见**：别的遍里读过的同名书章不能共享名次，
+                    // 否则新一遍的书会被旧遍的名次拉回前面（正是现场二那个问题）。
+                    val bk = bookSeq.getOrPut("$sess\u0000$b") { bookSeq.size }
+                    val ck = chapSeq.getOrPut("$sess\u0000$b\u0000$c") { chapSeq.size }
                     val sc = "$b\u0000$c"
-                    if (sc != curPassKey) {
-                        // 换书/换章：遍号重开，间隔基线清掉（跨章的长间隔不切遍）
-                        curPassKey = sc
-                        curPass = 0
-                        playedSegs.clear()
-                        lastRowMs = Long.MIN_VALUE
-                    }
-                    val ms = tsMs[i]
-                    if (
-                        lastRowMs != Long.MIN_VALUE && ms != Long.MIN_VALUE &&
-                        ms - lastRowMs > PASS_LONG_GAP_MS
-                    ) {
-                        // ① 隔了 3 分钟以上：新一遍
-                        curPass++
-                        playedSegs.clear()
-                    } else if (
-                        !e.isPreload && e.paraIndex >= 0 &&
-                        lastRowMs != Long.MIN_VALUE && ms != Long.MIN_VALUE &&
-                        ms - lastRowMs > PASS_REREAD_GAP_MS &&
-                        e.paraIndex in playedSegs
-                    ) {
-                        // ② 播放请求段号回头 + 与上一行隔了 5 秒以上：清缓存后马上重读
-                        curPass++
-                        playedSegs.clear()
-                    }
-                    if (ms != Long.MIN_VALUE) lastRowMs = ms
-                    if (!e.isPreload && e.paraIndex >= 0) playedSegs.add(e.paraIndex)
+                    // 段号继承也按遍分开：否则新一遍的章首规则行会继承上一遍的段号
+                    val ssc = "$sess\u0000$sc"
                     val seg = when {
                         e.paraIndex >= 0 -> {
-                            segCarry[sc] = e.paraIndex
+                            segCarry[ssc] = e.paraIndex
                             e.paraIndex
                         }
                         // ===== 11-23 23:4x（用户实拍「【书章就绪】跑到章尾」）=====
@@ -828,10 +851,10 @@ internal class LogGroups(
                         // 必须同键，否则 regroupByReqId 会把整张卡拽到错误位置（见上方注释）。
                         // 查不到（旧行无段号 / 无 reqId 的规则行）才退回同章就近继承。
                         else -> reqSegOf[e.reqId]
-                            ?: segCarry[sc]
+                            ?: segCarry[ssc]
                             ?: ((firstSegOfChapter[sc] ?: 0) - 1)
                     }
-                    keys.add(intArrayOf(bk, ck, curPass, seg, i))
+                    keys.add(intArrayOf(sess, bk, ck, seg, i))
                 }
                 keys.sortWith(
                     compareBy<IntArray> { it[0] }.thenBy { it[1] }.thenBy { it[2] }
