@@ -32,6 +32,61 @@ class TtsLogViewModel : ViewModel() {
         /** 短时间戳（U阅 appLog 同款）：`11-19 00:38:56` */
         private val TS_SHORT = Regex("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d")
 
+        /** 主日志时间列：`2026-11-19 00:38:56.648`（毫秒必须三位，与 logback 落盘一致） */
+        private val RE_TIME_FULL = Regex("^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}$")
+
+        /** 日志级别列：`INFO` / `WARN`（logback `%-5level`，已 trim） */
+        private val RE_LEVEL = Regex("^[A-Z]+$")
+
+        /** reqId 列：`r` + 2~23 位小写字母数字（落盘格式见 SysttsFilter 的 MDC） */
+        private val RE_REQID = Regex("^r[0-9a-z]{2,23}$")
+
+        // ===== 12-08（用户实报「重启后进日志页要空白几秒才显示」）：解析正则只编译一次 =====
+        //
+        // ## 现场
+        // 重启 App 后**首次**进日志页，列表要空白几秒才有内容（切栏不复现——VM 挂在页面
+        // 生命周期上，只有进程重启才重建 → 才重新 pull）。
+        //
+        // ## 根因：主日志逐行解析，而正则写在函数体里
+        // `pull()` 回读三份日志共 2408 行（system_tts 尾 1500 + plugin 767 + speech_rule 141）；
+        // console 两份走 `toConsoleEntry`（split，便宜），主日志 1500 行走 `toLogEntry`。
+        // 那四条正则原本写在**函数体内**（`Regex("…").find(line)`），而 Kotlin 的
+        // `Regex(pattern)` 每次都 `Pattern.compile`，**没有任何编译缓存**
+        // ⇒ 每行都要重新编译 1~3 条重正则，再拿去做带回溯的匹配。
+        //
+        // ## 实测（本机同款 ARM，拿真机 system_tts.log 的尾 1500 行跑同一批数据）
+        //   · 每行重新 compile + 匹配：**1728 ms**
+        //   · 同一正则预先编译好、只匹配：**1222 ms**（⇒ 编译约占 30%）
+        //   · 单次编译 0.34~0.75 ms ⇒ 1500~2400 次编译 = 0.5~1.8 s 纯编译开销
+        //   · 把 .*? 收成 [^|]* 消掉回溯：1135 ms → **145 ms**（快 8 倍，命中数完全一致）
+        // Python re 是 C 实现；Android 的 `java.util.regex` 同类模式一般还要慢 2~5 倍
+        // ⇒ 用户看到的「几秒」就是这一段。
+        //
+        // ## 修法（两级，行为逐字不变）
+        // ① 四条正则提成下面的常量，进程内只编译一次；
+        // ② 占绝对多数的「带 § 书章」行走 [fastMainLogEntry] 的 split 快路径——**不碰正则**；
+        //    真机 system_tts.log 实测 1500/1500 行都是这种。
+        // ③ 少数残留行（MDC 全空的系统行、09-08 老格式、纯三段旧格式）才落到常量正则兜底，
+        //    量级只有几十条，编译一次后不再重复付出。
+        private val RE_LOG_11 = Regex(
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(.*)$"
+        )
+        private val RE_LOG_7 = Regex(
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
+        )
+        private val RE_LOG_5 = Regex(
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d+)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
+        )
+        private val RE_LOG_MDC_EMPTY = Regex(
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*\\|\\s*\\|\\s*(.*)$"
+        )
+
+        /** 失败指纹用：去 HTML 标签（`<font …>` / `<br>` 等） */
+        private val RE_HTML_TAG = Regex("<[^>]*>")
+
+        /** 失败指纹用：插件内部重试序号 `[0]` / `[1]`（不是失败原因，须去掉才折得起来） */
+        private val RE_RETRY_SEQ = Regex("\\[\\d+]")
+
         // 内存日志滑动窗口上限：旧值50万条，插件日志每条可达数KB，长会话直接吃满256MB堆
         // （装机实测 OOM：画列表项时连80字节都分配失败）。完整历史仍由磁盘
         // cache/log/system_tts.log 承载，内存只保最近段。超限后按批裁最旧，不清空全部
@@ -464,9 +519,11 @@ class TtsLogViewModel : ViewModel() {
 
     /** 失败原因指纹（同因判据）；空正文返回 null=不参与合并 */
     private fun failureFingerprint(message: String): String? {
+        // 12-08：两条正则改用常量（原写法在函数体里 `Regex("…")`，每调用一次重编译一次；
+        // 本方法在每条 WARN/ERROR 进来时被调 1~2 次，是回读期的第二处编译开销）
         val s = message
-            .replace(Regex("<[^>]*>"), "")
-            .replace(Regex("\\[\\d+]"), "") // 插件内部重试序号 [0]/[1]
+            .replace(RE_HTML_TAG, "")
+            .replace(RE_RETRY_SEQ, "") // 插件内部重试序号 [0]/[1]
             .trim()
         return s.ifEmpty { null }
     }
@@ -694,6 +751,122 @@ class TtsLogViewModel : ViewModel() {
     }
 
 
+    /**
+     * 主日志「带 § 书章」行的 split 快路径（12-08 新增，治「重启后进日志页空白几秒」）。
+     *
+     * ## 为什么可以不走正则
+     * logback 的 SystemTTS appender 是按固定列宽写的（见 assets/logback.xml 的 pattern）：
+     * ```
+     * time | LEVEL | configId | roleName | §book | chapter | reqId | para | paraTotal | isPreload | msg
+     * ```
+     * 「正文永远在最后一列、中间列都不会含 ` | `」是这个格式的既定契约——所以**按 ` | ` 切**，
+     * 给最后一列设 limit，就能无损还原，不需要非贪婪匹配 + 回溯。
+     *
+     * ## 与原来那四条正则的**判据逐条对齐**（不许放宽，放宽会吃掉别的格式）
+     * · 时间列必须严格是 `yyyy-MM-dd HH:mm:ss.SSS`（原正则的 `\\.\\d{3}` 是硬要求）；
+     * · 级别列必须全大写字母（原正则 `[A-Z]+`）；
+     * · configId 列可空、非空时必须是数字（原正则 `(\\d*)`）；
+     * · 第 5 列必须带 `§` 书章标记（原正则的 `§` 是这一族的唯一判别）；
+     * · 11 段式要**先校验 reqId / para / paraTotal / isPreload 四列**（reqId 为空或以 r 开头
+     *   且长 3~24、para/paraTotal 为数字或空、isPreload 为 true 或空），校验不过就当 7 段式；
+     *   10 段式（11-21 之前的九段式，无 isPreload）同理校验前三列。这正是原代码
+     *   「r1 先于 r2、且 r1 靠这几列认出来」的等价实现，避免把
+     *   「正文里含 ` | ` 的 7 段式行」误吞成 11 段式。
+     * · 其余段数（<7）一律返回 null，交回 [toLogEntry] 尾部的常量正则兜底——**宁可慢一点，也不猜**。
+     *
+     * ## 已记账的坑（12-08 首版踩过，别再改回去）
+     * 首版是「先定位 §、再切 § 之前那截当头部」。它在 configId 与 roleName **同时为空**的行上
+     * 翻车（`… | DEBUG |  |  | §书 …`）：两个空列连成 ` |  | `，分隔符的尾空格与后一个分隔符
+     * 的首空格粘在一起，从头里切出来的第 4 列就丢了 ⇒ 整行被判「非 4 段」放弃。
+     * 真机 system_tts.log 1500 行里 **1383 行**是这种，快路径命中率只剩 7.8%（字段仍全对，
+     * 但性能目标没达成）。整行 split 没有这个问题——空字段是如实切出来的。
+     */
+    private fun fastMainLogEntry(line: String, indent: Int): LogEntry? {
+        // ⚠️ 必须**整行**切，不能「先截到 § 再切头部」：logback 的 pattern 里 configId 与
+        // roleName 常常同时为空，落盘成 `… | DEBUG |  |  | §书 …`——两个空列连在一起
+        // （` |  | `）。若从 § 往前找那根竖线，分隔符自带的尾空格与前一个分隔符的首空格
+        // 会粘成一段，头部的第 4 列（roleName）就丢了，整行被判成「非 4 段」而放弃。
+        // （12-08 实测：system_tts.log 1500 行里 1383 行是这种，快路径只剩 7.8% 命中。）
+        // 整行 split 没有这个问题：`"a | b |  |  | c".split(" | ")` 的空字段是如实切出来的。
+        // limit=11 = 11 段式的列数上限；「正文永远在最后一列」保证正文里的 ` | ` 不会被切开。
+        val p = line.split(" | ", limit = 11)
+        if (p.size < 7) return null
+        val time = p[0].trim()
+        if (!RE_TIME_FULL.matches(time)) return null
+        val level = p[1].trim()
+        if (!RE_LEVEL.matches(level)) return null
+        val configIdSeg = p[2].trim()
+        if (configIdSeg.isNotEmpty() && configIdSeg.toLongOrNull() == null) return null
+        // 第 5 列（0-based 4）必须是 § 书章标记；不是就说明这不是主日志新格式行（MDC 全空
+        // 系统行、09-08 老格式等），交回下方常量正则兜底
+        if (!p[4].startsWith("§")) return null
+        val configId = configIdSeg.toLongOrNull() ?: 0L
+        val roleName = p[3].trim()
+        val bookName = p[4].substring(1)
+        val chapterTitle = p[5].trim()
+
+        fun build(
+            message: String,
+            reqId: String = "",
+            paraIndex: Int = -1,
+            paraTotal: Int = 0,
+            isPreload: Boolean = false,
+        ): LogEntry = LogEntry(
+            level = level.toLogLevel(),
+            time = time,
+            message = message,
+            configId = configId,
+            roleName = roleName,
+            bookName = bookName,
+            chapterTitle = chapterTitle,
+            reqId = reqId,
+            paraIndex = paraIndex,
+            paraTotal = paraTotal,
+            isPreload = isPreload,
+            indent = indent,
+        )
+
+        // 11 段式：11-21 起（末尾多一列 isPreload）。四列都要自洽才认——这与原代码
+        // 「r1 先于 r2、且 r1 靠 reqId/para 三列认出来」是同一个判据，不许放宽：
+        // 放宽会把「正文里含 ` | ` 的 7 段式行」误吞成 11 段式。
+        if (p.size == 11) {
+            val reqId = p[6].trim()
+            val paraSeg = p[7].trim()
+            val totalSeg = p[8].trim()
+            val preloadSeg = p[9].trim()
+            val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
+                (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
+                (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null) &&
+                (preloadSeg.isEmpty() || preloadSeg == "true")
+            if (ok) return build(
+                message = p[10],
+                reqId = reqId,
+                paraIndex = paraSeg.toIntOrNull() ?: -1,
+                paraTotal = totalSeg.toIntOrNull() ?: 0,
+                isPreload = preloadSeg == "true",
+            )
+        }
+        // 九段式（11-21 加 isPreload 之前的历史行）：10 列，最后是正文
+        if (p.size == 10) {
+            val reqId = p[6].trim()
+            val paraSeg = p[7].trim()
+            val totalSeg = p[8].trim()
+            val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
+                (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
+                (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null)
+            if (ok) return build(
+                message = p[9],
+                reqId = reqId,
+                paraIndex = paraSeg.toIntOrNull() ?: -1,
+                paraTotal = totalSeg.toIntOrNull() ?: 0,
+            )
+        }
+        // 其余（7~9 段，或上面校验没过的）：一律按 r2 的 7 段式解释——
+        // `§书 | 章 | 正文`，正文从第 7 列起全量重组（正文里含的 ` | ` 原样拼回）。
+        // limit=11 保证只有最后一列含 ` | `，join 回去与原文逐字相同。
+        return build(message = p.drop(6).joinToString(" | "))
+    }
+
     private fun toLogEntry(line: String): LogEntry {
         // 11-13 修「获取成功」孤行（用户实报：上一行请求音频已有成功标志，下一行又
         // 单独一条获取成功）：logS 落盘时 indent **没写进行格式**（见
@@ -732,6 +905,11 @@ class TtsLogViewModel : ViewModel() {
             // 由 LogScreen 的 absorbError 单独吸收，标成子行反而会把老版式拆坏。
             (line.contains("开始第 ") && line.contains("次重试")) ||
             line.contains(com.github.jing332.tts_server_android.service.systts.SystemTtsService.CANCEL_CHILD_MARKER)
+        // ===== 12-08：先走 split 快路径 =====
+        // 真机 system_tts.log 实测 1500/1500 行都带 § 书章，全被下面接住；
+        // 不命中（MDC 全空的系统行 / 09-08 老格式 / 纯三段旧格式）才落到常量正则兜底。
+        fastMainLogEntry(line, if (isAcquiredSuffix) 1 else 0)?.let { return it }
+
         // 11-13：带请求实例 id 的新格式（本次改造）——
         //   time | LEVEL | configId | roleName | §book | chapter | reqId | message
         // reqId 列可为空（旧行/无关联行）。判别：§ 段之后的第一个 " | " 分出的第 3 段
@@ -741,9 +919,8 @@ class TtsLogViewModel : ViewModel() {
         // 两段可为空（旧格式行/子行占位）——reqId 后允许接「 |  |  | 正文」或
         // 「 | 数字 | 数字 | 正文」；为兼容 reqId 老格式（reqId 后直接是正文），
         // para 两段整体可选：先试八段新式，不中再落回六段老式。
-        Regex(
-            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(.*)$"
-        ).find(line)?.let { m ->
+        // 12-08：正则改为常量（原先写在函数体里，每行都重编译一次，见 companion 里的实测数据）
+        RE_LOG_11.find(line)?.let { m ->
             return LogEntry(
                 level = m.groupValues[2].toLogLevel(),
                 time = m.groupValues[1],
@@ -766,9 +943,7 @@ class TtsLogViewModel : ViewModel() {
         // 判别靠 bookName 前的固定标记 §：旧日志行里没有这一节，不会误判；正文里的 " | "
         // 也不会被当成字段分隔（message 永远是最后一段，非贪婪匹配 book/chapter 即可）。
         // ⚠️ 必须排在最前：这行的前半段与 09-08 老格式长得一样，先跑老正则会把它啃掉。
-        Regex(
-            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
-        ).find(line)?.let { m ->
+        RE_LOG_7.find(line)?.let { m ->
             return LogEntry(
                 level = m.groupValues[2].toLogLevel(),
                 time = m.groupValues[1],
@@ -782,9 +957,7 @@ class TtsLogViewModel : ViewModel() {
         }
         // 新格式（09-08）：time | LEVEL | configId | roleName | message —— configId/roleName
         // 随 MDC 落盘，重启后旧日志行仍可点开快捷面板；configId 恒为数字作判别，兼容旧三段格式
-        Regex(
-            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d+)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
-        ).find(line)?.let { m ->
+        RE_LOG_5.find(line)?.let { m ->
             return LogEntry(
                 level = m.groupValues[2].toLogLevel(),
                 time = m.groupValues[1],
@@ -797,9 +970,7 @@ class TtsLogViewModel : ViewModel() {
         // MDC 全空的变体（无 configId 的系统级日志）：configId/roleName 落盘为空段，
         // 形如 time | LEVEL |  |  | message。上面的数字判别匹配不上，若掉进旧三段解析
         // 会把空段拼进 message（用户 09-09：屏幕上出现「D | | xxx」竖杠）；单独吃掉空段
-        Regex(
-            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*\\|\\s*\\|\\s*(.*)$"
-        ).find(line)?.let { m ->
+        RE_LOG_MDC_EMPTY.find(line)?.let { m ->
             return LogEntry(
                 level = m.groupValues[2].toLogLevel(),
                 time = m.groupValues[1],

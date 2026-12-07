@@ -1113,7 +1113,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 11-14：对齐主行新格式，尾部补 paraIndex/paraTotal 两段（子行恒空占位）——
                     // 主行 logback pattern 已加这两段，子行若不加会少两个字段位，
                     // 回读解析把 message 前两段吞掉（reqId 之后全是正文）。
-                    it.append("$time | SUCCESS |  |  | §$safeBook | $safeChapter | $reqId |  |  | $msg\n")
+                    // ===== 12-08（用户实报「重启后进日志页要等几秒才显示」时顺带查到）=====
+                    // ⚠️ 11-21 主行 pattern 又加了一列 isPreload，但**这里漏改**：子行仍只有 10 列，
+                    // 比主行少一列 ⇒ 回读时 11 列正则匹配不上，掉进 7 列兜底 ⇒
+                    // **reqId 丢失、且 reqId/两个空列被当成正文粘到 message 前面**
+                    //（真机实测：尾 1500 行里 526 行 SUCCESS 子行全是这种，解析出
+                    //  message="r192wd5x58ozn |  |  | 获取成功：…"、reqId 为空）。
+                    // 修法：补齐第三个空占位列，与 logback pattern 的列数逐一对齐。
+                    it.append("$time | SUCCESS |  |  | §$safeBook | $safeChapter | $reqId |  |  |  | $msg\n")
                 }
             }
         }.onFailure { Log.e(TAG, "logS write file: ", it) }
