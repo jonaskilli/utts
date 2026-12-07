@@ -607,8 +607,10 @@ internal class LogGroups(
             // 于是它们贴着自己的上下文，不会被甩到章首或章尾。
             val sortedAndSess = run {
                 val n = input.size
-                // n<=1 时无需排序，但仍要给出 reqId→遍号 映射（单行也要能参与合并判定）。
+                // n<=1 时无需排序，直接原样返回；此时 reqId→遍号 给空 map 即可。
                 // 12-08：本 run 的返回值改成 Pair（列表, reqId→遍号），见下方带出处。
+                // ⚠️ 空 map 不会导致合并误判：合并块被 `if (raw.size > 1)` 挡着（12-08 复核指出），
+                //    单行永远进不去，也就不可能读到这个空 map。
                 if (n <= 1) return@run input to HashMap<String, Int>()
                 val bookSeq = HashMap<String, Int>()
                 val chapSeq = HashMap<String, Int>()
@@ -826,8 +828,13 @@ internal class LogGroups(
                             // · bookChanged：书变了 ⇒ 必是新一轮朗读（换书必然先停止，用户确认）。
                             // ⚠️ 预合成行（isPreload）不参与：预取会提前插入下一章的行，
                             //    若让它触发切遍，正常连读到那一章时会被误判成新一轮（既有教训）。
+                            // ⚠️ 用 `e.bookName` 而**不是**继承兜底后的 `b`（12-08 复核对，建议①）：
+                            //    b = bookOf(i) 会走 inheritBook 兜底。无书章的非预合成行
+                            //    （如「Synthesize Interrupted」）若紧跟跨书预合成行，会继承到
+                            //    另一本书的名字而误触发换书。要求“本行自带书章”即堵死这条路。
+                            //    真机后果本来只是切书边界多切一刀、几乎不可见，但既然零代价就堵上。
                             val bookChanged = !e.isPreload && prevBook.isNotBlank() &&
-                                b.isNotBlank() && b != prevBook
+                                e.bookName.isNotBlank() && e.bookName != prevBook
                             // ## 试过但撤掉的判据：chapterWentBack（章序倒退）
                             // 曾想用「该章在本遍的首见位置 < 上一章的首见位置」判清空后回头重读。
                             // 逐场景核对后**删除**，两个理由：
@@ -848,7 +855,10 @@ internal class LogGroups(
                             // 紧接着回来的本章行就会被 bookChanged 误判成换书、凭空多切一遍。
                             // 判据与切遍本身同源——既然预合成不参与切遍，它就不能污染切遍的依据。
                             if (!e.isPreload) {
-                                if (b.isNotBlank()) prevBook = b
+                                // ⚠️ prevBook 用 `e.bookName`（自带值），必须与上面 bookChanged
+                                // 的判据口径一致——那边比较的也是 e.bookName。若这里用继承兜底
+                                // 的 b，两侧口径不同，等于用「继承值」去比「自带值」，判据失效。
+                                if (e.bookName.isNotBlank()) prevBook = e.bookName
                                 // prevSc 同理只由非预合成行推进：backToReadChapter 的
                                 // `sc != prevSc` 若被预合成行改写，会把「本章连续行」
                                 // 误看成「回到了另一章」。
