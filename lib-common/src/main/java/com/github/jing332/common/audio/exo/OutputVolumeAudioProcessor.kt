@@ -72,16 +72,38 @@ class OutputVolumeAudioProcessor : BaseAudioProcessor() {
             val hi = inputBuffer.get().toInt()
             val sample = ((hi shl 8) or lo).toShort().toInt()
             val v = nextVolume()
-            val scaled = (sample * v).toInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            output.put((scaled and 0xFF).toByte())
-            output.put(((scaled shr 8) and 0xFF).toByte())
+            val scaled = sample * v
+            // 12-07：末端软限幅。超出软拐点才走 tanh，正常电平零开销。
+            val limited = if (scaled > SOFT_LIMIT_SAMPLE || scaled < -SOFT_LIMIT_SAMPLE) {
+                softLimit(scaled)
+            } else {
+                scaled
+            }
+            val out = limited.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            output.put((out and 0xFF).toByte())
+            output.put(((out shr 8) and 0xFF).toByte())
         }
         // 奇数剩余字节直接透传
         while (inputBuffer.hasRemaining()) {
             output.put(inputBuffer.get())
         }
         output.flip()
+    }
+
+    /**
+     * 末端 tanh 软限幅，与 [LoudnessAudioProcessor.softLimit] **同一条曲线、同一口径**
+     * （0.92 以下完全透明，0.92~1.0 用 tanh 平滑压缩），只是这里在 16bit 采样的数值域上算。
+     *
+     * 为什么必须在这里再做一次：上游那个软限幅在本处理器**之前**，管不到总音量的乘法结果，
+     * 而本处理器之后只剩线性重采样——不做的话 2 倍档就是成片平顶（见 [MAX_VOLUME] 注释）。
+     */
+    private fun softLimit(sampleValue: Float): Float {
+        val absValue = kotlin.math.abs(sampleValue)
+        val sign = if (sampleValue < 0f) -1f else 1f
+        val excess = absValue - SOFT_LIMIT_SAMPLE
+        val limited = SOFT_LIMIT_SAMPLE +
+            (SOFT_LIMIT_RANGE_SAMPLES * kotlin.math.tanh((excess / SOFT_LIMIT_RANGE_SAMPLES).toDouble()).toFloat())
+        return sign * limited.coerceAtMost(FULL_SCALE_SAMPLE)
     }
 
     /** 线性插值过渡：每个采样把 currentVolume 向 targetVolume 推进 */
@@ -111,10 +133,34 @@ class OutputVolumeAudioProcessor : BaseAudioProcessor() {
         /** 音量下限：留一点声，避免用户误拖到完全静音以为出故障 */
         private const val MIN_VOLUME = 0.05f
 
-        /** 音量上限：允许推到 2 倍（响度目标已留余量，超过会触软限幅兜底） */
+        /**
+         * 音量上限：2.0 倍，**与设置页滑杆区间（0.3~2.0）严格一致**。
+         *
+         * ⚠️ 12-07 独立复核揪出「注释与实现相反」，已订正：
+         * 原注释写「响度目标已留余量，超过会触软限幅兜底」，但那个软限幅在
+         * [LoudnessAudioProcessor] 里——**在本处理器上游**，管不到这里的乘法结果；
+         * 本处理器之后只剩线性重采样。当时实现只有 `coerceIn(Short 范围)`，
+         * 那是**硬削波**：目标 -17 dBFS 下峰值余量只有 2~3 dB，滑杆拖到约 1.5 倍
+         * 就会成片平顶，听感发炸/破音。
+         * 现在本处理器自己补了末端 tanh 软限幅（同曲线 0.92 起压），
+         * 所以 2 倍档仍可推，峰值是被平滑压缩而不是削平。
+         * 不降这个上限的原因：滑杆能拖到 2.0，降低上限就成了「调了被静默砍掉」。
+         */
         private const val MAX_VOLUME = 2.0f
 
         /** 渐变样本数：约 100ms @16k */
         private const val RAMP_SAMPLES = 1_600
+
+        /** 16bit 满幅（软限幅的天花板） */
+        private const val FULL_SCALE_SAMPLE = 32768f
+
+        /**
+         * 软限幅拐点：满幅的 0.92（≈ -0.72 dBFS），与 [LoudnessAudioProcessor]
+         * 的 `SOFT_LIMIT_THRESHOLD = 0.92f` 同口径，改一处必须同步另一处。
+         */
+        private const val SOFT_LIMIT_SAMPLE = FULL_SCALE_SAMPLE * 0.92f
+
+        /** 软限幅量程：满幅的 0.08，对应上游 `SOFT_LIMIT_RANGE = 0.08f` */
+        private const val SOFT_LIMIT_RANGE_SAMPLES = FULL_SCALE_SAMPLE * 0.08f
     }
 }
