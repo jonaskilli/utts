@@ -42,14 +42,33 @@ class TtsLogViewModel : ViewModel() {
         private val RE_REQID = Regex("^r[0-9a-z]{2,23}$")
 
         /**
-         * 单次读取日志文件的字节上限（12-08）。
+         * 单次 `pull()` 读**主日志全家族**（最新一份 + 滚动备份）的字节总预算（12-08）。
          *
-         * 取 12MB：logback 的 `SystemTTS` appender 是 `maxFileSize=10MB`，取 12 正好覆盖
-         * 「一份文件无论多大都整份读进来」；超出 12MB 的余量部分作为防御（真超了只读尾部，
-         * 并按 readLogLines 的注释丢掉被截断的半行）。console 两份（plugin/speech_rule）
-         * 各自 `CONSOLE_LOG_MAX_BYTES = 4MB`，远在限内。
+         * 取 12MB：logback 的 `SystemTTS` appender 是 `maxFileSize=10MB`，12 正好覆盖
+         * 「最新一份无论多大都整份读进来」；真超了只读尾部，并按 readLogLines 的注释丢掉
+         * 被截断的半行（配合下面的行数窗口，等价于只保留最新那部分）。
+         *
+         * ⚠️ 这是**整次 pull 的总量**，不是「每份文件各 12MB」。12-08 首版按份数均分、
+         * 最新一份再单独吃满 12MB，独立复核实测那等于单次读 24MB、峰值 80~110MB
+         * （本机有过堆紧张前科），且均分在分布不均时会白丢本来读得下的旧历史
+         * ⇒ 改为「一个池子、最新优先」，见 pullInner()。
+         * console 两份（plugin/speech_rule）由写入端 `CONSOLE_LOG_MAX_BYTES = 4MB` 自己封顶，
+         * 走 readLogLines 的默认上限也不会超。
          */
         private const val MAX_LOG_READ_BYTES = 12L * 1024 * 1024
+
+        /**
+         * logback 滚动备份的文件名判别（12-08 复核后加）。
+         *
+         * 必须用**锚定正则**而不是 `startsWith("system_tts_")`：后者是黑名单式判据，
+         * 只硬编码排除了 `system_tts_child.log` 一个名字，将来任何同前缀旁路文件
+         *（child 改名、手工拷贝的备份）都会被当成滚动备份整份读进来，其行与主日志同源
+         * ⇒ 日志页成批重复。
+         *
+         * 格式来源：`assets/logback.xml` 的 `${LOG_DIR}/system_tts_%d{yyyy-MM-dd}.%i.log`。
+         * 该正则天然不匹配 `system_tts.log`（最新那份）与 `system_tts_child.log`。
+         */
+        private val RE_ROTATED_BACKUP = Regex("""^system_tts_\d{4}-\d{2}-\d{2}\.\d+\.log$""")
 
         // ===== 12-08（用户实报「重启后进日志页要空白几秒才显示」）：解析正则只编译一次 =====
         //
@@ -1086,8 +1105,32 @@ class TtsLogViewModel : ViewModel() {
         }
     }
 
+    /**
+     * `pull()` 的并发挡板（12-08 复核后加）。
+     *
+     * `pull()` 有两个调用点（VM 初始化、日志页「清空」后重读），都在
+     * `viewModelScope.launch(Dispatchers.IO)` 里，原实现没有任何互斥。本批把读入量
+     * 从「尾 1500 行」放开到「最多 12MB / 上万行」，单次耗时从几十毫秒涨到数百毫秒以上
+     * ⇒ 用户点「清空」撞上 in-flight pull 从理论竞态变成高概率事件，表现是整份历史
+     * 被加两遍（清空后又冒出来、且多一份）。
+     *
+     * 用「已在跑就直接跳过」而不是排队的 Mutex：重入没有意义——读的是同一份磁盘内容，
+     * 在跑的那次跑完自然会补上。
+     */
+    private val pulling = java.util.concurrent.atomic.AtomicBoolean(false)
+
     @Suppress("DEPRECATION")
     suspend fun pull() {
+        if (!pulling.compareAndSet(false, true)) return
+        try {
+            pullInner()
+        } finally {
+            pulling.set(false)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun pullInner() {
         // ===== 11-28（用户实报「全部日志里朗读规则日志都挤在顶部」）：三份日志**同一时间窗** =====
         //
         // ## 现场
@@ -1114,41 +1157,42 @@ class TtsLogViewModel : ViewModel() {
             //（包括刚读完的那本书）会**整段消失**——和「1500 行窗口」是同一类毛病的另一个成因，
             // 所以这次连钉子一起拔。
             //
-            // 读法：先读**旧**备份、再读最新一份，拼起来后按时间归并排序
-            //（读盘顺序不能当显示顺序：跨文件边界处必定交错）。
+            // 读法：**一个共享预算、最新优先**——先给最新一份留足额度，剩下的按「新 → 旧」
+            // 分给滚动备份；拼起来后按时间归并排序（读盘顺序不能当显示顺序：跨文件边界处必定交错）。
             // ⚠️ 不回头合并 system_tts_child.log——那是 11-11 已废弃的旧子行文件，
             // 由 pullOneLegacyChildFile 单独做一次性迁移，混进来会重复。
-            val oldFiles = rotationBackups("system_tts.log")
-            val perFileBytes = if (oldFiles.isEmpty()) {
-                MAX_LOG_READ_BYTES
-            } else {
-                // 有备份时给旧备份分额度：把 12MB 按份数均分，并夹在 [1MB, 12MB]。
-                // ⚠️ 这不是「一份读全」——滚动备份每份本身就是 10MB，几份加起来能到几十 MB，
-                // 全量读进来才是真的会 OOM。均分的代价只是**最老那份可能被裁掉头部**，
-                // 而最老的内容恰好是最不重要的（用户要看的是最近这几章），取舍方向正确。
-                // 份数少（1~2 份）时均分后仍 ≥ 6MB，实际通常一份都裁不到。
-                // 最新那份见下，单独吃满 12MB。
-                val oldShare = (MAX_LOG_READ_BYTES / oldFiles.size)
-                    .coerceIn(1L * 1024 * 1024, MAX_LOG_READ_BYTES)
-                oldFiles.forEach { f ->
-                    val lines = mergeContinuationLines(readLogLines(f, oldShare))
-                    entriesBuf += lines.mapNotNull { line ->
-                        runCatching { toLogEntry(line) }.getOrNull()
-                    }
-                }
-                // 最新一份单独吃满 [MAX_LOG_READ_BYTES]：它是 logback 正在写的那份，
-                // 机器已经替我们把「太旧」的部分滚动走了，不需要再从字节上抠。
-                MAX_LOG_READ_BYTES
-            }
-            if (file.exists()) {
-                val lines = mergeContinuationLines(readLogLines(file, perFileBytes))
+            //
+            // 12-08 复核后改（首版是两个问题）：①首版「备份按份数均分 12MB + 最新一份再单独
+            // 吃满 12MB」⇒ 单次实际读 24MB、峰值 80~110MB；②均分在分布不均时会**白丢**本来
+            // 读得下的历史（某份 10MB 而份额只有 6MB，就白丢 4MB，且不换任何内存收益）。
+            // 现在总预算恒定 [MAX_LOG_READ_BYTES]，且**最新的内容绝对优先**。
+            val liveLen = if (file.exists()) minOf(file.length(), MAX_LOG_READ_BYTES) else 0L
+            var remaining = (MAX_LOG_READ_BYTES - liveLen).coerceAtLeast(0L)
+            val oldFiles = rotationBackups("system_tts.log").asReversed() // 新 → 旧
+            for (f in oldFiles) {
+                if (remaining <= 0L) break
+                val take = minOf(f.length(), remaining)
+                remaining -= take
+                val lines = mergeContinuationLines(readLogLines(f, take))
                 entriesBuf += lines.mapNotNull { line ->
                     runCatching { toLogEntry(line) }.getOrNull()
                 }
             }
-            // 多文件拼装后必须重新按时间归并：稳定排序，同毫秒保持「旧备份 → 新文件」的盘上先后
+            if (file.exists()) {
+                val lines = mergeContinuationLines(readLogLines(file, MAX_LOG_READ_BYTES))
+                entriesBuf += lines.mapNotNull { line ->
+                    runCatching { toLogEntry(line) }.getOrNull()
+                }
+            }
+            // 多文件拼装后必须重新按时间归并：稳定排序，同毫秒保持「旧备份 → 新文件」的盘上先后。
+            // ⚠️ 解析不出时间的行要**沉到末尾**：parseLogTimeMs 失败返回 0L，直接 sortedBy
+            // 会把它们排到所有正常行之前 ⇒ 真机表现是页面最上方冒出几条无时间戳的碎行。
+            // 12-08 复核指出真实命中源：逗号毫秒 `yyyy-MM-dd HH:mm:ss,123`、以及无毫秒的
+            // 19 字符时间戳——它们过了长度检查但 isLenient=false 必然解析失败。
             val entries = if (oldFiles.isEmpty()) entriesBuf
-            else entriesBuf.sortedBy { parseLogTimeMs(it.time) }
+            else entriesBuf.sortedBy {
+                parseLogTimeMs(it.time).let { t -> if (t > 0L) t else Long.MAX_VALUE }
+            }
             if (entries.isNotEmpty()) {
                 // 窗口起点 = 主日志这次装入的**最早**时间（不是首条时间）。
                 //
@@ -1159,8 +1203,17 @@ class TtsLogViewModel : ViewModel() {
                 // 且语义正确：窗口就是「这次装入了哪些时间范围的行」。
                 val times = entries.map { parseLogTimeMs(it.time) }.filter { it > 0L }
                 windowStartMs = times.minOrNull() ?: 0L
+                // 先截到内存窗口上限（保留**最新**的 [MAX_LOGS] 条）再入列。
+                // 否则 routeEntry 逐条追加时会反复触发 pushEntry 的 `repeat(overflow){ removeAt(0) }`
+                // 批量裁剪——越界上万条就是 O(n²) 的数组搬移。本批把读入量从 1500 行放开到
+                // 上万行之后，这笔开销第一次变得真实。截断只是提前做窗口本来就要做的事。
+                val toAdd = if (entries.size > MAX_LOGS) {
+                    entries.subList(entries.size - MAX_LOGS, entries.size)
+                } else {
+                    entries
+                }
                 withMain {
-                    entries.forEach { routeEntry(it) }
+                    toAdd.forEach { routeEntry(it) }
                 }
             }
         }.onFailure {
@@ -1415,15 +1468,16 @@ class TtsLogViewModel : ViewModel() {
      * 主日志的 logback 滚动备份（`system_tts_2026-12-08.0.log` / `system_tts_2026-12-08.1.log`），
      * 按**修改时间从旧到新**返回，且总量不超过 [MAX_LOG_READ_BYTES]。
      *
-     * 只认 `system_tts_` 前缀 + `.log` 后缀，并显式排除 `system_tts_child.log`
-     * （11-11 已废弃的旧子行文件，有单独的迁移流程，混进来会重复）。
+     * 只认 [RE_ROTATED_BACKUP]（`system_tts_2026-12-08.0.log` 这种锚定格式），
+     * 因此 `system_tts.log`（最新那份）与 `system_tts_child.log`（11-11 已废弃的旧子行文件，
+     * 有单独的迁移流程）都不会被选中——12-08 复核指出：原先的 `startsWith("system_tts_")`
+     * 是黑名单式判据，将来同前缀的旁路文件会被误读成备份、与主日志重复。
      */
     private fun rotationBackups(liveName: String): List<File> {
         val dir = file.parentFile ?: return emptyList()
         val all = runCatching {
             dir.listFiles { f ->
-                f.isFile && f.name != liveName && f.name != "system_tts_child.log" &&
-                    f.name.startsWith("system_tts_") && f.name.endsWith(".log")
+                f.isFile && f.name != liveName && RE_ROTATED_BACKUP.matches(f.name)
             }
         }.getOrNull() ?: return emptyList()
         val sorted = all.sortedBy { it.lastModified() } // 旧 → 新
