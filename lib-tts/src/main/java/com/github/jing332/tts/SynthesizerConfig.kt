@@ -27,10 +27,12 @@ data class SynthesizerConfig(
     var segmentPauseMs: ValueProvider<Int> = { 0 },
 
     // 预取并发数：同一请求内并发「请求/解码」的句子数，1=串行（与旧单发预取路径完全一致）。
-    // 上限 8：过高可能触发服务端限流（mrwang 参考版同口径，他默认4，这里保守默认1由设置页调）。
+    // 上限 8：过高可能触发服务端限流（mrwang 参考版同口径，他默认4）。
+    // 默认 3，与设置层 SystemTtsConfig.prefetchConcurrency 的默认值保持一致——
+    // 两层各拍一个数就会出现「设置页没动过、实际却按别的值跑」的错位（12-07 复核发现过同型问题）。
     // 注意收益边界：同插件请求在 TtsPluginEngineV2.mMutex 处串行执行 JS，
     // 整包型插件(豆包/千问 ByteArray)无加速但安全；HTTP 流式插件(Fish等)下载在锁外，真并行。
-    var prefetchConcurrency: ValueProvider<Int> = { 1 },
+    var prefetchConcurrency: ValueProvider<Int> = { 3 },
 
     // 响度均衡目标响度（dBFS）：12-06 起由设置页给出，取代旧的 loudnessMaxGain 倍数口径。
     // 不在此处读取管理器内部常量，保持「设置层给值、算法层收敛」的单向依赖。

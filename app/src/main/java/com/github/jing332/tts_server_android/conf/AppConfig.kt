@@ -72,11 +72,28 @@ object AppConfig {
      * 其余文件一律不要直接读 isSystemInDarkTheme()——那样开关就只对半个 App 生效。
      */
     val darkModePref by lazy { mutableDataSaverStateOf(dataSaverPref, "darkModePref", 0) }
-    val limitTagLength by lazy { mutableDataSaverStateOf(dataSaverPref, "limitTagLength", 0) }
+    /**
+     * 限制**标签**长度——截的是列表卡片右上那个小标签（发音人的标签名，如「男主1」「旁白」）。
+     *
+     * 计数口径：纯字符数（[String.limitLength] = `substring(0, max)`），
+     * **中英一视同仁，1 个字符算 1**——与下面的 [limitNameLength] 按显示宽度计**不是同一个单位**，
+     * 别把两边的 15 当成同一件事。
+     *
+     * 默认 **15**（12-07 用户定；此前默认 0=不限制）。
+     * 0 仍可拉回=不限制；消费点只有列表卡片一处（`Item.kt` 的 `TagScreen`）。
+     */
+    val limitTagLength by lazy { mutableDataSaverStateOf(dataSaverPref, "limitTagLength", 15) }
 
-    // 显示名限长（10-06 用户二调：默认 15 字——20 偏长、去省略号后 16 字宽度封顶；
-    // 0=不限制仍可拉回，上限 30）。消费点统一走 StringUtils.limitByNameWidth
-    //（12-06 换口径：按显示宽度限宽 + 只丢"显示不全"的段，见该函数 KDoc）
+    /**
+     * 限制**显示名称**长度——截的是发音人的显示名（如「沐阳」「千嶂-对话男声」「佩兰(pro)」），
+     * 列表卡片、换声弹窗、日志、TTS 拼语音串四处统一生效（10-06 用户令）。
+     *
+     * 计数口径：**显示宽度，单位=半个汉字**（[String.limitByNameWidth] 里 `budget = 值 × 2`）：
+     * 汉字/全角符号算 2、英文数字算 1 ⇒ **15 ≈ 7.5 个汉字或 15 个英文字母**，
+     * 不是「15 个字」。超长时把被切断的竖线段整段丢掉（不留「主名｜属」半截），且**不加省略号**
+     * （10-06 用户令：… 占一字宽，去掉可多显示一个字）。
+     * 0=不限制（可拉回），滑杆上限 30。
+     */
     val limitNameLength by lazy { mutableDataSaverStateOf(dataSaverPref, "limitNameLength", 15) }
     val isSwapListenAndEditButton by lazy { mutableDataSaverStateOf(dataSaverPref, "isSwapListenAndEditButton", false) }
     // isAutoCheckUpdateEnabled 已删（10-05 用户令：应用内更新功能整体退役）

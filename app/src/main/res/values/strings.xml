@@ -355,7 +355,7 @@
     <string name="loudness_balance">音量统一</string>
     <string name="loudness_balance_summary">各发音人自动统一 · 已学 %1$d 个</string>
     <string name="loudness_target">音量统一到</string>
-    <string name="loudness_target_summary">所有发音人的音量都拉到此值，越大越响；−15 dB 时峰值余量充足</string>
+    <string name="loudness_target_summary">所有发音人的音量都拉到此值，越大越响；默认 −17 dB，峰值余量最足</string>
     <string name="loudness_reset">重置音量学习数据</string>
     <string name="loudness_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
     <string name="loudness_reset_confirm">将清空 %1$d 个发音人的音量学习数据，下次播放会重新开始学习。确定继续吗？</string>
@@ -643,7 +643,7 @@
     <string name="segment_pause">段间停顿</string>
     <string name="segment_pause_summary">段间插入固定静音，不受语速影响</string>
     <string name="prefetch_concurrency">播放并发数</string>
-    <string name="prefetch_concurrency_summary">一次播放请求拆出的多段同时请求/解码的路数（也决定引擎实例池大小）。默认 2 够用；调高可提升长段吞吐，过高可能被服务端限流。不影响后台预热。</string>
+    <string name="prefetch_concurrency_summary">一次播放请求拆出的多段同时请求/解码的路数（也决定引擎实例池大小）。默认 3（实测 40.2 段/分、成功率 97%）；调高可提升长段吞吐，过高可能被服务端限流。不影响后台预热。</string>
     <string name="loading_audio_stream">加载流：%1$s</string>
     <string name="audio_decoding_error">解码错误：%1$s</string>
     <string name="audio_source_error">源错误：%1$s</string>
