@@ -79,44 +79,40 @@ class SonicAudioProcessor() : BaseAudioProcessor() {
     }
 
     /**
-     * 取出输出缓冲（12-07 深夜修「每段末尾被砍」）。
+     * 流结束时 Sonic 内部是否还有未吐出的样本。
      *
-     * ## 原实现的 bug
+     * ## 为什么必须覆写（12-07 复核揪出：只改 getOutput 是死路径）
      *
-     * 旧代码只在 [queueInput] 里「写进去 + 立刻读出来」，而 [onQueueEndOfStream] 里
-     * 只调用 `sonic.flushStream()` **却不把输出取出来**。Sonic 变速时内部必然存着一小段
-     * 前瞻缓冲（`numInputSamples` / pitch 缓冲），flushStream 只是把这些剩余样本推进
-     * Sonic 的输出缓冲区，**真正交付给下游靠 getOutput**。旧实现没人取 ⇒ 每段音频的
-     * 尾部一截被静默丢弃。
+     * media3 1.8.0 的 `BaseAudioProcessor` 里：
+     * - `queueEndOfStream()` **先** `inputEnded = true`，**再**回调 `onQueueEndOfStream()`；
+     * - `isEnded()` = `inputEnded && outputBuffer === EMPTY_BUFFER`；
+     * - `AudioProcessingPipeline.processData` 对 `isEnded()` 为真的 processor，
+     *   **只把 EOS 传给下一级，不再调用它的 `getOutput()`**（字节码已核对）。
      *
-     * 用户 12-07 听感反馈（主判据）：「两段音频播放的间隔太短，而且段末尾容易被砍，
-     * 从拉平语速音量之后出现」。时间点与代码完全吻合：
-     * - 12-06 前语速倍率恒 1.0 ⇒ `needsSonic == false`，Sonic 根本不入管线，段尾正常；
-     * - 12-06 起语速拉平生效 ⇒ Sonic 介入 ⇒ 段尾被砍，听感即「尾巴没了、间隔变短」
-     *   （因为缺的那几十毫秒正好是原音频末尾的自然收尾与呼吸间隙）。
+     * 于是「在 getOutput 里按 samplesAvailable() 取残余」根本走不到：
+     * queueEndOfStream 那一刻 outputBuffer 已被上次 getOutput 清成 EMPTY，
+     * isEnded() 立刻为 true，管线自此不再问这一级要数据。
+     * **这就是本次修复（3d9b05ee）最初版本无效的原因——段尾照旧被砍。**
      *
-     * ## 为什么用「覆写 getOutput」而不是「在 onQueueEndOfStream 里一次性吐出」
+     * ## 正确的解法
      *
-     * media3 的 `AudioProcessingPipeline` 在 EOS 之后是**逐级 drain** 的：
-     * 每级 processor 的 `isEnded()` 为真且输出被消费完，才把 EOS 传给下一级、
-     * 继续 `getOutput()` 取数据（见 AudioProcessingPipeline.processData 字节码）。
-     * 若在 `onQueueEndOfStream` 里一次性写满 outputBuffer，只要管线当次没取完，
-     * 后续就没有第二次机会；而按官方 `androidx.media3...SonicAudioProcessor` 的做法
-     * ——EOS 标记 + 在 `getOutput()` 里按 `sonic.samplesAvailable()` 反复取——
-     * 才能与管线的 drain 循环对齐，最后一滴也不会丢。
-     *
-     * ## 与 Music 官方实现的对照
-     *
-     * media3 自带的 SonicAudioProcessor 同样是「queueEndOfStream 只打标记、
-     * getOutput 里主动取残余」，本修法与之一致（官方那份调的是 sonic.queueEndOfStream，
-     * 本仓 Sonic 对应方法是 flushStream，语义相同）。
+     * 让 `isEnded()` 在「Sonic 里还有残余」时返回 false，管线就会继续驱动这一级，
+     * 走 `queueInput(EMPTY_BUFFER)` 分支，而 [queueInput] 前半段本来就会
+     * `samplesAvailable()` → `readBytesFromStream()` 把残余吐出来，吐完
+     * samplesAvailable() 归零，isEnded() 才返回 true。**三行，且复用已有 drain 逻辑。**
      */
+    override fun isEnded(): Boolean {
+        return super.isEnded() && sonic.samplesAvailable() == 0
+    }
+
     override fun getOutput(): ByteBuffer {
         // 先把基类已产出的缓冲交出去；有数据时直接返回，等下次再来取残余
         val base = super.getOutput()
         if (base !== AudioProcessor.EMPTY_BUFFER) return base
 
-        // 基类缓冲已空。若流已结束，把 Sonic 里剩下的样本取出来
+        // 基类缓冲已空。若流已结束，把 Sonic 里剩下的样本取出来。
+        // ⚠️ 这条分支只在「管线还愿意调本 processor」时才有机会执行；
+        // 配合上面的 isEnded() 覆写才能真正被走到（见其注释）。
         if (inputEnded) {
             val outSize = sonic.samplesAvailable()
             if (outSize > 0) {
@@ -131,13 +127,25 @@ class SonicAudioProcessor() : BaseAudioProcessor() {
 
     override fun onFlush() {
         super.onFlush()
+        // 丢弃上一段可能残留的输出样本。
+        // Sonic.flushStream() 只重置输入侧，**不清 numOutputSamples**（见 Sonic.java），
+        // 上一段 EOS 若留下 N 个样本没被取走，它们会在这里存活到下一段，
+        // 被下一段第一次 queueInput 一起读出来 ⇒ 段首混进上一段的尾巴（串音）。
+        // 旧代码就有这个问题，本次顺手治掉。
+        //
+        // ⚠️ 用 `readBytesFromStream(maxBytes)`（返回 byte[] 的重载）而不是
+        // `replaceOutputBuffer` 那条：后者会把 outputBuffer 字段指向一个新分配的
+        // 缓冲区，而 flush() 刚刚才把 outputBuffer 置为 EMPTY_BUFFER，
+        // 被替换掉会让 isEnded() 的 `outputBuffer === EMPTY_BUFFER` 判据失效。
         sonic.flushStream()
+        val stale = sonic.samplesAvailable()
+        if (stale > 0) sonic.readBytesFromStream(stale)
         inputEnded = false
     }
 
     override fun onQueueEndOfStream() {
         super.onQueueEndOfStream()
-        // 只推进 Sonic 内部缓冲，真正的交付交给 getOutput（见该函数注释）。
+        // 只推进 Sonic 内部缓冲，真正的交付交给 getOutput/queueInput 的 drain。
         // 旧实现在这里取输出是取不到的：此刻管线还没开始 drain。
         sonic.flushStream()
         inputEnded = true

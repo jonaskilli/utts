@@ -1104,16 +1104,24 @@ object SpeakerSpeedManager {
                 root.put(displayKey, JSONObject().apply {
                     put("发音人", stat.displayName.ifBlank { key.substringAfterLast('|') })
                     put("学习次数", stat.count)
-                    put("语速", "%.2f 字/秒".format(stat.charsPerSec))
+                    put("语速", "%.2f 字/秒".format(Locale.US, stat.charsPerSec))
                     put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
                     put("口径", "纯语速(已扣标点停顿)")
                     // 原始三元组（自学习停顿系数用）：[字数, 语音时长秒, 标点数]。
                     // 用扁平数组而非对象数组，文件更紧凑、用户直接看也易读。
+                    //
+                    // ⚠️ 必须显式指定 Locale.US（12-07 复核指出）：
+                    // 旧写法 `"%.3f".format(x)` 用的是系统默认 Locale，而它随后被
+                    // `.toDouble()` 解析回数值——在 de/fr 等「小数点是逗号」的地区，
+                    // format 先写出 "1,234"，toDouble() 再抛 NumberFormatException，
+                    // 整个 persistLocked() 落盘失败（被 runCatching 静默吞掉）。
+                    // 表现＝该地区设备语速数据永不落盘、每次重启归零。
+                    // 解析侧同样改用 Locale.US，读写口径必须一致。
                     put("原始样本", org.json.JSONArray().apply {
                         stat.rawSamples.forEach { r ->
                             put(org.json.JSONArray().apply {
                                 put(r.chars)
-                                put("%.3f".format(r.voicedSeconds).toDouble())
+                                put(String.format(Locale.US, "%.3f", r.voicedSeconds).toDouble())
                                 put(r.pauseMarks)
                             })
                         }
