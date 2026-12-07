@@ -19,8 +19,9 @@ import java.util.Locale
  * 之前「把每个发音人一律拉到同一个固定字/秒」是错的——字/秒相等 ≠ 听感一样快，
  * 短对话测量还飘，硬拉反而把正常语速压坏。现在分两层：
  *
- * 1. **死区层**（本类）：实测语速落在舒适带（中心 × 0.9 ~ × 1.2）内 → 原速不动（增益 1.0）；
- *    只有明显超出才朝边界轻拉一把（增益夹 0.85~1.30），绝不重压。见 [deadBandGain]。
+ * 1. **死区层**（本类）：实测语速落在舒适带（12-07 收到中心 × 0.96 ~ × 1.08）内 → 原速不动（增益 1.0）；
+ *    只有明显超出才朝边界轻拉一把（增益夹 [GAIN_SLOW_LIMIT] 0.75 ~ [GAIN_FAST_LIMIT] 1.45），绝不重压。
+ *    （旧注释写的 0.9~1.2 带宽、0.85~1.30 夹幅都是 12-06 的旧值，12-07 已收紧/放宽，勿再引用）
  * 2. **总调节层**（设置页单根滑杆）：整体快/慢，对所有发音人同一个乘数。
  *
  * 两层相乘：`最终 = 死区增益 × 用户总调节`。总调节是同一乘数，不破坏死区后的相对关系。
@@ -171,10 +172,27 @@ object SpeakerSpeedManager {
      *
      * 12-07 从 2 降到 1（用户令「语速尽快改变」）：千问内部极差 0.02、微软 0.12、
      * 火山 0.07——插件内一个音色的读数就能代表全插件，第 2 个音色第 1 段即正确速度。
-     * 内部差异大的插件（讯飞极差 2.5、音恋 2.5）由 [coherentPluginCps] 的
-     * 极差判据自动挡住，不会因 1 个样本误判。
+     *
+     * ⚠️ **12-07 独立复核推翻原来的说法**：原文写「内部差异大的插件（讯飞极差 2.5、
+     * 音恋 2.5）由 [coherentPluginCps] 的极差判据自动挡住」——**那是假信息**。
+     * 只有 1 个样本时 `max - min` 恒为 0，极差判据**永远不成立**，照样返回单值当插件基准。
+     * 实算：悦读内 佩兰 4.78 / 沐阳 6.91，极差 2.1 > 0.6，**当前在用的插件本身就不一致**；
+     * 只学过佩兰时切到沐阳，第 1 段会拿到 1.2 倍增益（正确应为 0.83），快约 20%，
+     * 第 2 段样本进来后一步跳回，听感是「突跳」而不是「慢慢纠正」。
+     *
+     * ⇒ 现在的做法：**保留 1 个兄弟就出先验**（不违背用户令），但该基准无法验证
+     * 「插件内一致」时按 [PRIOR_DAMP_SINGLE] 半强度使用——宁可只改一半，
+     * 也不要把另一个音色的语速硬套上来。
      */
     private const val WARMUP_MIN_SIBLINGS = 1
+
+    /**
+     * 未经校验的插件基准（插件内只有 1 个已学音色）的可用强度。
+     *
+     * 0.5 = 增益向 1.0 折半：真值若偏快 20%，实际只偏约 10%，且方向仍对（比不猜强）；
+     * 一旦第 2 个音色学出来、极差判据生效，就恢复全强度。
+     */
+    private const val PRIOR_DAMP_SINGLE = 0.5f
 
     /**
      * 标点停顿补偿系数（秒/标点）——12-07 标点实验真机标定。
@@ -320,28 +338,42 @@ object SpeakerSpeedManager {
         val key = speakerKey(config)
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
-        val effectiveCps = effectiveCpsFor(key, stat)
+        val pluginCps = coherentPluginCps(key)
+        val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }
         if (effectiveCps == null || effectiveCps <= 0f) {
-            // 冷启动：该发音人还没学过（插件基准也拿不到）。用同插件其它音色的均值作先验，
-            // 走同一个死区函数，避免新音色头几段按原始语速播。详见 [siblingCpsPrior]。
-            val priorCps = siblingCpsPrior(key)
-            if (priorCps == null || priorCps <= 0f) {
-                return SpeedInfo(key, user, false)
-            }
-            return SpeedInfo(key, deadBandGain(priorCps) * user, false)
+            // 该发音人没学过、同插件也没有可用的兄弟读数：不猜，按原始语速播。
+            return SpeedInfo(key, user, false)
         }
-        val flatten = deadBandGain(effectiveCps)
+        var flatten = deadBandGain(effectiveCps)
+        // 12-07 复核修正：pluginCps 来自**别人的**读数且插件内只有它一个样本时，
+        // 「插件内一致」这个前提无法验证（单样本极差恒为 0）⇒ 半强度使用。
+        // 该发音人自己学过（stat != null）时不衰减：此时 pluginCps 就是它自己的值。
+        if (stat == null && pluginSampleCount(key) < 2) {
+            flatten = 1f + (flatten - 1f) * PRIOR_DAMP_SINGLE
+        }
         return SpeedInfo(key, flatten * user, stat != null)
     }
 
     /**
      * 该发音人的有效基准纯语速：插件基准优先，逐人次之，都没有返回 null。
-     * 插件基准的判定（已学 ≥2 音色 + 极差 < [PLUGIN_COHERENT_RANGE]）见 [coherentPluginCps]。
+     * 插件基准的判定见 [coherentPluginCps]（≥[WARMUP_MIN_SIBLINGS] 个音色；
+     * 只有 1 个时无法验证一致性，由 [speedFor] 半强度使用）。
      */
     private fun effectiveCpsFor(key: String, stat: SpeedStat?): Float? {
         val pluginCps = coherentPluginCps(key)
         if (pluginCps != null) return pluginCps
         return stat?.charsPerSec?.takeIf { it > 0f }
+    }
+
+    /** 同插件已学音色数（含自己），用于判断插件基准是否经过「极差」校验 */
+    private fun pluginSampleCount(key: String): Int {
+        if (!key.startsWith("plugin|")) return 0
+        val prefix = key.substringBeforeLast('|') + "|"
+        var n = 0
+        for ((k, v) in stats()) {
+            if (k.startsWith(prefix) && v.charsPerSec > 0f) n++
+        }
+        return n
     }
 
     /**
@@ -350,6 +382,9 @@ object SpeakerSpeedManager {
      *
      * 依据（12-07 会话实测）：千问 2 音色 6.57/6.55（极差 0.02）、火山 0.07、微软 0.12
      * ——这些插件逐个音色学是浪费；讯飞 2.52、音恋 2.54 ——这两家必须逐人。
+     *
+     * ⚠️ 极差判据**至少要有 2 个样本才有判别力**（1 个样本 max-min 恒为 0）。
+     * 所以只有 1 个兄弟时本函数仍会返回该单值，但调用侧 [speedFor] 会把它折半使用。
      */
     private fun coherentPluginCps(key: String): Float? {
         if (!key.startsWith("plugin|")) return null
@@ -364,32 +399,6 @@ object SpeakerSpeedManager {
         val range = medians.max() - medians.min()
         if (range > PLUGIN_COHERENT_RANGE) return null
         return medians.sum() / medians.size
-    }
-
-    /**
-     * 同插件已学发音人的语速均值（字/秒）；不足 [WARMUP_MIN_SIBLINGS] 个时返回 null。
-     *
-     * 依据（真机实测）：讯飞配音插件下 3 个音色实测 7.67 / 7.86 / 6.90 字/秒，
-     * **插件内极差仅 0.96 字/秒**（约 13%），而跨插件能到 3 倍以上。
-     * 所以同插件均值是个好先验：取 7.67 作起点，最多偏 0.77（10%），
-     * 远好于「一律不猜」（对 12.98 的发音人会偏 150% 以上）。
-     *
-     * 只对插件型发音人生效；本地/系统 TTS 返回 null，行为与改动前一致。
-     */
-    private fun siblingCpsPrior(key: String): Float? {
-        if (!key.startsWith("plugin|")) return null
-        val prefix = key.substringBeforeLast('|') + "|"
-        var sum = 0f
-        var n = 0
-        // 用显式 for 而不是 forEach + return@forEach：后者依赖标签的隐式作用域，
-        // 在本仓历史上出过「以为跳过一项、实际直接返回整个函数」的误读，显式循环不留歧义。
-        for ((k, v) in stats()) {
-            if (k == key || !k.startsWith(prefix)) continue
-            if (v.charsPerSec <= 0f) continue
-            sum += v.charsPerSec
-            n++
-        }
-        return if (n >= WARMUP_MIN_SIBLINGS) sum / n else null
     }
 
     fun learnedSpeakerCount(): Int = stats().size
@@ -448,9 +457,11 @@ object SpeakerSpeedManager {
     ) {
         if (config == null || !enabledProvider()) return
         if (voicedSeconds < MIN_MEASURE_SECONDS) return
-        // 短段不学（12-06 二稿；12-07 门槛提到 40 字 + 1.5 秒）：字数太少时 字数/时长
-        // 的比值噪声极大。真机实测 20~30 字段的标准差（0.43）几乎是 40~60 字段（0.24）
-        // 的两倍（标点实验，相关性 -0.350）。这类段**不参与学习**（仍正常播放，只是不学）。
+        // 短段不学（12-06 二稿；12-07 定稿门槛 = [MIN_MEASURE_CHARS] 28 字 + 1.5 秒）：
+        // 字数太少时 字数/时长 的比值噪声极大。真实样本实测 20~30 字档标准差 0.43、
+        // 30~40 字档只有 0.05，所以门槛落在 28（曾定 40，合格率仅 25%，用户令「尽快到位」后回调）。
+        // ⚠️ 原文写「门槛提到 40 字」，与常量 28 不符，12-07 复核发现后订正。
+        // 这类段**不参与学习**（仍正常播放，只是不学）。
         // 注意这里**在去重登记之前**返回：短段既不学，也不该占用 reqId 名额。
         if (chars < MIN_MEASURE_CHARS) return
         val key = speakerKey(config)
