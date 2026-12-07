@@ -777,6 +777,8 @@ internal class LogGroups(
                     // 12-07 复核补：上一个**带书章的行**的书章键，用于判「是不是回到了另一章」。
                     // 空串 = 还没有过；系统行不更新它（它们没有「在读哪一章」的语义）。
                     var prevSc = ""
+                    // 12-08：上一个带书章的行所属的书，用于判「换书」这个外部边界。
+                    var prevBook = ""
                     val seenChapters = HashSet<String>()          // 本遍已读过的书章（只记播放行）
                     val maxSegOf = HashMap<String, Int>()          // 书章 → 本遍已读到的最大段号
                     for (i in 0 until n) {
@@ -801,12 +803,55 @@ internal class LogGroups(
                             val segWentBack = !e.isPreload && e.paraIndex >= 0 &&
                                 (maxSegOf[sc]?.let { e.paraIndex < it } == true)
                             val longGap = gap != Long.MIN_VALUE && gap > PASS_LONG_GAP_MS
-                            if (longGap || backToReadChapter || segWentBack) {
+                            // ===== 12-08（用户定「内部/外部」两分，清空音频重读要独立成遍）=====
+                            //
+                            // ## 用户口径
+                            // 「读 a书1-10段这期间要严格顺序（**内部**）；但我都开启下一站了，
+                            //   不应该跟以前混淆（**外部**）。」
+                            // ⇒ 一遍之内按 书→章→段 严格排（既有行为，不动）；
+                            //    「开启下一站」必须切成新的一遍，哪怕此刻段号/时间都不像边界。
+                            //
+                            // ## 原判据的三个漏网场景（12-08 真机日志逐条还原）
+                            // 用户操作：A书1-10章 → B书1-5章 → 续读A书11章 → 清空音频 → 读B书1-2章
+                            // 旧逻辑只切出 **2 遍**（48 行全挤在遍0），时间顺序被打乱成 A→A→B：
+                            //   ① **换书不切**：切到 B书 时 B章1 本遍没读过 ⇒ backToReadChapter=false。
+                            //      而「你换书必然先停止再读」是用户 12-08 明确确认的事实 ⇒ 换书=真实边界。
+                            //   ② **换回旧书的新章也不切**：A书c11 是新章没读过 ⇒ 同样 false。
+                            //      但它前面的 B书 说明这是"开启下一站"。
+                            //   ③ 清空音频后重读：只有段号恰好倒退才算边界，否则并进上一遍。
+                            //
+                            // ## 判据
+                            // · bookChanged：书变了 ⇒ 必是新一轮朗读（换书必然先停止，用户确认）。
+                            // ⚠️ 预合成行（isPreload）不参与：预取会提前插入下一章的行，
+                            //    若让它触发切遍，正常连读到那一章时会被误判成新一轮（既有教训）。
+                            val bookChanged = !e.isPreload && prevBook.isNotBlank() &&
+                                b.isNotBlank() && b != prevBook
+                            // ## 试过但撤掉的判据：chapterWentBack（章序倒退）
+                            // 曾想用「该章在本遍的首见位置 < 上一章的首见位置」判清空后回头重读。
+                            // 逐场景核对后**删除**，两个理由：
+                            //   ① **与 backToReadChapter 完全重叠**——能触发它的场景（回到本遍
+                            //      读过的章）正是 backToReadChapter 已经在管的那一种；一稿还把条件
+                            //      写成「首见位置 > 当前计数」，恒为假，是彻底的死代码。
+                            //   ② **救不了真正的死角**——「清空后重读本遍从没读过的更早的章」
+                            //      （如读过 c5~c7，清空后去读 c1）时该章没有首见位置可比。
+                            // ⇒ 与其留一条冗余且测不出效果的判据，不如不要。留着只会让人
+                            //   误以为它在起作用，下次排障时白查一遍。
+                            if (longGap || backToReadChapter || segWentBack || bookChanged) {
                                 sess++
                                 seenChapters.clear()
                                 maxSegOf.clear()
                             }
-                            prevSc = sc
+                            // ⚠️ prevBook 只由**非预合成行**推进（12-08 实测踩到）：
+                            // 预合成会提前把「下一章」的行插进时间序，若让它更新 prevBook，
+                            // 紧接着回来的本章行就会被 bookChanged 误判成换书、凭空多切一遍。
+                            // 判据与切遍本身同源——既然预合成不参与切遍，它就不能污染切遍的依据。
+                            if (!e.isPreload) {
+                                if (b.isNotBlank()) prevBook = b
+                                // prevSc 同理只由非预合成行推进：backToReadChapter 的
+                                // `sc != prevSc` 若被预合成行改写，会把「本章连续行」
+                                // 误看成「回到了另一章」。
+                                prevSc = sc
+                            }
                             if (!e.isPreload) {
                                 seenChapters.add(sc)
                                 if (e.paraIndex >= 0) {
@@ -1392,7 +1437,30 @@ internal class LogGroups(
                     if (e.bookName.isBlank() && e.chapterTitle.isBlank()) continue
                     val text = requestTextOf(e)
                     if (text.isEmpty()) continue
-                    val key = e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex +
+                    // ===== 12-08（用户实报「清空音频重读，日志只显示一遍」）=====
+                    // 合并键**必须带上遍号**，否则「用户手动清空缓存后重新朗读」会被
+                    // 当成「同一次合成过程里的重复提交」吃掉，只留最后一张卡 +
+                    // 灰字「合成 N 次」——用户看不到自己那几次操作。
+                    //
+                    // 判据依据（12-08 真机日志逐条还原，用户读了同一章 3 遍）：
+                    //   · 第1遍 22:32:57 play → 22:33:24 stop
+                    //   · 第2遍 22:33:36 play → 22:33:59 stop
+                    //   · 第3遍 22:35:13 play → 22:35:47 stop
+                    // 三次 configId 前两次相同（沐阳/通义千问），正文/段号全同，
+                    // 旧键完全相同 ⇒ 前两遍被合成一张卡，用户侧表现＝「第一份没了」。
+                    // 第3遍因换了音色（女声/VV 猫箱）configId 不同才侥幸留下。
+                    //
+                    // 为什么用遍号而不是「缩短时间窗」：重试链（看门狗 180s、批预算
+                    // 120s、单笔超时 350s）确实需要 300s 窗才能合并，缩短会把重试刷屏。
+                    // 而遍号已经能把「同一次播放在重试」与「用户又点了一次播放」分开
+                    // ——这正是两者语义上的真实差别。
+                    //
+                    // ⚠️ 遍号口径必须与排序段一致：同 reqId 的行沿用首见遍号
+                    // （reqSessOf），否则一张卡的行会被拆到两个遍、合并结果不稳定。
+                    val mergeSess = if (e.reqId.isEmpty()) sessOf[g.head]
+                        else reqSessOf[e.reqId] ?: sessOf[g.head]
+                    val key = mergeSess.toString() + "\u0000" +
+                        e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex +
                         "\u0000" + e.configId + "\u0000" + e.roleName + "\u0000" + text
                     val prev = lastOfKey.put(key, ri)
                     if (prev == null) continue
