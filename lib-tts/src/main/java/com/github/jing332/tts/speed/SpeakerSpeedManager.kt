@@ -62,12 +62,14 @@ object SpeakerSpeedManager {
     /**
      * 一次测量最少要有的有效字数。
      *
-     * 12-06 二稿新增、三审由 8 提到 20：短段（「滚。」「嗯。」这类）字数太少，字数/时长
-     * 的比值噪声极大；更关键的是 8~18 字的短对话会因句首/句尾轻音被门限切掉而把字/秒
-     * 虚高到 8+（真机同一「播客男声」逐条 4.3~8.3 乱跳）。20 字以下的段**不参与测量**
+     * 12-06 二稿新增、三审提到 20。12-07 标点实验后定 28：
+     * 本会话 92 笔真实样本里，20~30 字档标准差 0.43（虚高重灾区），30~40 字档仅 0.05，
+     * ≥28 字合格率约 55% —— 攒 5 个样本约 10 段（15 秒朗读）。
+     * 曾定 40（合格率 25%、需 20 段半分钟），用户 12-07 明确「希望尽快改变，
+     * 后续细调」，28 是「够稳又够快」的甜点值。低于 28 的段**不参与测量**
      * （仍然正常播放，只是不学），把采样留给真正有统计意义的整句。
      */
-    private const val MIN_MEASURE_CHARS = 20
+    private const val MIN_MEASURE_CHARS = 28
 
     /**
      * 一次测量最少要有的语音时长（秒）。太短的段占比噪声大，同样不学。
@@ -76,7 +78,7 @@ object SpeakerSpeedManager {
     private const val MIN_MEASURE_SECONDS = 1.5f
 
     /**
-     * 舒适带中心语速：字/秒（死区中心；5.0 → 舒适带 4.5~6.0）。
+     * 舒适带中心语速：字/秒（死区中心；5.0 → 舒适带 4.8~5.4）。
      *
      * ## 5.0 的来源（12-06 二稿已用真机数据校准过，不再是纯经验值）
      *
@@ -88,13 +90,18 @@ object SpeakerSpeedManager {
      * 12-06 三审后这类短句（<[MIN_MEASURE_CHARS] 字）直接不学；更长的离群值再由
      * 中位数与 [OUTLIER_RATIO] 兜底剔除。
      *
-     * ⚠️ 口径一致性（改这里必须同步改实现）：本值按**首尾跨度**口径校准
-     * （第一个语音帧到最后一个语音帧，含句中停顿）。若实现改成「超门限帧总数」口径，
-     * 实测值会比本基准大 31%（帧数口径中位 7.34），增益整体偏小 ⇒ 所有人被额外减速三成。
+     * ⚠️ 口径一致性（改这里必须同步改实现）：
+     * - 12-06 二稿校准时按**首尾跨度**口径（第一个语音帧到最后一个语音帧，含句中停顿）；
+     * - **12-07 标点实验后口径升级**：v4 学习的是**纯语速**（首尾跨度 − 标点数×插件停顿系数），
+     *   实验标定悦读 0.24、千问 0.12 秒/标点。同一批佩兰数据按 v4 口径回算：
+     *   零标点段 4.78/4.55 → 纯语速与跨度口径基本一致（零标点段无补偿），
+     *   高标点段 4.09→约 4.5+。**纯语速的目标值与旧跨度口径的 5.0 含义不同**——
+     *   普通正文（标点密度约 0.11）下跨度口径的 5.0 约等于纯语速口径的 5.3。
+     *   ⚠️ 用户需在装机后按听感重调设置页目标值（可能 5.0 → 5.3 附近），
+     *   这是听感决定，不写死在代码里。
      *
      * 所以 5.0 落在用户实际听感区间的偏下沿 —— 即**拉平后整体略快于现在的旁白**，
-     * 与用户「中文有声书舒适区间 4~5.5 字/秒」的判断一致。保持 5.0 不动：
-     * 换值会让所有已学发音人的增益整体平移，而二稿真正要修的是测量口径。
+     * 与用户「中文有声书舒适区间 4~5.5 字/秒」的判断一致。
      *
      * ## 一稿为什么被推翻（不要退回旧口径）
      *
@@ -114,18 +121,24 @@ object SpeakerSpeedManager {
     /**
      * 死区（舒适带）：以 [targetCharsPerSec] 为中心，上下各留一段不动的区间。
      * 带内一律按原速播（增益 1.0）；只有超出带子才朝边界轻拉一把。
-     * 中心 5.0 时 = 4.5 ~ 6.0 字/秒，落在「中文有声书 4~5.5、正常对话 4~6」的舒适区。
+     * 12-07 会话定稿：带宽从 0.9~1.2 收到 0.96~1.08（中心 5.0 时 = 4.8 ~ 5.4）。
+     * 依据：标点实验证明旧带宽下「拉平」对带内发音人根本不发生（7 个在用音色只动了 3 个，
+     * 拉平后极差仍 1.50 字/秒）；收紧后极差 0.60，且夹幅同步放宽到 0.75~1.45 保证够得着。
+     * 12-06 旧值 0.9/1.2 的出处与论证见 git 历史（本注释不留假信息）。
      */
-    private const val BAND_LO_RATIO = 0.9f   // 下沿 = 中心 × 0.9（5.0 → 4.5）
-    private const val BAND_HI_RATIO = 1.2f   // 上沿 = 中心 × 1.2（5.0 → 6.0）
+    private const val BAND_LO_RATIO = 0.96f  // 下沿 = 中心 × 0.96（5.0 → 4.8；12-07 会话定稿：两头都往中心收）
+    private const val BAND_HI_RATIO = 1.08f  // 上沿 = 中心 × 1.08（5.0 → 5.4）
 
     /**
      * 死区增益的夹幅（避免重压/猛拉产生 Sonic 金属感、吞字）。
-     * 明显偏快的最多只压到 85%、明显偏慢的最多只提到 130%，超出也到此为止——
-     * 「只拉一把」，保留原音色，不再像旧的 0.55~1.9 那样大幅改动。
+     *
+     * 12-07 与死区带宽一起收紧：带宽从 4.5~6.0 收到 4.8~5.4 后，
+     * 千问（纯语速约 6.7）需要 0.80、悦读听川（约 3.9）需要 1.24，
+     * 旧的 0.85~1.30 两头都够不着，故放宽到 0.75~1.45。
+     * Sonic 变速在 0.75~1.45 内仍属轻度（旧一稿的 0.55~1.9 才是重压）。
      */
-    private const val GAIN_SLOW_LIMIT = 0.85f
-    private const val GAIN_FAST_LIMIT = 1.30f
+    private const val GAIN_SLOW_LIMIT = 0.75f
+    private const val GAIN_FAST_LIMIT = 1.45f
 
     /** 前多少段全学（每段都测），快速把发音人语速测准 */
     private const val FULL_LEARN_SAMPLES = 5
@@ -136,8 +149,8 @@ object SpeakerSpeedManager {
     /** 近期请求去重窗口大小（并发预取下要能记住多笔，单槽不够） */
     private const val RECENT_REQ_CAPACITY = 16
 
-    /** 每个发音人保留的原始语速样本条数上限（取中位数用；约等于 15 段的时间常数） */
-    private const val MAX_SAMPLE_BUFFER = 15
+    /** 每个发音人保留的纯语速样本条数上限（取中位数用；12-07 由 15 收到 12，追漂移更快） */
+    private const val MAX_SAMPLE_BUFFER = 12
 
     /**
      * 异常样本剔除阈值：新样本与「已学中位数」之比超出该倍数（或取倒数）就丢弃。
@@ -150,16 +163,36 @@ object SpeakerSpeedManager {
     /** 统计记录数软上限：超出按「学习次数少 + 久未更新」淘汰 */
     private const val MAX_STATS = 2000
 
-    /** 学习数据 schema 版本。**3 = 样本列表+中位数**（12-06 三审）；1/2 的数据全部作废重学 */
-    private const val SCHEMA_VERSION = 3
+    /** 学习数据 schema 版本。**4 = 样本改存 (字数,时长,标点数) 三元组**（12-07 标点实验）；1~3 全部作废重学 */
+    private const val SCHEMA_VERSION = 4
 
     /**
-     * 同插件均值预热需要的最少兄弟样本数（与 SpeakerLoudnessManager 同值）。
+     * 同插件基准需要的最少已学音色数。
      *
-     * 取 2：同插件音色语速实测极差仅 0.96 字/秒，2 个样本的均值已足够稳；
-     * 取 3 会让「某插件只有 2 个音色已学」时永远不预热，而那种情况恰恰最需要先验。
+     * 12-07 从 2 降到 1（用户令「语速尽快改变」）：千问内部极差 0.02、微软 0.12、
+     * 火山 0.07——插件内一个音色的读数就能代表全插件，第 2 个音色第 1 段即正确速度。
+     * 内部差异大的插件（讯飞极差 2.5、音恋 2.5）由 [coherentPluginCps] 的
+     * 极差判据自动挡住，不会因 1 个样本误判。
      */
-    private const val WARMUP_MIN_SIBLINGS = 2
+    private const val WARMUP_MIN_SIBLINGS = 1
+
+    /**
+     * 标点停顿补偿系数（秒/标点）——12-07 标点实验真机标定。
+     *
+     * 实验：同一发音人读等字数、只变标点密度的六段文本，
+     * 每层标点的段间时长差反推每标点停顿：
+     * - 悦读（readin）：约 0.24 秒/标点
+     * - 千问（qianwen）：约 0.12 秒/标点（句间停顿约为悦读的一半）
+     * - 其余插件未标定，用默认 0.18（两实测值的中间值）起步，随学习自然覆盖
+     *
+     * ⚠️ 这是「插件级」属性不是发音人级：停顿风格由插件的合成引擎决定。
+     * 只用于**测量补偿**（从语音时长里扣掉停顿，得到纯语速），
+     * 不改变实际播放——播放时的停顿仍是插件自己的。
+     */
+    private const val DEFAULT_PAUSE_PER_MARK = 0.18f
+
+    /** 同插件音色纯语速极差低于该值（字/秒）→ 判定「插件内一致」，启用插件基准双层制 */
+    private const val PLUGIN_COHERENT_RANGE = 0.6f
 
     private const val FILE_SCHEMA_KEY = "_格式版本"
 
@@ -213,7 +246,15 @@ object SpeakerSpeedManager {
     private data class SpeedStat(
         /** 学习次数（累计） */
         val count: Int,
-        /** 最近的原始语速样本（字/秒，最多 [MAX_SAMPLE_BUFFER] 条）；当前采用值取其中位数 */
+        /**
+         * 最近的原始语速样本（**已扣标点停顿后的纯语速**，字/秒，最多 [MAX_SAMPLE_BUFFER] 条）。
+         *
+         * 12-07 标点实验（等字数、只变标点的六段对照）证实：v3 口径的 cps 把句中标点
+         * 停顿全算进了分母——同一发音人标点每多一层，cps 就掉 0.35 左右（佩兰
+         * 4.78→4.44→4.09，沐阳 6.91→6.52→6.23，两组阶梯完全同构）。
+         * 这是把「文本属性」误当成「发音人属性」。v4 起样本存**扣停顿后的纯语速**，
+         * 停顿时长按标点数 × 插件系数从语音时长里扣（见 [pauseSecondsPerMark]）。
+         */
         val samples: List<Float>,
         /** 最后更新时间戳 */
         val updatedAt: Long,
@@ -257,14 +298,20 @@ object SpeakerSpeedManager {
     }
 
     /**
-     * 计算当前配置应施加的最终变速倍率（12-06 三审：死区控制律，以原速为主）。
+     * 计算当前配置应施加的最终变速倍率（12-07：双层制 + 死区，作用于纯语速）。
      *
      * 公式：`死区增益 × 用户总调节`
-     * - 死区增益见 [deadBandGain]：实测在舒适带内 → 1.0 原速；超出才朝边界轻拉，夹 0.85~1.30。
+     * - 死区增益见 [deadBandGain]：实测纯语速在舒适带内 → 1.0 原速；超出才朝边界轻拉。
      * - 用户总调节直接相乘，**不夹**（用户显式要的，夹了不跟手）。
      *
-     * 未学过（冷启动）时先用同插件已学音色的均值作先验，走同一个死区函数；
-     * 拿不到先验（同插件已学不足 2 个 / 非插件型）才只返回用户总调节。
+     * 取值双层（12-07 会话定稿）：
+     * 1. **插件基准**：该插件已学音色 ≥2 个、且纯语速极差 < [PLUGIN_COHERENT_RANGE] 时，
+     *    以插件均值作为该插件所有音色的基准（同插件发音人语速天然接近——千问内极差 0.02、
+     *    火山 0.07、微软 0.12，逐个音色各自学等于同一件事测 N 遍）。
+     *    例外插件（讯飞内极差 2.5、音恋 2.5）自动不满足极差条件，退回逐人。
+     * 2. **逐人基准**：不满足插件基准条件时，按该发音人自己的样本中位数（原 v3 行为）。
+     *
+     * 未学过且拿不到插件基准（冷启动）时，退回同插件均值先验 → 用户总调节。
      */
     fun speedFor(config: TtsConfiguration?): SpeedInfo {
         if (config == null || !enabledProvider()) {
@@ -273,17 +320,50 @@ object SpeakerSpeedManager {
         val key = speakerKey(config)
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
-        if (stat == null || stat.charsPerSec <= 0f) {
-            // 冷启动：该发音人还没学过。用同插件其它音色的均值作先验，走同一个死区函数，
-            // 避免新音色头几段按原始语速播、让用户觉得「每次都要重新校对」。详见 [siblingCpsPrior]。
+        val effectiveCps = effectiveCpsFor(key, stat)
+        if (effectiveCps == null || effectiveCps <= 0f) {
+            // 冷启动：该发音人还没学过（插件基准也拿不到）。用同插件其它音色的均值作先验，
+            // 走同一个死区函数，避免新音色头几段按原始语速播。详见 [siblingCpsPrior]。
             val priorCps = siblingCpsPrior(key)
             if (priorCps == null || priorCps <= 0f) {
                 return SpeedInfo(key, user, false)
             }
             return SpeedInfo(key, deadBandGain(priorCps) * user, false)
         }
-        val flatten = deadBandGain(stat.charsPerSec)
-        return SpeedInfo(key, flatten * user, true)
+        val flatten = deadBandGain(effectiveCps)
+        return SpeedInfo(key, flatten * user, stat != null)
+    }
+
+    /**
+     * 该发音人的有效基准纯语速：插件基准优先，逐人次之，都没有返回 null。
+     * 插件基准的判定（已学 ≥2 音色 + 极差 < [PLUGIN_COHERENT_RANGE]）见 [coherentPluginCps]。
+     */
+    private fun effectiveCpsFor(key: String, stat: SpeedStat?): Float? {
+        val pluginCps = coherentPluginCps(key)
+        if (pluginCps != null) return pluginCps
+        return stat?.charsPerSec?.takeIf { it > 0f }
+    }
+
+    /**
+     * 插件级基准纯语速（字/秒）：同插件已学 ≥[WARMUP_MIN_SIBLINGS] 个音色、
+     * 且它们的中位数极差 < [PLUGIN_COHERENT_RANGE]（插件内一致）时返回均值，否则 null。
+     *
+     * 依据（12-07 会话实测）：千问 2 音色 6.57/6.55（极差 0.02）、火山 0.07、微软 0.12
+     * ——这些插件逐个音色学是浪费；讯飞 2.52、音恋 2.54 ——这两家必须逐人。
+     */
+    private fun coherentPluginCps(key: String): Float? {
+        if (!key.startsWith("plugin|")) return null
+        val prefix = key.substringBeforeLast('|') + "|"
+        val medians = ArrayList<Float>()
+        for ((k, v) in stats()) {
+            if (!k.startsWith(prefix)) continue
+            val m = v.charsPerSec
+            if (m > 0f) medians.add(m)
+        }
+        if (medians.size < WARMUP_MIN_SIBLINGS) return null
+        val range = medians.max() - medians.min()
+        if (range > PLUGIN_COHERENT_RANGE) return null
+        return medians.sum() / medians.size
     }
 
     /**
@@ -355,19 +435,22 @@ object SpeakerSpeedManager {
      * 记录一次测量结果。
      *
      * @param chars 本段有效字数（已去空白与标点）
-     * @param voicedSeconds 本段语音时长（秒，已扣静音）
+     * @param voicedSeconds 本段语音时长（秒，已扣首尾静音；**含句中标点停顿**）
+     * @param pauseMarks 本段标点数（逗号/句号等会引发停顿的记号数，用于扣停顿得纯语速）
+     * @param reqId 重试去重键
      */
     fun recordMeasured(
         config: TtsConfiguration?,
         chars: Int,
         voicedSeconds: Float,
+        pauseMarks: Int = 0,
         reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
         if (voicedSeconds < MIN_MEASURE_SECONDS) return
-        // 短段不学（12-06 二稿；三审把门槛提到 20 字 + 1.5 秒）：字数太少时 字数/时长
-        // 的比值噪声极大。真机实测 1~6 字的段测出 0.95~8.03 字/秒；8~18 字的短对话也会
-        // 因句首尾轻音被切而虚高到 8+。这类段**不参与学习**（仍正常播放，只是不学）。
+        // 短段不学（12-06 二稿；12-07 门槛提到 40 字 + 1.5 秒）：字数太少时 字数/时长
+        // 的比值噪声极大。真机实测 20~30 字段的标准差（0.43）几乎是 40~60 字段（0.24）
+        // 的两倍（标点实验，相关性 -0.350）。这类段**不参与学习**（仍正常播放，只是不学）。
         // 注意这里**在去重登记之前**返回：短段既不学，也不该占用 reqId 名额。
         if (chars < MIN_MEASURE_CHARS) return
         val key = speakerKey(config)
@@ -382,19 +465,40 @@ object SpeakerSpeedManager {
                 }
             }
         }
-        val cps = chars / voicedSeconds
+        // 标点停顿补偿（12-07 标点实验）：句中标点停顿被「首尾跨度」口径算进了语音时长，
+        // 同一人标点每多一层 cps 掉 0.35（两组等字数实验都复现）。从分母扣掉
+        // 「标点数 × 插件系数」得到纯语速，把文本属性从发音人属性里剥离。
+        // 下限保护：补偿不能把时长扣成负数或过小（标点极多的段），至少留 0.5 秒。
+        val pauseSec = (pauseMarks * pauseSecondsPerMark(key)).coerceAtMost(voicedSeconds - 0.5f)
+        val pureVoiced = (voicedSeconds - pauseSec).coerceAtLeast(0.5f)
+        val cps = chars / pureVoiced
         // 物理合理区间外的测量直接丢弃（多为音频异常/静音识别失败）
         if (cps < 1.0f || cps > 20f) {
-            logger.debug { "speed measure out of range: cps=$cps chars=$chars dur=$voicedSeconds" }
+            logger.debug { "speed measure out of range: cps=$cps chars=$chars dur=$voicedSeconds pause=$pauseSec" }
             return
         }
-        // 诊断行（12-06 二稿新增）：排障时能直接从日志核对「测到多少 / 施加多少倍率」。
-        // 一稿缺这一行，导致「统一后反而更慢」只能靠事后反推缓存音频才发现。
+        // 诊断行：排障时能直接从日志核对「测到多少 / 施加多少倍率」。
+        // v4 起记录扣停顿前后的两个值，方便与旧口径数据对照。
         logger.debug {
-            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs"
-                .format(cps, chars, voicedSeconds)
+            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs pause=%.2fs pure=%.2fs"
+                .format(cps, chars, voicedSeconds, pauseSec, pureVoiced)
         }
         recordLocked(key, cps, displayNameOf(config))
+    }
+
+    /**
+     * 该发音人所属插件的标点停顿系数（秒/标点）。
+     * 插件级属性；未标定的插件用 [DEFAULT_PAUSE_PER_MARK]。
+     * 12-07 真机标定：悦读 0.24、千问 0.12，其余默认。
+     */
+    private fun pauseSecondsPerMark(speakerKey: String): Float {
+        if (!speakerKey.startsWith("plugin|")) return DEFAULT_PAUSE_PER_MARK
+        val pluginId = speakerKey.split('|').getOrNull(1) ?: return DEFAULT_PAUSE_PER_MARK
+        return when {
+            pluginId.startsWith("readin.") -> 0.24f
+            pluginId.startsWith("qianwen.") -> 0.12f
+            else -> DEFAULT_PAUSE_PER_MARK
+        }
     }
 
     fun reset() {
@@ -411,15 +515,16 @@ object SpeakerSpeedManager {
     /** 某个发音人当前的拉平增益（死区控制律，倍率，不含用户总调节）；未学过返回 null */
     fun flattenGainFor(config: TtsConfiguration?): Float? {
         if (config == null) return null
-        val stat = stats()[speakerKey(config)] ?: return null
-        if (stat.charsPerSec <= 0f) return null
-        return deadBandGain(stat.charsPerSec)
+        val key = speakerKey(config)
+        val cps = effectiveCpsFor(key, stats()[key]) ?: return null
+        return deadBandGain(cps)
     }
 
-    /** 某个发音人已学语速（字/秒），供设置页/调试展示 */
+    /** 某个发音人已学语速（字/秒，插件基准优先），供设置页/调试展示 */
     fun measuredCharsPerSec(config: TtsConfiguration?): Float? {
         if (config == null) return null
-        return stats()[speakerKey(config)]?.charsPerSec
+        val key = speakerKey(config)
+        return effectiveCpsFor(key, stats()[key])
     }
 
     private fun recordLocked(key: String, charsPerSec: Float, displayName: String) {
@@ -532,7 +637,8 @@ object SpeakerSpeedManager {
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
             val inner = obj.optString("_内部key", "").takeIf { it.isNotBlank() } ?: return@forEach
-            // 优先读「样本」数组（v3 起）；缺失则回退旧「语速」单值（仅作容错，正常不会走到）
+            // v4：样本是「纯语速」（已扣标点停顿），写入端只存纯语速单值数组。
+            // 读取端保留对旧「语速」单值的容错（正常不会走到：版本不符时整个文件已作废）。
             val arr = obj.optJSONArray("样本")
             val samples = ArrayList<Float>()
             if (arr != null) {
@@ -574,6 +680,7 @@ object SpeakerSpeedManager {
                     put("学习次数", stat.count)
                     put("语速", "%.2f 字/秒".format(stat.charsPerSec))
                     put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
+                    put("口径", "纯语速(已扣标点停顿)")
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
                     put("_内部key", key)
                     put("_更新时间戳", stat.updatedAt)

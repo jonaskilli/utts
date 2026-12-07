@@ -485,13 +485,17 @@ internal class DefaultResultProcessor(
             // 记录语速（12-06）：字数 / 语音时长（秒）。
             // 字数取本段请求文本的有效字数（去空白与标点），语音时长由前端采样器统计，
             // 用**原始解码采样率**换算——采样器在最前端，此时尚未重采样。
+            // 12-07 标点补偿：pauseMarks = 会引发停顿的标点数，管理器按
+            // 「标点数 × 插件系数」从语音时长里扣掉停顿再算纯语速（标点实验定稿）。
             if (needsSpeedAnalysis) {
                 val chars = countEffectiveChars(request.text)
+                val pauseMarks = countPauseMarks(request.text)
                 val voicedSeconds = speedSamplingProcessor.voicedSeconds(inputSampleRate)
                 SpeakerSpeedManager.recordMeasured(
                     config = config,
                     chars = chars,
                     voicedSeconds = voicedSeconds,
+                    pauseMarks = pauseMarks,
                     // 传 reqId：重试会递归回到 requestAndProcess 并重复走到这里，
                     // 不加这个参数会把同一段音频的测量重复计入加权平均（12-06 复核指出）
                     reqId = request.reqId,
@@ -580,6 +584,34 @@ internal class DefaultResultProcessor(
                 // 其余视为符号（emoji、数学符号等），不计
                 else -> Unit
             }
+        }
+        return n
+    }
+
+    /**
+     * 数本段文本中会引发停顿的标点数（12-07 标点补偿用）。
+     *
+     * 只数真正让 TTS 引擎停顿的记号：逗号/顿号（短停）与句号/问号/叹号/分号/冒号（长停）。
+     * 引号、书名号、括号本身不产生停顿，不数；省略号、破折号各按 1 个计（成对符号
+     * ——「……」「——」在字符串里是多个相同字符——靠相邻去重压成 1）。
+     *
+     * 与 [countEffectiveChars] 不同：那边是「不发音就不数」，这边是「不引发停顿就不数」。
+     * 实验依据：等字数对照里，停顿差几乎全部由这几个记号解释（每层标点段时长
+     * 悦读 +1.6~1.8s、千问 +0.4~0.8s，与记号数线性）。
+     */
+    private fun countPauseMarks(text: String): Int {
+        var n = 0
+        var prevWasRun = false   // 省略号/破折号的连续字符只记 1 次
+        for (ch in text) {
+            val isRun = ch == '…' || ch == '—'
+            when {
+                isRun -> if (!prevWasRun) n++
+                ch == '，' || ch == '、' || ch == ',' ||
+                ch == '。' || ch == '；' ||
+                ch == '？' || ch == '！' || ch == '：' ||
+                ch == '?' || ch == '!' || ch == ';' || ch == ':' -> n++
+            }
+            prevWasRun = isRun
         }
         return n
     }
