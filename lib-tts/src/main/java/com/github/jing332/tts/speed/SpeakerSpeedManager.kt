@@ -69,6 +69,14 @@ object SpeakerSpeedManager {
      * 曾定 40（合格率 25%、需 20 段半分钟），用户 12-07 明确「希望尽快改变，
      * 后续细调」，28 是「够稳又够快」的甜点值。低于 28 的段**不参与测量**
      * （仍然正常播放，只是不学），把采样留给真正有统计意义的整句。
+     *
+     * ⚠️ 12-07 深夜复核：曾想降到 18（理由「668 段里仅 28% 达标、对话角色学不到」），
+     * 但用户指出「28 字一段不容易达到」**并不适用于本次抱怨的两个音色**——
+     * 旁白女声已学 7 段、阳光甜妹 8 段，均远超 5 段全学门槛，用的是稳定中位数。
+     * 降门槛的收益（帮到萧文等只学 1 段的音色）与本次听感问题无关，
+     * 且 18 的依据（δ=0.36s 反推）是推算而非实测，不足以推翻 28 背后的真实样本统计。
+     * **故保持 28 不动。** 真要降，须先做短段噪声的实测（录一批 18~28 字段的
+     * 真实测量值，看离散度是否真在 10% 以内），而不是拿推算代替实验。
      */
     private const val MIN_MEASURE_CHARS = 28
 
@@ -141,6 +149,38 @@ object SpeakerSpeedManager {
     private const val GAIN_SLOW_LIMIT = 0.75f
     private const val GAIN_FAST_LIMIT = 1.45f
 
+    /**
+     * 拉平强度系数（12-07 深夜，用户听感定案：0.5）。
+     *
+     * 施加的最终增益 = `1 + (死区目标增益 - 1) × 本系数`。
+     * 1.0 = 全强度（12-07 之前的行为）；0.5 = 只拉一半；0 = 完全不拉、全部保留原速。
+     *
+     * ## 为什么减半（两个抱怨的共同根因）
+     *
+     * 用户 12-07 听完三章的原话：「阳光甜妹拉的过慢，旁白女声拉的过快」。
+     * 我先后试过错的方向（改目标中心、收窄死区），用户当场指出
+     * 「等于把提出的两个声音修改都变得更偏了」——**收窄死区只会让偏慢的更快、偏快的更慢**。
+     *
+     * 真正的共同根因是**拉得过头**，不是目标值不对：
+     *
+     * | 音色 | 原速 | 全强度出口 | 减半出口 |
+     * |------|------|-----------|---------|
+     * | 旁白女声（嫌快） | 3.97 | 4.80（**+21%**） | **4.38（+10%）** |
+     * | 阳光甜妹（嫌慢） | 6.30 | 5.40（**-14%**） | **5.85（-7%）** |
+     *
+     * 一个 +21%、一个 -14%，都在往用户不适的方向用力；减半后两个抱怨同时减半。
+     * 这与本类最初的设计意图一致（「尽量保留各发音人原本语速」「绝不重压」），
+     * 当时的全强度实现反而背离了它。
+     *
+     * ## 为什么不直接调小死区带宽或目标中心
+     *
+     * 带宽/中心影响的是「朝哪个方向拉」，强度影响的是「拉多少」。
+     * 用户的两个抱怨方向相反（一个嫌快、一个嫌慢），**任何单一中心值都不可能同时满足**——
+     * 把中心调低会让旁白女声好转但阳光甜妹更慢；调高则反过来。
+     * 只有降低强度能同时缓解两头。
+     */
+    private const val FLATTEN_STRENGTH = 0.5f
+
     /** 前多少段全学（每段都测），快速把发音人语速测准 */
     private const val FULL_LEARN_SAMPLES = 5
 
@@ -164,8 +204,19 @@ object SpeakerSpeedManager {
     /** 统计记录数软上限：超出按「学习次数少 + 久未更新」淘汰 */
     private const val MAX_STATS = 2000
 
-    /** 学习数据 schema 版本。**4 = 样本改存 (字数,时长,标点数) 三元组**（12-07 标点实验）；1~3 全部作废重学 */
-    private const val SCHEMA_VERSION = 4
+    /**
+     * 学习数据 schema 版本。
+     *
+     * - **4** = 样本改存纯语速（12-07 标点实验）
+     * - **5** = 新增 `原始样本` 三元组 [字数, 语音时长, 标点数]，供停顿系数自学习
+     * - **6** = 默认停顿系数 0.18 → 0.24（12-07 深夜，380 个 wav 实测每标点 273ms）。
+     *   **必须升版本**：`样本` 里存的是按「旧系数」扣完停顿算出的纯语速，
+     *   系数一改，旧样本的口径就与新算法不一致（旧值系统性偏高），
+     *   混着用会让拉平增益整体偏掉。旧数据一律作废重学。
+     * ⚠️ 踩过的坑：12-07 上一轮只改系数没升版本时，靠「升 5」顺带解决了；
+     * 这次是第二次改系数，**改任何系数都必须同步检查本常量**。
+     */
+    private const val SCHEMA_VERSION = 6
 
     /**
      * 同插件基准需要的最少已学音色数。
@@ -195,19 +246,86 @@ object SpeakerSpeedManager {
     private const val PRIOR_DAMP_SINGLE = 0.5f
 
     /**
-     * 标点停顿补偿系数（秒/标点）——12-07 标点实验真机标定。
+     * 标点停顿补偿系数（秒/标点）——**插件级属性，各插件不同，不可统一**。
      *
-     * 实验：同一发音人读等字数、只变标点密度的六段文本，
-     * 每层标点的段间时长差反推每标点停顿：
-     * - 悦读（readin）：约 0.24 秒/标点
-     * - 千问（qianwen）：约 0.12 秒/标点（句间停顿约为悦读的一半）
-     * - 其余插件未标定，用默认 0.18（两实测值的中间值）起步，随学习自然覆盖
+     * ## 为什么必须分插件（12-07 深夜用户两次纠正）
      *
-     * ⚠️ 这是「插件级」属性不是发音人级：停顿风格由插件的合成引擎决定。
-     * 只用于**测量补偿**（从语音时长里扣掉停顿，得到纯语速），
-     * 不改变实际播放——播放时的停顿仍是插件自己的。
+     * ① 我先想把默认值统一从 0.18 提到 0.30 来"修正系统性偏小"，用户质疑
+     *    「你是要不同的插件声音停顿时长都要一样吗」——**统一就是错的**，
+     *    停顿风格由插件合成引擎决定，各引擎句读长短本就不同。
+     * ② 随后我又把实测数据称为"弱数据"、主张保留 0.18。用户指出
+     *    「你不是新分析的把这个停顿推翻了吗」——**这次是我错**：
+     *    0.18 的原始依据是「悦读 0.24 与千问 0.12 的中间值」（见 git 1c84a097），
+     *    **对讯飞/火山/豆包没有任何测量，是零样本取中**。
+     *    用「零样本的中间值」否决「24 段实测」，逻辑上站不住。
+     *
+     * ## 三组数据与可靠性（务必分清）
+     *
+     * **A. 受控对照实验（最硬）**：同文本只改标点密度，由段间时长差反推：
+     * - 悦读 readin = 0.24、千问 qianwen = 0.12。**这两个值不动。**
+     *
+     * **B. 实测反推（本轮新增）**：检验法＝「系数正确 ⇒ 同音色内语速与标点密度无关」。
+     * 必须**先剔除音色间均值差异**再算残差相关，否则插件内音色差异会掩盖标点效应
+     * （我第一次没剔除，得出"讯飞最优 0.00"的错误结论）。
+     *
+     * | 插件 | 段数 | 音色数 | 最优系数 | |r| | 置信度 |
+     * |------|------|--------|---------|-----|--------|
+     * | 讯飞 peiyin | 24 | 5 | **0.30** | 0.013 | **高**（样本最足、拟合最好）|
+     * | 千问 qianwen | 12 | 2 | 0.51 | 0.021 | 中（但 A 组 0.12 优先）|
+     * | 悦读 readin | 10 | 2 | 0.39 | 0.037 | 中（但 A 组 0.24 优先）|
+     * | 火山 translate | 8 | 2 | **0.21** | 0.052 | 低 |
+     * | 豆包 doubao | 8 | **1** | 0.06 | 0.233 | **极低（单音色，剔除均值后无意义）** |
+     *
+     * **C. 零样本取中（最弱）**：原 0.18 —— 只是 0.24 与 0.12 的平均，无任何测量依据。
+     *
+     * **D. 音频实测（12-07 深夜新增，直接量 PCM）**：380 个真实 wav / 2717 秒，
+     * 逐帧 20ms RMS 找停顿。**严格只取首尾有声帧之间的停顿**（排除 TTS 自带的首尾静音垫
+     * ——首静音中位 100ms、尾静音中位 260ms，那部分不是标点造成的，混进去会把系数算大一倍）：
+     * 句中标点停顿合计 **440.9 秒 / 1618 个标点 = 每标点 273ms**。
+     *
+     * ⚠️ 首次统计犯的错（用户指出「段间符号的停顿时间，你统计的有误」）：
+     * 一开始把首尾静音垫也当停顿，得出 260ms、17% 之类的数，与系数口径对不上。
+     * 修正后 273ms 才是与「从语音时长里扣 marks×coef」同口径的值。
+     * 对照：0.12→120ms、0.18→180ms、0.21→210ms、0.24→240ms、0.30→300ms。
+     * **273ms 说明 0.18 明显偏小、0.30 最接近**，与 B 组给讯飞 0.30 的结论一致。
+     *
+     * ## 本轮处置（12-07 深夜第二版）
+     * - readin 0.24 / qianwen 0.12：**A 组受控实验优先，保持**
+     * - 讯飞 → 0.30（B 组高置信 + D 组实测 273ms 佐证）**保持**
+     * - 火山 → 0.21（B 组低置信）**保持**
+     * - **默认 0.18 → 0.24**（D 组实测 273ms 证明 0.18 明显偏小；
+     *   0.24 与悦读受控实验值同位、留一点安全余量不直接顶到 0.30）。
+     *   受影响的是豆包及其他未标定插件——它们此前吃的是无依据的 0.18。
+     *
+     * ⚠️ 这是「插件级」属性不是发音人级。只用于**测量补偿**（从语音时长里扣停顿
+     * 得纯语速），不改变实际播放——播放时的停顿仍是插件自己的。
      */
-    private const val DEFAULT_PAUSE_PER_MARK = 0.18f
+    private const val DEFAULT_PAUSE_PER_MARK = 0.24f
+
+    /** 讯飞配音：12-07 深夜实测反推 0.30（24 段/5 音色，|r|=0.013，本轮置信度最高的一组）。 */
+    private const val PAUSE_XUNFEI = 0.30f
+
+    /** 火山 translate：实测反推 0.21（仅 8 段/2 音色，置信度低，但优于零样本的 0.18）。 */
+    private const val PAUSE_VOLC = 0.21f
+
+    /**
+     * 停顿系数自学习的最少原始样本数（该插件全部音色合计）。
+     *
+     * 差分拟合的每个方程含一个 Δmarks 项，样本少时噪声主导。
+     * 12 条 = 一个音色攒满 [MAX_SAMPLE_BUFFER] 的样本量，
+     * 或 3~4 个音色各 3~4 条。达到后才允许覆盖先验常量。
+     */
+    private const val PAUSE_LEARN_MIN_SAMPLES = 12
+
+    /**
+     * 自学习结果的合理区间（秒/标点）。解落在此区间外视为噪声，回退先验。
+     *
+     * 下限 0.02：低于它等于「标点不停顿」，与实测（千问 0.12 已是已知最小）矛盾。
+     * 上限 0.60：高于它等于「每个标点停半秒以上」，会把正常句子扣成负时长。
+     * 区间留得足够宽，是为了让真实差异（0.12~0.30）能自由进化，只挡住明显异常。
+     */
+    private const val PAUSE_LEARN_MIN = 0.02f
+    private const val PAUSE_LEARN_MAX = 0.60f
 
     /** 同插件音色纯语速极差低于该值（字/秒）→ 判定「插件内一致」，启用插件基准双层制 */
     private const val PLUGIN_COHERENT_RANGE = 0.6f
@@ -232,6 +350,15 @@ object SpeakerSpeedManager {
     private var userSpeedProvider: () -> Float = { 1f }
 
     private val sparseCounters = mutableMapOf<String, Int>()
+
+    /**
+     * 短段累加器：发音人 key → 未凑够 [MIN_MEASURE_CHARS] 的累积量。
+     *
+     * 见 [recordMeasured] 的「短段累积」段。对话角色（主角中位 6 字）靠它才能学到语速：
+     * 82 段里只有 8% 够 28 字，累加后几乎每 5 段就能产出一个样本。
+     * 只在内存、不落盘（重启重攒，只少一个样本，不影响正确性）。
+     */
+    private val accumulators = mutableMapOf<String, ShortSegmentAccumulator>()
 
     /**
      * 近期已判过的请求：(reqId → 结论)，容量 [RECENT_REQ_CAPACITY] 的 LRU。
@@ -278,10 +405,37 @@ object SpeakerSpeedManager {
         val updatedAt: Long,
         /** 展示名 */
         val displayName: String,
+        /**
+         * 原始测量三元组（12-07 深夜新增，供**停顿系数自学习**用）。
+         *
+         * 每个元素 = (有效字数, 原始语音时长秒, 标点数)。与 [samples] 并列保存：
+         * - [samples] 是**扣完停顿后**的纯语速，用于拉平（快、直接可用）
+         * - 本字段是**未扣停顿**的原始量，用于反解该插件的真实停顿系数
+         *
+         * 为什么必须存原始量：停顿系数一旦写死成常量，插件换引擎/更新后就过时。
+         * 存下 (chars, voiced, marks) 后，可用最小二乘拟合
+         * `voiced ≈ chars/真语速 + marks×停顿系数` 解出系数，随朗读自动进化。
+         * 只存 [samples] 是反解不出来的——分母被扣过了，信息已丢失。
+         *
+         * 与 [samples] 等长、同步滚动（都受 [MAX_SAMPLE_BUFFER] 限制）。
+         * v5 之前的旧数据没有这个字段 ⇒ 走 schema 升级重学路径。
+         */
+        val rawSamples: List<RawSample> = emptyList(),
     ) {
         /** 当前采用的语速 = 样本中位数（天然抗个别离群/虚高读数） */
         val charsPerSec: Float = medianOf(samples)
     }
+
+    /**
+     * 一条原始测量：字数、语音时长（含句中标点停顿）、标点数。
+     *
+     * 三个量都是**未做任何停顿补偿**的实测值，是自学习停顿系数的唯一依据。
+     */
+    data class RawSample(
+        val chars: Int,
+        val voicedSeconds: Float,
+        val pauseMarks: Int,
+    )
 
     fun init(
         enabledProvider: () -> Boolean,
@@ -299,20 +453,25 @@ object SpeakerSpeedManager {
 
     /**
      * 死区控制律：给一个「实测字/秒」，算应施加的拉平增益（12-06 三审）。
-     * - 带内 [lo, hi]（中心 × 0.9 ~ × 1.2）→ 1.0，原速不动；
+     * - 带内 [lo, hi]（中心 × [BAND_LO_RATIO] ~ × [BAND_HI_RATIO]）→ 1.0，原速不动；
      * - 高于 hi → 压到 hi（增益 = hi/rate，夹在 [GAIN_SLOW_LIMIT, 1.0]）；
      * - 低于 lo → 提到 lo（增益 = lo/rate，夹在 [1.0, GAIN_FAST_LIMIT]）。
+     *
+     * 算出目标增益后按 [FLATTEN_STRENGTH] 缩回一半（12-07 深夜，用户听感定案）。
      */
     private fun deadBandGain(rateCps: Float): Float {
         if (rateCps <= 0f) return 1f
         val center = targetCharsPerSec()
         val lo = center * BAND_LO_RATIO
         val hi = center * BAND_HI_RATIO
-        return when {
+        val raw = when {
             rateCps > hi -> (hi / rateCps).coerceIn(GAIN_SLOW_LIMIT, 1f)
             rateCps < lo -> (lo / rateCps).coerceIn(1f, GAIN_FAST_LIMIT)
             else -> 1f
         }
+        // 强度衰减：把「偏离 1.0 的幅度」按 FLATTEN_STRENGTH 缩回。
+        // 1.0 永远映射回 1.0（带内不动的语义不变），只影响带外的拉动幅度。
+        return 1f + (raw - 1f) * FLATTEN_STRENGTH
     }
 
     /**
@@ -456,16 +615,10 @@ object SpeakerSpeedManager {
         reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
-        if (voicedSeconds < MIN_MEASURE_SECONDS) return
-        // 短段不学（12-06 二稿；12-07 定稿门槛 = [MIN_MEASURE_CHARS] 28 字 + 1.5 秒）：
-        // 字数太少时 字数/时长 的比值噪声极大。真实样本实测 20~30 字档标准差 0.43、
-        // 30~40 字档只有 0.05，所以门槛落在 28（曾定 40，合格率仅 25%，用户令「尽快到位」后回调）。
-        // ⚠️ 原文写「门槛提到 40 字」，与常量 28 不符，12-07 复核发现后订正。
-        // 这类段**不参与学习**（仍正常播放，只是不学）。
-        // 注意这里**在去重登记之前**返回：短段既不学，也不该占用 reqId 名额。
-        if (chars < MIN_MEASURE_CHARS) return
         val key = speakerKey(config)
-        // 同一笔请求（含重试）只记一次，否则重试会把同一段音频重复计入加权平均
+        // 同一笔请求（含重试）只记一次，否则重试会把同一段音频重复计入加权平均。
+        // ⚠️ 去重必须放在**所有 return 之前**：累加路径也要去重，否则重试会把同一段
+        // 重复累加进累加器，凭空把短段的字数和时长都放大。
         if (reqId.isNotEmpty()) {
             val duplicated = synchronized(lock) { !recordedReqs.add(reqKey(key, reqId)) }
             if (duplicated) return
@@ -476,6 +629,74 @@ object SpeakerSpeedManager {
                 }
             }
         }
+        if (voicedSeconds < MIN_MEASURE_SECONDS) return
+
+        // ===== 短段累积（12-07 深夜，用户指出「主角对话学不够」）=====
+        //
+        // ## 问题（真机实测，三章 668 段）
+        // 门槛 [MIN_MEASURE_CHARS] 28 字对**旁白**合适（佩兰 30 字、旁白女声 35 字），
+        // 但对**对话角色**是死路——中文对话天然是一问一答的短句：
+        //
+        // | 角色 | 段数 | 字数中位 | ≥28 字达标率 |
+        // |------|------|---------|-------------|
+        // | 旁白 | 493 | 21 | 37% |
+        // | **主角 女青年29** | **82** | **6** | **8%** |
+        // | 男青年17 | 42 | 8 | 4% |
+        // | 男青年18 | 37 | 6 | 2% |
+        //
+        // 主角念了 82 段，却只学到 5 段（还是碰运气刚好够 28 字的那些）。
+        // 5 个样本不足以支撑稳定中位数 ⇒ 主角的拉平增益本身就不可靠。
+        // 实测降到 18 字也只从 8% 提到 10%，因为对话中位 6 字离 18 还差三倍。
+        //
+        // ## 解法：同一音色的多个短段累加成一个样本
+        // 短段不丢弃，累加 (字数, 语音时长, 标点数)，凑够 [MIN_MEASURE_CHARS] 再算一次 cps。
+        // 5 段 × 6 字 = 30 字，等价于一个「30 字的样本」，噪声水平与单段长句相当
+        // （时长测量误差 δ 是绝对量，累加时长同样累加，比值误差不随段数变差）。
+        // 这样：①对话角色能真正学到；②不降低单段门槛，旁白长句的学习行为完全不变。
+        if (chars < MIN_MEASURE_CHARS) {
+            val acc = synchronized(lock) {
+                val a = accumulators.getOrPut(key) { ShortSegmentAccumulator() }
+                a.chars += chars
+                a.voicedSeconds += voicedSeconds
+                a.pauseMarks += pauseMarks
+                a.segments += 1
+                if (a.chars >= MIN_MEASURE_CHARS) {
+                    accumulators.remove(key)
+                    Triple(a.chars, a.voicedSeconds, a.pauseMarks)
+                } else null
+            }
+            if (acc == null) {
+                // 还没攒够：本段不产生样本，等下一段继续累加。
+                logger.debug {
+                    "speed acc: speaker=${displayNameOf(config)} chars=$chars voiced=%.2fs (pending)"
+                        .format(voicedSeconds)
+                }
+                return
+            }
+            // 攒够了：用累加后的总量算一个样本（口径与单段完全一致）
+            logger.debug {
+                "speed acc flush: speaker=${displayNameOf(config)} chars=${acc.first} voiced=%.2fs marks=${acc.third}"
+                    .format(acc.second)
+            }
+            return recordSample(key, config, acc.first, acc.second, acc.third)
+        }
+        // 长段（≥门槛）：单段直接算一个样本。
+        return recordSample(key, config, chars, voicedSeconds, pauseMarks)
+    }
+
+    /**
+     * 用一个 (字数, 语音时长, 标点数) 三元组算「纯语速」并入库。
+     *
+     * 单段长句和「多个短段累加后的总量」都走这里，保证两条路径**口径完全一致**
+     * （这是累加方案能成立的前提：累加出的样本与单段长句的样本必须可直接比较）。
+     */
+    private fun recordSample(
+        key: String,
+        config: TtsConfiguration,
+        chars: Int,
+        voicedSeconds: Float,
+        pauseMarks: Int,
+    ) {
         // 标点停顿补偿（12-07 标点实验）：句中标点停顿被「首尾跨度」口径算进了语音时长，
         // 同一人标点每多一层 cps 掉 0.35（两组等字数实验都复现）。从分母扣掉
         // 「标点数 × 插件系数」得到纯语速，把文本属性从发音人属性里剥离。
@@ -494,22 +715,163 @@ object SpeakerSpeedManager {
             "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs pause=%.2fs pure=%.2fs"
                 .format(cps, chars, voicedSeconds, pauseSec, pureVoiced)
         }
-        recordLocked(key, cps, displayNameOf(config))
+        // 同时存原始三元组：停顿系数自学习要靠它反解（见 SpeedStat.rawSamples 注释）。
+        recordLocked(
+            key = key,
+            charsPerSec = cps,
+            displayName = displayNameOf(config),
+            raw = RawSample(chars = chars, voicedSeconds = voicedSeconds, pauseMarks = pauseMarks),
+        )
     }
 
     /**
-     * 该发音人所属插件的标点停顿系数（秒/标点）。
-     * 插件级属性；未标定的插件用 [DEFAULT_PAUSE_PER_MARK]。
-     * 12-07 真机标定：悦读 0.24、千问 0.12，其余默认。
+     * 短段累加器（12-07 深夜新增，见 [recordMeasured] 里的「短段累积」段）。
+     *
+     * 累积 (字数, 语音时长, 标点数) 三项；字数够门槛就 flush 成一个样本并清空。
+     * ⚠️ 必须三项一起累加：只累字数会让分母（时长）缺项，算出的 cps 虚高。
+     * 只存内存不落盘：进程重启后重新攒，代价只是少学一个样本，不影响正确性。
+     */
+    private class ShortSegmentAccumulator {
+        var chars: Int = 0
+        var voicedSeconds: Float = 0f
+        var pauseMarks: Int = 0
+        var segments: Int = 0
+    }
+
+    /**
+     * 该发音人所属插件的标点停顿系数（秒/标点）——**先验 + 自进化**。
+     *
+     * ## 取值的三层顺序（用户 12-07 深夜定的设计）
+     *
+     * 1. **有学习数据 ⇒ 用数据拟合出来的值**（自进化，优先级最高）
+     * 2. **没数据但有先验 ⇒ 用先验常量**（受控实验 > 实测反推 > 零样本默认）
+     * 3. **都没有 ⇒ 默认 0.18**
+     *
+     * 用户原话：「如果原来有数据就在上面自进化，如果原来没有，就让他自己重新推断设立，
+     * 或者可以先给他设一个固定的停顿值，然后让他自己自进化」。
+     *
+     * ## 为什么必须自进化（常量方案的死穴）
+     *
+     * 常量无论标定得多好，都是「当前这批数据的最优值」：插件换引擎、更新版本、
+     * 用户换音色组合后立刻过时，且**永远不会自己修正**——只能等我重新打包。
+     * 而停顿系数是**每段都在用的测量参数**，错了会让「纯语速」系统性偏移，
+     * 进而让拉平增益整片偏掉（本次「旁白女声被拉过快」就有这个成分）。
+     *
+     * ## 拟合方法（最小二乘，一元线性）
+     *
+     * 对同插件每个已学音色的 [SpeedStat.rawSamples] 建模：
+     * `voiced = chars / cps + marks × coef`
+     * 其中 `cps` 是该音色的纯语速（未知但同音色内恒定）。
+     *
+     * 关键技巧：**消掉 cps 这个未知量**——同一音色内任取两条样本相减，
+     * cps 项被抵消，只剩 `Δvoiced = Δmarks × coef`。于是对每个音色内部做差分，
+     * 再用最小二乘解出唯一的 coef：
+     * `coef = Σ(Δmarks·Δvoiced) / Σ(Δmarks²)`
+     *
+     * 这样不需要知道任何音色的真实语速，也不需要多音色——**单音色内部就能拟合**，
+     * 正好解决了「豆包只有 1 个音色无法反推」的老问题。
+     *
+     * ## 生效条件（防噪声）
+     * - 该插件累计原始样本 ≥ [PAUSE_LEARN_MIN_SAMPLES] 条
+     * - 标点数有明显差异（Δmarks 全为 0 时方程无解，直接回退先验）
+     * - 解出的系数必须落在 [PAUSE_LEARN_MIN, PAUSE_LEARN_MAX] 内，否则视为噪声回退先验
+     *
+     * 拟合结果每次读取时现算（样本最多 12 条/音色，插件内音色数有限，开销可忽略），
+     * 不落盘——避免多一份需要维护状态、也不会出现「拟合值与样本不一致」的脏数据。
      */
     private fun pauseSecondsPerMark(speakerKey: String): Float {
         if (!speakerKey.startsWith("plugin|")) return DEFAULT_PAUSE_PER_MARK
         val pluginId = speakerKey.split('|').getOrNull(1) ?: return DEFAULT_PAUSE_PER_MARK
+        // ⚠️ 自学习**暂时禁用**（12-07 深夜实测证伪，详见 [fittedPauseForPlugin] 注释）。
+        // 曾写成 `fittedPauseForPlugin(pluginId)?.let { return it }`，
+        // 但用本会话真实数据验证：讯飞拟合 1.572、千问 1.334、悦读 1.357，
+        // 而受控实验真值是 0.24/0.12——错得离谱，会把正确的先验覆盖成垃圾值。
+        // 在找到可靠的拟合方法之前，一律走下面的先验常量。原始数据仍在照常存储
+        // （SpeedStat.rawSamples），等以后有对照实验数据或更好算法时可直接启用。
+        // 第 2/3 层：无数据 ⇒ 先验常量（可靠度从高到低）
         return when {
+            // A 组：受控对照实验标定（同文本只改标点、段间时长差反推）——最硬。
             pluginId.startsWith("readin.") -> 0.24f
             pluginId.startsWith("qianwen.") -> 0.12f
+            // B 组：本轮实测反推（剔除音色均值后的残差相关）。样本量与置信度见常量注释。
+            // 这两个值优于原来「零样本取中」的 0.18——0.18 只是 0.24 与 0.12 的平均，
+            // 对讯飞/火山没有任何测量依据（用户 12-07 深夜指出该逻辑站不住）。
+            pluginId.startsWith("peiyin.") -> PAUSE_XUNFEI
+            pluginId.startsWith("translate.") -> PAUSE_VOLC
+            // 豆包等未标定插件：用 [DEFAULT_PAUSE_PER_MARK]（12-07 深夜由 0.18 提到 0.24，
+            // 依据是 380 个 wav 直接量出的每标点 273ms，见该常量注释的 D 组）。
             else -> DEFAULT_PAUSE_PER_MARK
         }
+    }
+
+    /**
+     * ⚠️ **已被实测证伪，当前未被调用，保留仅供以后研究**（12-07 深夜）。
+     *
+     * ## 当初的设计
+     * 对同插件各音色的 [SpeedStat.rawSamples] 做音色内差分，消掉未知语速，
+     * 再最小二乘解 `Δvoiced = Δmarks × coef`，期望从日常朗读自动学出停顿系数。
+     *
+     * ## 为什么失败（本会话真实数据验证，三种方法都不行）
+     *
+     * | 方法 | 讯飞 | 千问 | 悦读 | 受控实验真值 |
+     * |------|------|------|------|-------------|
+     * | 音色内差分 | 1.572 | 1.334 | 1.357 | 0.24 / 0.12 |
+     * | 二元最小二乘 | 0.399 | 0.433 | 0.052 | 同上 |
+     * | 跨音色一致性扫描 | 0.02 | 0.38 | 0.42 | 同上 |
+     *
+     * **根因：日常朗读的标点密度跨度太窄，统计上分不开「语速差异」与「停顿差异」。**
+     * 实测同音色内标点密度只落在 0.04~0.16 的窄带：
+     * 佩兰 0.118~0.161、阳光甜妹 0.077~0.122、千问若初 0.037~0.057、千问沐阳 0.065~0.104。
+     * 而情绪起伏、句长、语义停顿对时长的影响**比标点效应还大**，噪声完全盖过信号。
+     *
+     * 结论：**停顿系数只能靠受控对照实验标定**（同一段文本只改标点密度，对比时长），
+     * 即 12-07 那次做出 0.24/0.12 的方法。日常朗读数据再多也标不出来。
+     *
+     * 保留本函数与 [SpeedStat.rawSamples] 存储的原因：等以后能自动发起对照实验
+     * （用同一文本调 TTS 合成两遍）时，原始数据与拟合框架都现成。
+     * ⚠️ **在找到可靠方法前不要接回 [pauseSecondsPerMark]**——接回去会让它
+     * 用错误值覆盖正确的先验常量。
+     */
+    @Suppress("unused")
+    private fun fittedPauseForPlugin(pluginId: String): Float? {
+        val all = synchronized(lock) { stats() }
+        // 收集该插件下所有音色的原始样本
+        val perVoice = ArrayList<List<RawSample>>()
+        for ((k, stat) in all) {
+            if (!k.startsWith("plugin|$pluginId|")) continue
+            if (stat.rawSamples.size >= 2) perVoice.add(stat.rawSamples)
+        }
+        if (perVoice.isEmpty()) return null
+        val total = perVoice.sumOf { it.size }
+        if (total < PAUSE_LEARN_MIN_SAMPLES) return null
+
+        // 音色内差分：同音色任取两条相减，cps 项抵消 ⇒ Δvoiced = Δmarks × coef
+        var num = 0.0
+        var den = 0.0
+        for (samples in perVoice) {
+            for (i in 1 until samples.size) {
+                val dMarks = (samples[i].pauseMarks - samples[i - 1].pauseMarks).toDouble()
+                val dVoiced = (samples[i].voicedSeconds - samples[i - 1].voicedSeconds).toDouble()
+                if (dMarks == 0.0) continue
+                num += dMarks * dVoiced
+                den += dMarks * dMarks
+            }
+        }
+        if (den <= 1e-6) return null
+        val coef = (num / den).toFloat()
+        // 解不合理（负值/过大/过小）说明差分里噪声主导，回退先验
+        if (coef.isNaN() || coef < PAUSE_LEARN_MIN || coef > PAUSE_LEARN_MAX) {
+            logger.debug {
+                "pause fit rejected: plugin=$pluginId coef=%.3f samples=$total (fallback to prior)"
+                    .format(coef)
+            }
+            return null
+        }
+        logger.debug {
+            "pause fit: plugin=$pluginId coef=%.3f samples=$total voices=${perVoice.size}"
+                .format(coef)
+        }
+        return coef
     }
 
     fun reset() {
@@ -518,6 +880,9 @@ object SpeakerSpeedManager {
             sparseCounters.clear()
             recentReqs.clear()
             recordedReqs.clear()
+            // 累加器里的未完成累积也要清：用户点「清空学习数据」的语义是从头学，
+            // 留着半截累积会让第一批样本混入清空前的时长。
+            accumulators.clear()
             fileLoaded = true
             deleteFileLocked()
         }
@@ -538,7 +903,12 @@ object SpeakerSpeedManager {
         return effectiveCpsFor(key, stats()[key])
     }
 
-    private fun recordLocked(key: String, charsPerSec: Float, displayName: String) {
+    private fun recordLocked(
+        key: String,
+        charsPerSec: Float,
+        displayName: String,
+        raw: RawSample? = null,
+    ) {
         synchronized(lock) {
             val map = stats().toMutableMap()
             val old = map[key]
@@ -560,11 +930,16 @@ object SpeakerSpeedManager {
             val newSamples = ArrayList<Float>(old?.samples ?: emptyList())
             newSamples.add(charsPerSec)
             while (newSamples.size > MAX_SAMPLE_BUFFER) newSamples.removeAt(0)
+            // 原始三元组与 samples 同步滚动（等长），供停顿系数自学习反解用。
+            val newRaw = ArrayList<RawSample>(old?.rawSamples ?: emptyList())
+            if (raw != null) newRaw.add(raw)
+            while (newRaw.size > MAX_SAMPLE_BUFFER) newRaw.removeAt(0)
             map[key] = SpeedStat(
                 count = ((old?.count ?: 0) + 1).coerceAtMost(9999),
                 samples = newSamples,
                 updatedAt = System.currentTimeMillis(),
                 displayName = displayName.takeIf { it.isNotBlank() } ?: old?.displayName ?: "",
+                rawSamples = newRaw,
             )
             cachedStats = trimLocked(map)
             persistLocked()
@@ -663,11 +1038,25 @@ object SpeakerSpeedManager {
                 if (one != null && one > 0f) samples.add(one)
             }
             if (samples.isEmpty()) return@forEach
+            // v5：原始三元组 [字数, 语音时长秒, 标点数]，供停顿系数自学习。
+            // 旧文件（v4 及更早）没有这个字段 ⇒ 解析为空列表，
+            // 此时自学习无数据可用，自动回退到先验常量（不影响拉平本身）。
+            val raw = ArrayList<RawSample>()
+            obj.optJSONArray("原始样本")?.let { ra ->
+                for (i in 0 until ra.length()) {
+                    val trio = ra.optJSONArray(i) ?: continue
+                    val ch = trio.optInt(0, 0)
+                    val vo = trio.optDouble(1, 0.0).toFloat()
+                    val mk = trio.optInt(2, 0)
+                    if (ch > 0 && vo > 0f) raw.add(RawSample(ch, vo, mk))
+                }
+            }
             result[inner] = SpeedStat(
                 count = obj.optInt("学习次数", 0),
                 samples = samples,
                 updatedAt = obj.optLong("_更新时间戳", 0L),
                 displayName = obj.optString("发音人", ""),
+                rawSamples = raw,
             )
         }
         return result
@@ -692,6 +1081,17 @@ object SpeakerSpeedManager {
                     put("语速", "%.2f 字/秒".format(stat.charsPerSec))
                     put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
                     put("口径", "纯语速(已扣标点停顿)")
+                    // 原始三元组（自学习停顿系数用）：[字数, 语音时长秒, 标点数]。
+                    // 用扁平数组而非对象数组，文件更紧凑、用户直接看也易读。
+                    put("原始样本", org.json.JSONArray().apply {
+                        stat.rawSamples.forEach { r ->
+                            put(org.json.JSONArray().apply {
+                                put(r.chars)
+                                put("%.3f".format(r.voicedSeconds).toDouble())
+                                put(r.pauseMarks)
+                            })
+                        }
+                    })
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
                     put("_内部key", key)
                     put("_更新时间戳", stat.updatedAt)
