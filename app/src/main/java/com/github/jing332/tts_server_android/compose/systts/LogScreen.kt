@@ -605,9 +605,11 @@ internal class LogGroups(
             //      本次书序取**首见顺序**（先读的书在前），新书自然落在后面。
             // 缺段号的行（子行/无段号的规则日志）沿用同章最近一次出现的段号，
             // 于是它们贴着自己的上下文，不会被甩到章首或章尾。
-            val sortedInput = run {
+            val sortedAndSess = run {
                 val n = input.size
-                if (n <= 1) return@run input
+                // n<=1 时无需排序，但仍要给出 reqId→遍号 映射（单行也要能参与合并判定）。
+                // 12-08：本 run 的返回值改成 Pair（列表, reqId→遍号），见下方带出处。
+                if (n <= 1) return@run input to HashMap<String, Int>()
                 val bookSeq = HashMap<String, Int>()
                 val chapSeq = HashMap<String, Int>()
                 val segCarry = HashMap<String, Int>()
@@ -937,8 +939,15 @@ internal class LogGroups(
                         if (b.isBlank() && c.isBlank()) e
                         else e.copy(bookName = b, chapterTitle = c)
                     }
-                }
+                } to reqSessOf
             }
+            // 12-08：排序块里算好的「reqId → 遍号」要带出来给下面的合并用
+            // （合并键必须带遍号，否则清空音频重读会被当成重复提交吃掉）。
+            // ⚠️ 带出的是 **reqId→遍号** 而不是「下标→遍号」：regroupByReqId 会重排列表，
+            // 排序期的下标到合并期已经失效；reqId 是稳定键，不受重排影响。
+            // 一稿直接在外层引用 run{} 内的 sessOf，CI 报 Unresolved reference（局部变量作用域）。
+            val sortedInput = sortedAndSess.first
+            val reqSessOfMerged = sortedAndSess.second
 
             val list = regroupByReqId(sortedInput)
             val raw = ArrayList<Item>(list.size)
@@ -1456,9 +1465,10 @@ internal class LogGroups(
                     // ——这正是两者语义上的真实差别。
                     //
                     // ⚠️ 遍号口径必须与排序段一致：同 reqId 的行沿用首见遍号
-                    // （reqSessOf），否则一张卡的行会被拆到两个遍、合并结果不稳定。
-                    val mergeSess = if (e.reqId.isEmpty()) sessOf[g.head]
-                        else reqSessOf[e.reqId] ?: sessOf[g.head]
+                    // （reqSessOfMerged 就是排序期那份 reqSessOf，由 run 块带出），
+                    // 否则一张卡的行会被拆到两个遍、合并结果不稳定。
+                    // 无 reqId 的行（规则/系统行）段号本就 <0、走不到合并，取 0 即可。
+                    val mergeSess = reqSessOfMerged[e.reqId] ?: 0
                     val key = mergeSess.toString() + "\u0000" +
                         e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex +
                         "\u0000" + e.configId + "\u0000" + e.roleName + "\u0000" + text
