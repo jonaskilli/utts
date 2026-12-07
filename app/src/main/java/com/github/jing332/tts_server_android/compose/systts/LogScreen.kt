@@ -774,6 +774,9 @@ internal class LogGroups(
                 run {
                     var sess = 0
                     var prevMs = Long.MIN_VALUE
+                    // 12-07 复核补：上一个**带书章的行**的书章键，用于判「是不是回到了另一章」。
+                    // 空串 = 还没有过；系统行不更新它（它们没有「在读哪一章」的语义）。
+                    var prevSc = ""
                     val seenChapters = HashSet<String>()          // 本遍已读过的书章（只记播放行）
                     val maxSegOf = HashMap<String, Int>()          // 书章 → 本遍已读到的最大段号
                     for (i in 0 until n) {
@@ -787,7 +790,14 @@ internal class LogGroups(
                             val gap = if (prevMs != Long.MIN_VALUE && ms != Long.MIN_VALUE) {
                                 ms - prevMs
                             } else Long.MIN_VALUE
-                            val backToReadChapter = !e.isPreload && seenChapters.contains(sc)
+                            // 12-07 独立复核修的 bug：原判据只问「本遍见过这个书章吗」，
+                            // 而下面每行都 add ⇒ **同一章第二行起就恒真** ⇒ 每张卡各占一个遍号，
+                            // 排序键退化成「按落盘次序」，书/章/段分组键失效（11-30 的段序口径被丢掉），
+                            // segWentBack 也几乎恒假（每行都被 clear）。
+                            // 正确语义是「**回到**之前读过、且不是紧接着上一行的书章」——
+                            // 补 prevSc 比较即可：同章连续行不再切遍。
+                            val backToReadChapter = !e.isPreload && sc != prevSc &&
+                                seenChapters.contains(sc)
                             val segWentBack = !e.isPreload && e.paraIndex >= 0 &&
                                 (maxSegOf[sc]?.let { e.paraIndex < it } == true)
                             val longGap = gap != Long.MIN_VALUE && gap > PASS_LONG_GAP_MS
@@ -796,6 +806,7 @@ internal class LogGroups(
                                 seenChapters.clear()
                                 maxSegOf.clear()
                             }
+                            prevSc = sc
                             if (!e.isPreload) {
                                 seenChapters.add(sc)
                                 if (e.paraIndex >= 0) {
