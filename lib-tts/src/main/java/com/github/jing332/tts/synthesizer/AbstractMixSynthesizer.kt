@@ -67,6 +67,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          */
         const val ATTEMPT_BUDGET_CEIL_MS: Long = 40_000L
 
+        /**
+         * 12-09：**整段**预算的封顶（毫秒）。
+         *
+         * 必须 < U阅 的保险丝（EXTERNAL_TTS_INSURANCE_MS = 50s）至少 5 秒，
+         * 否则「U阅 判死跳过」会先于「UTTS 自己回占位音频」发生，用户听到跳句。
+         * 45 + 5 = 50，正好卡住。改这里必须同步改 U阅 那一条。
+         */
+        const val SEGMENT_BUDGET_CEIL_MS: Long = 45_000L
+
 
         /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
@@ -216,7 +225,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     ): InputStream? {
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
-            withTimeout(attemptBudgetMs(request.text.length)) {
+            // 12-09：改取 min(笔公式预算, 段剩余)，与解码段共用同一个 penBudgetMs
+            withTimeout(penBudgetMs(request.text.length, segmentDeadlineMs)) {
                 ttsRequester.request(request.params, request.config)
             }
         } catch (e: TimeoutCancellationException) {
@@ -296,6 +306,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 否则失败链上的事件会绕过闸门直发，行序又乱回去。
         eventGate: SegmentEventGate? = null,
         segmentKey: Int = -1,
+        // 12-09：段级绝对 deadline（SystemClock.elapsedRealtime 基准）。
+        // 笔与笔、以及本笔的重试/兜底**共享**它（递归原样透传）——
+        // 这样「一段最长 45s」才恒成立，U阅 50s 的保险丝永远在它之外。
+        // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
+        segmentDeadlineMs: Long = 0,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
@@ -358,6 +373,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试/备用递归原样透传闸门，否则失败链事件绕过闸门直发
                     eventGate = eventGate, segmentKey = segmentKey,
+                    // 12-09：兜底也吃段预算——它是这个段的一部分，不是另起一段
+                    segmentDeadlineMs = segmentDeadlineMs,
                 )
             } else {
                 val next = retries + 1
@@ -378,6 +395,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试递归同样透传闸门与段号
                     eventGate = eventGate, segmentKey = segmentKey,
+                    // 12-09：重试**共享**段预算——否则每次重试都重置计时，
+                    // 「一段最长 45s」又变成「每笔每次重试各 45s」，U阅 照样先判死
+                    segmentDeadlineMs = segmentDeadlineMs,
                 )
             }
         }
@@ -456,7 +476,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 而不是 0ms 超时把「预算耗尽」伪装成「立刻失败」（会丢真实原因）。
         // 若要严格相等，应改成 coerceAtLeast(1L)，但那会牺牲错误可读性。
         val attemptLeftMs =
-            (attemptBudgetMs(request.text.length) - (SystemClock.elapsedRealtime() - reqStart))
+            (penBudgetMs(request.text.length, segmentDeadlineMs) -
+                (SystemClock.elapsedRealtime() - reqStart))
                 .coerceAtLeast(1_000L)
         val processResult = try {
             withTimeout(attemptLeftMs) {
@@ -505,6 +526,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 11-13：并发数落日志——用户报障时从 system_tts.log 直接确认本次配置，
         // 不用再靠「请求时间戳重叠」反推（S4 实测：三路配 2 路时肉眼根本看不出来）
         logger.info { "produceSegments: concurrency=$concurrency, segments=${list.size}" }
+        // ===== 12-09：整段一个 deadline（笔与笔共享，见 segmentBudgetMs 注释）=====
+        // 字数取**整段总字数**：这样「笔数越多、上限越高」的旧结构问题被抹平，
+        // 无论拆成几笔，UTTS 最长 45s 必回，恒在 U阅 50s 保险丝之内。
+        val segmentDeadlineMs =
+            SystemClock.elapsedRealtime() + segmentBudgetMs(list.sumOf { it.text.length })
+        logger.info {
+            "segment deadline: pens=${list.size} totalChars=${list.sumOf { it.text.length }} " +
+                "budget=${segmentBudgetMs(list.sumOf { it.text.length })}ms"
+        }
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
         if (concurrency <= 1 || list.size <= 1) {
             val sink = ChannelSink(channel)
@@ -512,7 +542,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 12-08：单段硬上限（见 segmentBudgetMs）。超时后 requestAndProcess
                 // 连同它的重试/兜底一起被取消（Mutex.withLock 在取消时放锁），
                 // 这里补一段空音频，调用方照常继续下一段。
-                val budgetMs = segmentBudgetMs(segment.text.length)
+                // 12-09：本笔可用 = min(笔公式预算, 段剩余)，不再各吃一份整段预算
+                val budgetMs = penBudgetMs(segment.text.length, segmentDeadlineMs)
                 val finished = withTimeoutOrNull(budgetMs) {
                     requestAndProcess(
                         sink, params.copy(text = segment.text), segment.tts,
@@ -521,6 +552,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         chapterTitle = segment.chapterTitle,
                         paraIndex = segment.paraIndex,
                         paraTotal = segment.paraTotal,
+                        segmentDeadlineMs = segmentDeadlineMs,
                     )
                     true
                 }
@@ -587,7 +619,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     val collector = PayloadCollector()
                     try {
                         // 12-08：单段硬上限（与串行路径同一条公式，见 segmentBudgetMs）
-                        val budgetMs = segmentBudgetMs(segment.text.length)
+                        // 12-09：同上——笔预算与段 deadline 取 min
+                        val budgetMs = penBudgetMs(segment.text.length, segmentDeadlineMs)
                         val finished = withTimeoutOrNull(budgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
@@ -598,6 +631,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                                 paraTotal = segment.paraTotal,
                                 eventGate = eventGate,
                                 segmentKey = index,
+                                segmentDeadlineMs = segmentDeadlineMs,
                             )
                             true
                         }
@@ -803,15 +837,45 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             .coerceAtMost(ATTEMPT_BUDGET_CEIL_MS)
 
     /**
-     * 单段硬上限 = 单次尝试预算 + 5 秒。
+     * 段预算 = **整段**的总时限（12-09 复核改：原先按「笔」各算一份）。
      *
-     * 为什么是「加几秒」而不是另设一条公式：三档（原音色 2 次 / 备用 1 次）共享同一个
-     * 段预算，任何一档跑长都可能把后面的档饿死。多给 5 秒，是为了让**快速失败**的
-     * 段落把三档都跑完；真·静默卡死时，到点就是空音频跳过。
-     * U阅 的保险丝在此基础上再加 5 秒（见 TTSReadAloudService.externalInsuranceMs）——
-     * 12-09 起：单段 45s、U阅 50s。改任一边都要同步另一边，否则又会互相判死。
+     * ## 为什么必须按段而不是按笔
+     * 一段会被朗读规则拆成 2~3 笔，笔是**串行**合成的（播放并发=1 时）。
+     * 旧口径每笔各拿 attemptBudgetMs+5s=45s，于是最坏 2 笔 = 90s、3 笔 = 135s，
+     * 而 U阅 的保险丝只有 50s ⇒ **U阅 必然先判死并整段跳过**（用户听到跳句）。
+     * 这是结构性的：笔数越多，UTTS 的最坏耗时越高，U阅 的天花板却不动。
+     *
+     * ## 新口径
+     * 公式不变（max(设置值, 3s + 150ms/字)），但字数取**整段总字数**、封顶抬到 45s，
+     * 一个段只发一个 deadline，笔与笔共享它（见 penBudgetMs）。
+     * 于是「整段最长 45s」恒定成立，U阅 50s 的保险丝永远在它之外。
+     *
+     * 代价：3 笔都很慢时，后面的笔会落成空音频占位（这段变静音），
+     * 而不是像旧口径那样整段被 U阅 跳过。静音优于跳句——已经出过音频的笔照常播，
+     * 被砍的只有「还没开始/没交完」的笔。
      */
-    private fun segmentBudgetMs(textLength: Int): Long = attemptBudgetMs(textLength) + 5_000L
+    private fun segmentBudgetMs(totalTextLength: Int): Long =
+        maxOf(context.cfg.requestTimeout(), 3_000L + totalTextLength * 150L)
+            .coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
+
+    /**
+     * 本笔可用预算 = min(笔的公式预算, 段剩余)。
+     *
+     * @param penTextLength 本笔字数（笔的公式预算，防止单笔吃掉整段）
+     * @param segmentDeadlineMs 段级绝对 deadline（SystemClock.elapsedRealtime 基准）；
+     *   <=0 表示调用方没给段上下文（旧调用方/单笔场景）→ 退回旧的按笔口径。
+     *
+     * 为什么还要 min 一次：段内第一笔若正常只花 1 秒，剩下的笔就不该被迫挤在
+     * 「整段 45s」里互相饿死——min 让每笔仍享有自己的公式预算，
+     * 段 deadline 只作**总闸**，只有累计超时才把后面的笔砍成占位音频。
+     */
+    private fun penBudgetMs(penTextLength: Int, segmentDeadlineMs: Long): Long {
+        val byFormula = attemptBudgetMs(penTextLength)
+        if (segmentDeadlineMs <= 0) return byFormula
+        val left = segmentDeadlineMs - SystemClock.elapsedRealtime()
+        // 留 1 秒下限：剩余已耗尽时给错误一个正常抛出的机会（与下方 attemptLeftMs 同理）
+        return minOf(byFormula, left.coerceAtLeast(1_000L))
+    }
 
     private var initError: SynthesisError? = null
 
