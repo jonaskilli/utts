@@ -3201,12 +3201,11 @@ internal fun LogScreen(
                             // 失败/合并组=保留 起始→结束（失败链可能拖几十秒，
                             //   "拖了多久才失败"本身是排障信息，不能砍）。
                             // 起点=请求行时间，与旧口径一致。
-                            val groupHeadTime = groupTimeText(
-                                head,
-                                successMember ?: absorbed,
-                                keepRange = currentGroups.failedHeads.contains(item.head) ||
-                                    (successMember == null && absorbed == null && head.level == LogLevel.ERROR),
-                            )
+                            // ===== 12-09（用户令「这个卡只需要请求音频的开始时间」）=====
+                            // 失败/合并卡不再画「起始→结束」区间，与成功卡同为单点。
+                            // 区间本来是给「拖了多久才失败」留的排障信息（11-14 定案），
+                            // 用户明确不要了：失败了几次、每次什么原因，正文里逐条写着。
+                            val groupHeadTime = groupTimeText(head, null, keepRange = false)
                             // 行流定稿（10-10 用户令）：成功=行头绿丸+灰数字，成员区整撤
                             // （结果信息已上头）；失败/重试/切备用的过程行仍要露出——
                             // 有非成功成员行时显示成员区（成功行本身不上，数字已在丸后）
@@ -4615,7 +4614,9 @@ private fun LogEntryBody(
     suppressBody: Boolean = false,
 ) {
     if (suppressBody) return
-    val spanned = remember(entry.message, darkTheme, metaColor, voiceColor, roleChipColor, pluginChipColor, isRequestHead, emphasizeError, oldStyleFail) {
+    // 失败条里「正文段」的颜色（= 普通正文色），在 Composable 作用域取好再进 remember
+    val failBodyNormal = MaterialTheme.colorScheme.onSurface
+    val spanned = remember(entry.message, darkTheme, metaColor, voiceColor, roleChipColor, pluginChipColor, isRequestHead, emphasizeError, oldStyleFail, failBodyNormal) {
         val base = HtmlCompat.fromHtml(entry.message, HtmlCompat.FROM_HTML_MODE_COMPACT)
             .toAnnotatedString()
             .remapMetaColor(metaColor, voiceColor, roleChipColor, pluginChipColor)
@@ -4700,7 +4701,14 @@ private fun LogEntryBody(
                     // 正文段终点：有两个换行时取 nl2，只有一个换行时取整条末尾
                     //（单 <br> = 源错误+请求全文，全文都该按正文红粗处理）。
                     val bodyEnd = if (nl2 > nl1) nl2 else s.text.length
-                    addStyle(SpanStyle(color = failRed, fontWeight = FontWeight.Bold, fontSize = LOG_HEAD_SIZE), nl1 + 1, bodyEnd)
+                    // ===== 12-09（用户令「只有错误提示才用红字」）=====
+                    // 正文段原先整段染老红（10-11 定案），于是失败卡上的正文红粗、
+                    // 和别的卡的黑粗对不上。现在：**只有错误串红**，正文回 onSurface 粗体
+                    // （与普通卡正文同款），发音人信息仍是哨兵色不红。
+                    addStyle(SpanStyle(color = failBodyNormal, fontWeight = FontWeight.Bold, fontSize = LOG_HEAD_SIZE), nl1 + 1, bodyEnd)
+                    // 错误串段（0..nl1）显式钉成「旧正宗红」：级别色在动态取色下会偏紫红，
+                    // 10-10 用户令「错误的红色要用以前正宗的红色」。正文段不染红，靠这条区分。
+                    addStyle(SpanStyle(color = failRed), 0, nl1)
                     // 字号分层（10-13 用户令「源错误这一句字号忽大忽小」根修）：
                     // 错误串段 0..nl1 与发音人段 nl2.. 全 13sp（与成员行/成功行同档）
                     addStyle(SpanStyle(fontSize = LOG_BODY_SIZE), 0, nl1)
