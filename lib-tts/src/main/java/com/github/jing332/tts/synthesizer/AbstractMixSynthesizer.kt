@@ -315,8 +315,17 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 ))
                 // 带上「从哪个标签转来」：切换后的请求已被上面一条日志说明了来路，
                 // 服务层不能再把它当成「规则分析失败降级」重复报一次。
+                //
+                // 12-08（用户定案「兜底只给 1 次」）：第 4 个参数从 maxRetries 改成 0。
+                // 原来兜底**继承**用户的「最大重试次数」，用户设 2 ⇒ 兜底也从 0 跑到 2
+                // （3 次），叠加原音色的 3 次 = 单段最多 **6 笔请求**；再乘上每次「请求超时」
+                // 与解码上限，就是用户实报的「等几分钟续不上」。兜底是最后一档，多试
+                // 只是多等，救不回来的仍然救不回来（真机 21 次卡死里兜底一次都没救成）。
+                // 现在口径：原音色 2 次（用户设最大重试 1）+ 兜底 1 次 = 最坏 3 笔。
+                // 同时把兜底配置自身再挂的 standby 掐掉（copy(standbyConfig = null)），
+                // 否则「兜底又切兜底」会绕过上面这条预算，形成新的无限链。
                 requestAndProcess(
-                    sink, params, config.standbyConfig, 0, maxRetries,
+                    sink, params, config.standbyConfig.copy(standbyConfig = null), 0, 0,
                     roleName = roleName, failoverFromTag = fromTag,
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,
@@ -370,6 +379,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     Runtime.getRuntime().exit(0)
                 }
                 else -> { // 0 = 关闭，生成空音频但不重启
+                    // 12-08：这一档现在**是常态出口**（用户定案：原音色 2 次 → 兜底 1 次 →
+                    // 空音频跳过），所以必须留一行可检索的日志。原来这档**零日志**：
+                    // 用户只听到「这段没声」，日志页也看不出是「跳过」还是「成功」，
+                    // 只能靠猜。带上标签名与原文缩略，日志页就能直接归到哪一段跳过。
+                    logger.warn {
+                        "max retries exceeded → 空音频占位（跳过本段）" +
+                            ": tag=${config.speechInfo.tag}, text=${params.text.take(20)}"
+                    }
                     val silentAudio = createSilentPcmAudio(maxSampleRate, durationMs = 100)
                     sink.trySendBlocking(ChannelPayload.Bytes(silentAudio))
                 }
@@ -399,7 +416,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 流处理（解码/读取）不在 requestInternal 的 withTimeout 范围内，
         // 网络流的 read() 可能无限阻塞导致既不成功也不失败、卡住无法重试。
         // 这里用超时保护，超时后关闭流打断阻塞 IO 并触发重试。
-        val streamTimeout = maxOf(context.cfg.requestTimeout() * 3, 30_000L)
+        //
+        // 12-08（用户定案）：**上限按字数放大，不再一刀切 30 秒起**。原来的
+        // `maxOf(requestTimeout × 3, 30_000L)` 有两个毛病：
+        //   ① 用户把「请求超时」调到 10s，这里仍被 30s 下限顶住 —— 那个设置形同虚设，
+        //      20 秒的解码锁自愈都跑出来了，这里还在傻等（真机 21 次卡死都是这条路径）；
+        //   ② 长段天然慢（1115 段实测：132 字 17 秒），一刀切会把**正常的长段**判失败
+        //      并切兜底音色，用户耳朵听到的就是「念到一半音色变了」。
+        // 现口径 = 「出音频的预算」：按 150ms/字 估（132 字 ≈ 129ms/字，留一点余量），
+        // 以「请求超时」为下限（短段不因字数少被压太短）、40 秒为上限（真挂死也要有出口）。
+        // 下限先夹到 40 秒以内再 coerceIn：coerceIn 要求 min <= max，
+        // 用户把「请求超时」设成 60s 时直接传进去会抛 IllegalArgumentException。
+        val retryFloorMs = context.cfg.requestTimeout().coerceAtMost(40_000L)
+        val streamTimeout = (3_000L + request.text.length * 150L)
+            .coerceIn(retryFloorMs, 40_000L)
         val processResult = try {
             withTimeout(streamTimeout) {
                 streamProcessor.processStream(

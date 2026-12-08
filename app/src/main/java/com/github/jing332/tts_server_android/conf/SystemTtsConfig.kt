@@ -99,16 +99,32 @@ object SystemTtsConfig {
         initialValue = false
     )
 
+    /**
+     * 单次请求/出音频的等待上限（毫秒）。
+     *
+     * 12-08 用户定案：60s → **10s**。依据是 12-08 一天 1115 段实测：中位 1.4s、
+     * P99 5.7s，10s 已经盖住 99%。这个值同时是「解码/流处理」那一段的**下限**
+     * （见 AbstractMixSynthesizer 里 streamTimeout 的算法），所以它真的会被用上。
+     *
+     * 注意：老用户库里已存的值不会被这条默认值覆盖，需在「稳定性」页自己调。
+     */
     val requestTimeout = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "requestTimeout",
-        initialValue = 60000
+        initialValue = 10000
     )
 
+    /**
+     * 原音色的最大重试次数。
+     *
+     * 12-08 用户定案：3 → **1**（即原音色总共试 2 次，第 2 次失败就换兜底）。
+     * 原来 3 次叠加「兜底也继承同一份预算」，单段最多 6 笔请求，是「等几分钟」的主因。
+     * 兜底现在固定只给 1 次（见 AbstractMixSynthesizer 的 standby 分支），不再受此值影响。
+     */
     val maxRetryCount = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "maxRetryCount",
-        initialValue = 3
+        initialValue = 1
     )
 
     /** 重试时在文本末尾追加的字符（次数 = 当前重试次数），默认空格 */
@@ -118,10 +134,16 @@ object SystemTtsConfig {
         initialValue = " "
     )
 
+    /**
+     * 第几次尝试失败后切兜底。
+     *
+     * 12-08 用户定案：3 → **2**（第 2 次尝试也失败就切兜底）。
+     * 代码判据是 `toggleTry <= retries + 1`，retries 从 0 起算 ⇒ 值 2 = 「第 2 次失败后切」。
+     */
     val standbyTriggeredRetryIndex = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "standbyTriggeredRetryIndex",
-        initialValue = 3
+        initialValue = 2
     )
 
     val maxEmptyAudioRetryCount = mutableDataSaverStateOf(
