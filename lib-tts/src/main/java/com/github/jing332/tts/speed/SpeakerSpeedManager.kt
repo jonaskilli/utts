@@ -1,5 +1,6 @@
 package com.github.jing332.tts.speed
 
+import com.github.jing332.tts.SpeakerKeys
 import com.github.jing332.database.entities.systts.source.LocalTtsSource
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.synthesizer.TtsConfiguration
@@ -19,7 +20,8 @@ import java.util.Locale
  * 之前「把每个发音人一律拉到同一个固定字/秒」是错的——字/秒相等 ≠ 听感一样快，
  * 短对话测量还飘，硬拉反而把正常语速压坏。现在分两层：
  *
- * 1. **死区层**（本类）：实测语速落在舒适带（12-07 收到中心 × 0.96 ~ × 1.08）内 → 原速不动（增益 1.0）；
+ * 1. **死区层**（本类）：实测语速落在舒适带（**目标 × 0.970 ~ × 1.030**，12-08 标定；
+ *    目标默认 5.0 字/秒 ⇒ 4.85 ~ 5.15）内 → 原速不动（增益 1.0）；
  *    只有明显超出才朝边界轻拉一把（增益夹 [GAIN_SLOW_LIMIT] 0.75 ~ [GAIN_FAST_LIMIT] 1.45），绝不重压。
  *    （旧注释写的 0.9~1.2 带宽、0.85~1.30 夹幅都是 12-06 的旧值，12-07 已收紧/放宽，勿再引用）
  * 2. **总调节层**（设置页单根滑杆）：整体快/慢，对所有发音人同一个乘数。
@@ -168,7 +170,12 @@ object SpeakerSpeedManager {
      * （实测若初 5.94→6.45、夏舒 4.75→5.35、班主 4.55→5.09），中心随之从 4.95 微调到 5.10：
      * 用户标定的「正好」点是 班主 5.09 / 佩兰 6.01 / 夏舒 5.35（活跃帧口径），
      * 4.95 是老口径下的数字，直接套用新口径等于整体再慢 3%。
-     * 带宽保持同一相对比例 0.970 / 1.030 ⇒ 4.95 ~ 5.25。
+     * 带宽保持同一相对比例 0.970 / 1.030 ⇒ 目标 5.10 时 = 4.95 ~ 5.25。
+     *
+     * ⚠️ 本常量**只是 [targetProvider] 未注入时的兜底默认**。运行时真实目标是设置项
+     * `SystemTtsConfig.speedTargetCharsPerSec`，它的出厂值是 **5.0**（不是这里的 5.10）
+     * ⇒ 线上实际带宽是 4.85 ~ 5.15。两者不是 bug，是两个数各管一处；
+     * 引用带宽数字时请按「目标 × 比例」换算，不要直接抄 4.95~5.25。
      */
     private const val TARGET_CHARS_PER_SEC = 5.10f
 
@@ -179,17 +186,17 @@ object SpeakerSpeedManager {
     /**
      * 死区（舒适带）：以 [targetCharsPerSec] 为中心，上下各留一段不动的区间。
      *
-     * ⚠️ 下面的 4.8~5.4 是 12-07 纯语速口径的旧值；12-08 换口径后已改为 4.80~5.10，
-     * 现行值见本注释末尾两行常量。
      * 带内一律按原速播（增益 1.0）；只有超出带子才朝边界轻拉一把。
-     * 12-07 会话定稿：带宽从 0.9~1.2 收到 0.96~1.08（中心 5.0 时 = 4.8 ~ 5.4）。
-     * 依据：标点实验证明旧带宽下「拉平」对带内发音人根本不发生（7 个在用音色只动了 3 个，
-     * 拉平后极差仍 1.50 字/秒）；收紧后极差 0.60，且夹幅同步放宽到 0.75~1.45 保证够得着。
-     * 12-06 旧值 0.9/1.2 的出处与论证见 git 历史（本注释不留假信息）。
+     *
+     * **现行带宽 = 目标 × 0.970 ~ × 1.030**（不是绝对值，随「语速统一到」滑动）。
+     * 目标默认 5.0 字/秒 ⇒ 带 = 4.85 ~ 5.15。
+     *
+     * 历史沿革（**旧值一律勿再引用**）：12-06 是 0.9~1.2、12-07 收到 0.96~1.08、
+     * 12-08 口径换成活跃帧语速后重新标定为现在的 0.970/1.030，并同步把夹幅放宽到 0.75~1.45
+     * （旧夹幅 0.85~1.30 两头都够不着）。
      */
-    // 12-08：随口径换成活跃帧语速，带宽重新标定为 4.95 ~ 5.25（见 [TARGET_CHARS_PER_SEC]）。
-    private const val BAND_LO_RATIO = 0.970f  // 下沿 = 5.10 × 0.970 ≈ 4.95
-    private const val BAND_HI_RATIO = 1.030f  // 上沿 = 5.10 × 1.030 ≈ 5.25
+    private const val BAND_LO_RATIO = 0.970f  // 下沿 = 目标 × 0.970（目标 5.0 时 4.85）
+    private const val BAND_HI_RATIO = 1.030f  // 上沿 = 目标 × 1.030（目标 5.0 时 5.15）
 
     /**
      * 死区增益的夹幅（避免重压/猛拉产生 Sonic 金属感、吞字）。
@@ -546,7 +553,8 @@ object SpeakerSpeedManager {
      * - 高于 hi → 压到 hi（增益 = hi/rate，夹在 [GAIN_SLOW_LIMIT, 1.0]）；
      * - 低于 lo → 提到 lo（增益 = lo/rate，夹在 [1.0, GAIN_FAST_LIMIT]）。
      *
-     * 算出目标增益后按 [FLATTEN_STRENGTH] 缩回一半（12-07 深夜，用户听感定案）。
+     * 算出目标增益后按 [FLATTEN_STRENGTH] 缩放（**现行 1.0 = 不打折**；
+     * 「缩回一半/0.5」是 12-07 纯语速口径下的旧值，口径已换，勿再据此改回）。
      */
     private fun deadBandGain(rateCps: Float): Float {
         if (rateCps <= 0f) return 1f
@@ -1032,6 +1040,16 @@ object SpeakerSpeedManager {
                     return
                 }
             }
+            // 12-09：同一 key 被不同发音人名写入 ⇒ 该插件上报的音色标识不唯一，
+            // 多个音色的语速会被并成同一条均值（实测火山翻译 4 个音色全报 custom）。
+            // 键侧兜底见 [SpeakerKeys]；此处告警用于发现别的插件再坍缩。
+            val prevName = old?.displayName.orEmpty()
+            if (prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
+                logger.warn {
+                    "速度key坍缩嫌疑：key=$key 已有发音人=$prevName，本次写入=$displayName"
+                }
+            }
+
             // 追加样本、只保留最近 [MAX_SAMPLE_BUFFER] 条；当前语速 = 中位数（见 SpeedStat.charsPerSec）
             val newSamples = ArrayList<Float>(old?.samples ?: emptyList())
             newSamples.add(charsPerSec)
@@ -1065,15 +1083,10 @@ object SpeakerSpeedManager {
             .toMutableMap()
     }
 
-    fun speakerKey(config: TtsConfiguration?): String {
-        if (config == null) return "unknown"
-        val source = config.source
-        return when (source) {
-            is PluginTtsSource -> "plugin|${source.pluginId}|${source.voice}"
-            is LocalTtsSource -> "local|${source.engine}|${source.voice}"
-            else -> "tts|${source.javaClass.simpleName}|${source.voice}"
-        }
-    }
+    /**
+     * 与响度管理器共用 [SpeakerKeys]，见该类注释（退化音色 ID 的兜底同理）。
+     */
+    fun speakerKey(config: TtsConfiguration?): String = SpeakerKeys.of(config)
 
     private fun displayNameOf(config: TtsConfiguration?): String {
         if (config == null) return ""

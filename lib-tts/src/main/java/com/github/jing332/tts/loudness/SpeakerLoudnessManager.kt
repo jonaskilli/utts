@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import com.github.jing332.database.entities.systts.source.LocalTtsSource
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
+import com.github.jing332.tts.SpeakerKeys
 import com.github.jing332.tts.synthesizer.TtsConfiguration
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.json.JSONObject
@@ -167,6 +168,25 @@ object SpeakerLoudnessManager {
     private const val MAX_AVERAGE_WEIGHT = 8
 
     /**
+     * 小样本收缩时「同插件先验」的等效样本数（12-09 新增）。
+     *
+     * 越大越保守（先验压得越久、越不容易被单段带偏），越小越信自己。
+     * 取 2 的依据：真机反推的李铁手案例里，第 1 句原始值比兄弟先验响 2.4 dB，
+     * 权重 2 能把第 2 段的过度压缩从 -3.7 dB 收到 -2.1 dB；
+     * 而样本到 5 条时自身权重已占 5/7，先验自然淡出，不会压制真实差异。
+     */
+    private const val PRIOR_SHRINK_WEIGHT = 2f
+
+    /**
+     * 完全没有兄弟先验时的首样本置信度（12-09 新增）：只施加这个比例的纠正。
+     *
+     * 0.5 = 第一段只走一半（后续段补足）。理由：单样本残差实测 P90 3.3 dB，
+     * 全强度会把一次性异常误差原样播出去；而 0.5 仍能让第一段就明显靠近目标，
+     * 不违背「前几句就开始拉」的诉求。
+     */
+    private const val FIRST_SAMPLE_CONFIDENCE = 0.5f
+
+    /**
      * 学习数据文件：/storage/emulated/0/Download/chajian/mingwuyan/loudness_stats.json
      * 不放 chajian 根目录（用户要求），归入 mingwuyan 插件子目录。这是唯一存储，用户可直接查看。
      */
@@ -280,10 +300,18 @@ object SpeakerLoudnessManager {
      * 现在的做法：先用**同插件其它发音人的已学均值**当先验，算一个初始增益；
      * 之后照旧按自己的测量值持续学习覆盖。预热不改变学习节奏，只是把第一段的起点调近。
      *
-     * 依据（真机实测，不是推测）：同插件音色的基准确实接近——
-     * 讯飞配音插件下 3 个音色 active RMS 分别为 -13.8 / -13.0 / -14.1 dB，
-     * **插件内极差仅 1.1 dB**（跨插件极差则有 13.4 dB）。所以用插件均值作起点，
-     * 最坏也只差 1.1 dB，远比「一律 1.0」准（后者对 -26.4 dB 的发音人要差 11 dB 以上）。
+     * 依据（12-09 用 50 条已学记录重新标定，取代 12-06 的旧结论）：
+     * - **插件内**：极差中位 4.0 dB，最大 7.4 dB（微软翻译 8 个音色：-17.8 ~ -25.2 dB）；
+     *   最小 0.3 dB（通义千问 2 个音色）。分插件：千问 0.3 / 阅音吧 2.6 / 讯飞 3.3 /
+     *   一起一起 4.0 / nami 4.3 / 腾讯弹幕 6.3 / 微软 7.4。
+     * - **跨插件**：全体极差 12.7 dB（-12.5 ~ -25.2 dB）。
+     * ⇒ 用插件均值当起点，**最坏偏约 3.7 dB（半极差）**；仍远好于「一律 1.0」
+     *   （后者对 -25.2 dB 的发音人要差 8.2 dB 才到目标）。
+     *
+     * ⚠️ 12-06 原先写的是「同插件极差仅 1.1 dB（讯飞 3 个音色 -13.8/-13.0/-14.1）」——
+     * 那是**只测了 3 个音色的特例**，音色铺开（讯飞 12 个、微软 8 个）后不成立，勿再引用。
+     * 先验只是冷启动那一段的起点，所以这 3.7 dB 不会长期污染学习值；
+     * 若要再准，方向是按「同插件同性别/同音色族」分组取均值，而不是全插件一锅。
      *
      * 安全约束：
      * - 只有**同插件已学发音人 ≥ [WARMUP_MIN_SIBLINGS] 个**才预热，单个样本不算「均值」。
@@ -313,9 +341,39 @@ object SpeakerLoudnessManager {
         val measuredDb = stat.dbForGain()
         if (!measuredDb.isFinite()) return LoudnessInfo(key, 1f, false)
 
-        val correctionDb = (targetDb() - measuredDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
+        // 12-09：样本少时把估计值往同插件先验**收缩**，抑制「单段异常值带偏后续段落」。
+        // 真机反推案例（nami 李铁手，兄弟先验 -15.7 dB）：第 1 句引擎原始 -13.3 dB（偏响），
+        // 旧算法直接把它当均值 ⇒ 第 2 句吃 -3.7 dB，原始 -17.0 的句子被打到 -20.7 dB（听感「没拉高」）；
+        // 收缩后第 2 句估计值 -14.9 dB ⇒ 只吃 -2.1 dB，同一句落到 -19.1 dB。
+        // 注意：**不是延后生效**——第 1 句仍然立刻按先验施加增益，这里只是让后续几段的估计更稳。
+        val estDb = shrinkTowardSiblingPrior(key, measuredDb, stat.count)
+        var correctionDb = (targetDb() - estDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
+
+        // 没有兄弟先验时（新插件/首个音色）退化成「单样本直采」：只施加一部分纠正。
+        // 依据：单样本残差实测 P90 3.3 dB，全强度会把一次性异常误差原样带进播放；
+        // 第 2 段起（count≥2）恢复全强度，所以仍在前几句内收敛，不牺牲「早拉」。
+        if (stat.count <= 1 && siblingLoudnessPriorDb(key) == null) {
+            correctionDb *= FIRST_SAMPLE_CONFIDENCE
+        }
+
         val gain = dbToGain(correctionDb)
         return LoudnessInfo(key, gain, true)
+    }
+
+    /**
+     * 把「自己的实测均值」往「同插件其它发音人的均值」收缩（经验贝叶斯式的小样本平滑）。
+     *
+     * `估计值 = (自身均值 × 自身样本数 + 先验 × 先验权重) / (自身样本数 + 先验权重)`
+     *
+     * - 自身样本数取 [MAX_AVERAGE_WEIGHT] 封顶（与 [recordLocked] 的均值权重同源，避免两处口径打架）；
+     * - 没有兄弟先验（兄弟 < [WARMUP_MIN_SIBLINGS]）时**原样返回**，行为与改动前完全一致；
+     * - 先验权重 [PRIOR_SHRINK_WEIGHT] = 2 ⇒ 1 个样本时自身只占 1/3、2 个占 1/2、5 个占 5/7，
+     *   样本攒够后先验自动淡出，不会长期压制真实差异。
+     */
+    private fun shrinkTowardSiblingPrior(key: String, measuredDb: Float, count: Int): Float {
+        val prior = siblingLoudnessPriorDb(key) ?: return measuredDb
+        val w = count.coerceAtMost(MAX_AVERAGE_WEIGHT).toFloat()
+        return (measuredDb * w + prior * PRIOR_SHRINK_WEIGHT) / (w + PRIOR_SHRINK_WEIGHT)
     }
 
     /**
@@ -538,6 +596,17 @@ object SpeakerLoudnessManager {
             val voicedAvg = if (old == null) voicedRatio
             else ((old.voicedRatio * w) + voicedRatio) / (w + 1)
 
+            // 12-09：同一 key 被不同发音人名写入 ⇒ 说明该插件上报的音色标识不唯一
+            // （实测火山翻译全部上报 custom，四个音色抢一条记录，`发音人` 字段被最后写入者覆盖）。
+            // 键侧已在 [SpeakerKeys] 对退化 ID 做了兜底；这里留一条告警，防止将来别的插件再坍缩时无人察觉。
+            val prevName = old?.displayName.orEmpty()
+            if (prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
+                logger.warn {
+                    "发音人key坍缩嫌疑：key=$key 已有发音人=$prevName，本次写入=$displayName" +
+                        "（该插件的音色标识可能不唯一，请查 SpeakerKeys.DEGENERATE_VOICE_IDS）"
+                }
+            }
+
             map[key] = LoudnessStat(
                 count = ((old?.count ?: 0) + 1).coerceAtMost(9999),
                 activeRmsDb = activeRmsDb,
@@ -584,17 +653,16 @@ object SpeakerLoudnessManager {
     }
 
     /**
-     * 基于发音人特征生成 key，不随配置 id 变化
+     * 基于发音人特征生成 key，不随配置 id 变化。
+     *
+     * 12-09 收拢到 [SpeakerKeys]（与语速管理器同一实现）：原先两处各写一份同款拼键，
+     * 改一处漏一处就会出现「响度按音色A学、语速按音色A+B学」的错位。
+     *
+     * ⚠️ 退化音色 ID（`custom` / 空 / `unknown` 一类）不再原样进 key——那种插件下
+     * 多个发音人会抢同一条学习记录（实测火山翻译 4 个音色并成一条）。
+     * 细节与判据见 [SpeakerKeys] 的类注释。
      */
-    fun speakerKey(config: TtsConfiguration?): String {
-        if (config == null) return "unknown"
-        val source = config.source
-        return when (source) {
-            is PluginTtsSource -> "plugin|${source.pluginId}|${source.voice}"
-            is LocalTtsSource -> "local|${source.engine}|${source.voice}"
-            else -> "tts|${source.javaClass.simpleName}|${source.voice}"
-        }
-    }
+    fun speakerKey(config: TtsConfiguration?): String = SpeakerKeys.of(config)
 
     private fun stats(): MutableMap<String, LoudnessStat> {
         synchronized(lock) {

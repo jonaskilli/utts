@@ -65,7 +65,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 顺序恒为「UTTS 先到点、U阅 后兜底」，两边不会互相判死。
          * 代价是极端卡死要多等 10 秒才出空音频——比跳句可接受。
          */
-        const val ATTEMPT_BUDGET_CEIL_MS: Long = 40_000L
+        const val ATTEMPT_BUDGET_CEIL_MS: Long = 50_000L
 
         /**
          * 12-09：**整段**预算的封顶（毫秒）。
@@ -74,7 +74,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 否则「U阅 判死跳过」会先于「UTTS 自己回占位音频」发生，用户听到跳句。
          * 45 + 5 = 50，正好卡住。改这里必须同步改 U阅 那一条。
          */
-        const val SEGMENT_BUDGET_CEIL_MS: Long = 45_000L
+        const val SEGMENT_BUDGET_CEIL_MS: Long = 60_000L
+
+        /**
+         * 12-09：取流成功后，**解码阶段的最低可用时长**（毫秒）。
+         *
+         * 取流已经把音频下载下来（流量已花），这时只剩几百毫秒给解码是最亏的：
+         * 要么白花流量，要么这段静音。给 3 秒兜底；最坏越界 段 60 + 3 = 63s，
+         * 仍在 U阅 保险丝 65s 之内，不变式不破。
+         */
+        const val DECODE_FLOOR_MS: Long = 3_000L
 
 
         /**
@@ -529,7 +538,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val leftByFormula = attemptBudgetMs(request.text.length) - usedMs
         val leftBySegment =
             if (segmentDeadlineMs > 0) segmentDeadlineMs - nowMs else Long.MAX_VALUE
-        val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(1_000L)
+        // 12-09（用户令「得适当放宽」）：解码阶段的下限抬到 3 秒。
+        // 原 1 秒下限会让「取流已经成功、音频已下载」的笔在 1 秒内被砍死
+        //（真机 04:48:38：获取成功 142.6 KB 后 1.001 秒判超时，整段落成空音频）。
+        // 最坏越界 = 段上限 60s + 3s = 63s，仍 < U阅 保险丝 65s，不变式成立。
+        val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(DECODE_FLOOR_MS)
         val processResult = try {
             withTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
@@ -893,7 +906,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      *     ⚠️ 12-09 复核订正：此处原写 30/35/40，与抬升后的 40/45/50 对不上。
      */
     private fun attemptBudgetMs(textLength: Int): Long =
-        maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 150L)
+        maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 250L)
             .coerceAtMost(ATTEMPT_BUDGET_CEIL_MS)
 
     /**
@@ -915,7 +928,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 被砍的只有「还没开始/没交完」的笔。
      */
     private fun segmentBudgetMs(totalTextLength: Int): Long =
-        maxOf(context.cfg.requestTimeout(), 3_000L + totalTextLength * 150L)
+        maxOf(context.cfg.requestTimeout(), 3_000L + totalTextLength * 250L)
             .coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
 
     /**

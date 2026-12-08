@@ -127,7 +127,7 @@
     <string name="systts_set_dialogue_min_match_word_count">设置对话最小匹配汉字数</string>
     <string name="systts_set_dialogue_min_info">人物对话的汉字数（包括中文符号），即只有在大于等于此值时才作为对话朗读，反之使用旁白。</string>
     <string name="request_timeout">请求超时</string>
-    <string name="request_timeout_summary">单次合成时限：自请求发出至音频返回（含解码）；超出即终止本次合成，转入重试或备用音色。实际时限取本值与「3 秒 + 150 毫秒 × 文本字数」中的较大值，上限 30 秒。</string>
+    <string name="request_timeout_summary">单次尝试的时限：自请求发出至音频返回（含解码）；超出即终止这一次，转入重试或兜底音色。实际时限取本值与「3 秒 + 250 毫秒 × 文本字数」中的较大值，单次上限 50 秒；同段所有笔与重试、兜底合计封顶 60 秒。</string>
 
     <string name="systts_http_edit_title">编辑自定义TTS</string>
     <string name="systts_http_request_header">请求头</string>
