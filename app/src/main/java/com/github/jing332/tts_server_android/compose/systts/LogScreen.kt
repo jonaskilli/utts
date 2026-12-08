@@ -3209,7 +3209,10 @@ internal fun LogScreen(
                             // 行流定稿（10-10 用户令）：成功=行头绿丸+灰数字，成员区整撤
                             // （结果信息已上头）；失败/重试/切备用的过程行仍要露出——
                             // 有非成功成员行时显示成员区（成功行本身不上，数字已在丸后）
-                            val showMembers = memberEntries.any { it.level != LogLevel.SUCCESS }
+                            // 12-09：ERROR 行已由上方「第 N 次」红错误行渲染，成员区不再重复
+                            val showMembers = memberEntries.any {
+                                it.level != LogLevel.SUCCESS && it.level != LogLevel.ERROR
+                            }
                             Column(
                                 modifier = Modifier
                                     // 行流：容器全撤，左缘直接落全站 16dp ListGutter 线；
@@ -3655,31 +3658,38 @@ internal fun LogScreen(
                                     )
                                 }
                                 }   // ← 关闭「左侧链 + 右侧段号」的 Row
-                                // 老版式失败条（10-11 定稿）：渲染主体换成被吸收的源错误/
-                                // 超时条目（服务端已拼请求全文），请求主行正文不再重复——
-                                // 成功组不变（head 请求行照旧）。13sp 与成员行/裸行同档
-                                if (absorbed != null) {
-                                    LogEntryBody(
-                                        // 12-09：多次失败时给主体补「第 1 次」前缀（用户样板样式）。
-                                        // 只在真有多条失败时补——单次失败本来就是「这一次」，
-                                        // 编号反而多占两个字宽。
-                                        entry = failNoOf(item.absorbError).takeIf { it > 0 }
-                                            ?.let { no ->
-                                                absorbed.copy(message = "第 $no 次 " + absorbed.message)
-                                            } ?: absorbed,
-                                        darkTheme = darkTheme,
-                                        metaColor = metaColor,
-                                        voiceColor = voiceColor,
-                                        roleChipColor = roleChipColor,
-                                        pluginChipColor = pluginChipColor,
-                                        // 11-11 恢复：卡内正文原为 14sp（与上面主行同档），收档时被压到 13。
-                                        fontSize = LOG_HEAD_SIZE,
-                                        lineHeight = 18.2.sp, // 14×1.3（还原收档前的原值）
-                                        emphasizeError = true,
-                                        oldStyleFail = true,
-                                        highlight = absorbed == locateHighlight,
-                                    )
-                                } else {
+                                // ⚠️ 12-09 改：10-11 那套「把源错误条目当渲染主体、正文由它捎带」
+                                // 已停止使用（多次失败时正文会夹在两条错误之间）。现在错误条
+                                // 只贡献**错误串那一行**，正文与发音人一律走下面的请求主行。
+                                // ===== 12-09（用户令「只有错误提示才用红字，有好几次就依次红字」）=====
+                                // 红错误集中在**正文上方**，逐条「第 N 次 …」一条一行；
+                                // 正文与发音人回到普通卡的位置与样式（下方、不红）。
+                                // 旧版式把错误串与正文塞在同一条里（服务端拼的
+                                // 「错误串<br>正文<br>发音人」），多次失败时正文会夹在
+                                // 第 1 次和第 2 次中间，读起来像正文的附注——这里拆开。
+                                // 正文段必须从错误条里剥掉，否则同一段正文会显示两遍。
+                                failIdxList.forEach { fIdx ->
+                                    val fe = renderList[fIdx]
+                                    val no = failNoOf(fIdx)
+                                    Column(if (no > 0) Modifier.padding(top = 2.dp) else Modifier) {
+                                        LogEntryBody(
+                                            entry = fe.copy(
+                                                message = (if (no > 0) "第 $no 次 " else "") +
+                                                    failReasonOnly(fe.message),
+                                            ),
+                                            darkTheme = darkTheme,
+                                            metaColor = metaColor,
+                                            voiceColor = voiceColor,
+                                            roleChipColor = roleChipColor,
+                                            pluginChipColor = pluginChipColor,
+                                            // 错误行与成员行同档 13sp（11-11 三段规格）
+                                            fontSize = LOG_BODY_SIZE,
+                                            lineHeight = 17.sp,
+                                            emphasizeError = true,
+                                            highlight = fe == locateHighlight,
+                                        )
+                                    }
+                                }
                                 LogEntryBody(
                                     entry = head,
                                     darkTheme = darkTheme,
@@ -3699,7 +3709,6 @@ internal fun LogScreen(
                                         // 11-14 一键复位：滚达后短暂高亮 2 秒（与搜索定位同视觉）
                                         head == resumeHighlightEntry,
                                 )
-                                }
                                 // 过程成员行（10-10 用户令终版）：失败丸行（时间+丸，无文字）
                                 // 之后，**失败的详细信息单独列一行**——成员区 ERROR 行（完整
                                 // 「源错误： xxx」）必须显示；成功行不上（数字已进丸后）。
@@ -3709,6 +3718,8 @@ internal fun LogScreen(
                                     item.members.forEach { mIdx ->
                                         val m = renderList[mIdx]
                                         if (m.level == LogLevel.SUCCESS) return@forEach
+                                        // 12-09：错误行已在上方集中渲染，跳过避免双显
+                                        if (m.level == LogLevel.ERROR) return@forEach
                                         // 12-09 复核修：编号取该行在失败清单里的位置，
                                         // 不再「从主体往下数」——主体未必是第 1 次（见 failIdxList 注释）
                                         val myFailNo = failNoOf(mIdx)
@@ -4156,6 +4167,11 @@ internal fun segLabelOf(e: LogEntry): String =
     if (e.paraIndex < 0) ""
     else if (e.paraTotal > 0) "${e.paraIndex + 1}/${e.paraTotal}"
     else "${e.paraIndex + 1}"
+
+/** 失败条只留「错误提示」那一段：服务端原文形如「错误串<br><b>正文</b><br>发音人」，
+ *  正文与发音人现由卡头按普通卡样式显示（12-09 用户令），错误行里再画一遍就是重复。 */
+private fun failReasonOnly(message: String): String =
+    message.substringBefore("<br>", message).trim()
 
 internal fun boldBodyOf(e: LogEntry): String {
     val m = RE_BOLD.find(e.message) ?: return ""
