@@ -1046,6 +1046,19 @@ internal class LogGroups(
                 val samePara = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                     h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
                 if (!sameReq && !samePara) return false
+                // 12-08（用户令）：**一张卡 = 一段 × 一个发音人**。
+                // 同段换了音色（兜底用另一个配置项 / 换了角色标签）不许并卡——
+                // 兜底请求沿用同一 reqId，只看 reqId+段号会把「兜底A 的请求」塞进
+                // 「括号」那张卡，卡头发音人信息与下面正文对不上（真机截图实锤）。
+                // 判据用 configId（配置项 id，服务端 MDC 落盘）+ roleName：
+                //   · configId=0 的行（旧日志/规则行）无法判身份 ⇒ 放行，沿用旧合并规则，
+                //     否则老日志会被整批拆成一张张孤卡；
+                //   · 两边都有 id 且不同 ⇒ 换音色，不续卡（另起一张，由 standbyPill 标「兜底」）；
+                //   · id 相同但角色不同 ⇒ 一个音色念旁白/对话两类，也算换发音人。
+                if (h.configId != 0L && e.configId != 0L) {
+                    if (h.configId != e.configId) return false
+                    if (h.roleName != e.roleName) return false
+                }
                 if (!withinSeconds(h.time, e.time, 120)) return false
                 raw.removeAt(raw.size - 1)
                 failedHeads.remove(last.head)
