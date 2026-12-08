@@ -1062,6 +1062,15 @@ internal class LogGroups(
                     // 同段号下不会再冒出两个角色 ⇒ 这条判据实际不会命中，留着只是防御。
                     if (h.roleName != e.roleName) return false
                 }
+                // ===== 12-09（用户令「只同一文本的卡片过程，先不牵扯其他」）=====
+                // 续卡只服务**同一句话的重试链**。同一个段号下可以有 2~3 笔不同正文
+                // （规则把一段拆成「旁白 + 对话A + 对话B」），它们段号相同但内容不同，
+                // 各自是独立的一次合成，绝不能互相续卡——否则旁白失败会把对话的请求
+                // 拽进自己卡里，读成「同一句话试了两次」。
+                // 正文取请求行的 <b>…</b>；取不到（旧格式行）则跳过此判据，退回旧行为。
+                val hText = boldBodyOf(h)
+                val eText = boldBodyOf(e)
+                if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) return false
                 if (!withinSeconds(h.time, e.time, 120)) return false
                 raw.removeAt(raw.size - 1)
                 failedHeads.remove(last.head)
@@ -1170,6 +1179,10 @@ internal class LogGroups(
                     val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                         h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
                     if (!sameReq && !sameSeg) return@run false
+                    // 12-09：同样只认同一条文本（见 reopenSameSegmentCard 注释）
+                    val hText = boldBodyOf(h)
+                    val eText = boldBodyOf(e)
+                    if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) return@run false
                     if (!withinSeconds(h.time, e.time, 120)) return@run false
                     h.configId != 0L && e.configId != 0L && h.configId != e.configId
                 }
