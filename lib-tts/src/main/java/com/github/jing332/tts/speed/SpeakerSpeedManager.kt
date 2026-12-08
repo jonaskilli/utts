@@ -22,7 +22,8 @@ import java.util.Locale
  *
  * 1. **死区层**（本类）：实测语速落在舒适带（**目标 × 0.970 ~ × 1.030**，12-08 标定；
  *    目标默认 5.0 字/秒 ⇒ 4.85 ~ 5.15）内 → 原速不动（增益 1.0）；
- *    只有明显超出才朝边界轻拉一把（增益夹 [GAIN_SLOW_LIMIT] 0.75 ~ [GAIN_FAST_LIMIT] 1.45），绝不重压。
+ *    只有明显超出才朝边界轻拉一把（增益夹 [GAIN_SLOW_LIMIT] 0.90 ~ [GAIN_FAST_LIMIT] 1.45），绝不重压。
+ *    压慢一侧 12-09 从 0.75 收到 0.90（最多压 10%）——见 [GAIN_SLOW_LIMIT] 的实测依据。
  *    （旧注释写的 0.9~1.2 带宽、0.85~1.30 夹幅都是 12-06 的旧值，12-07 已收紧/放宽，勿再引用）
  * 2. **总调节层**（设置页单根滑杆）：整体快/慢，对所有发音人同一个乘数。
  *
@@ -193,7 +194,7 @@ object SpeakerSpeedManager {
      *
      * 历史沿革（**旧值一律勿再引用**）：12-06 是 0.9~1.2、12-07 收到 0.96~1.08、
      * 12-08 口径换成活跃帧语速后重新标定为现在的 0.970/1.030，并同步把夹幅放宽到 0.75~1.45
-     * （旧夹幅 0.85~1.30 两头都够不着）。
+     * （旧夹幅 0.85~1.30 两头都够不着）；12-09 又把压慢一侧从 0.75 收到 0.90。
      */
     private const val BAND_LO_RATIO = 0.970f  // 下沿 = 目标 × 0.970（目标 5.0 时 4.85）
     private const val BAND_HI_RATIO = 1.030f  // 上沿 = 目标 × 1.030（目标 5.0 时 5.15）
@@ -201,12 +202,25 @@ object SpeakerSpeedManager {
     /**
      * 死区增益的夹幅（避免重压/猛拉产生 Sonic 金属感、吞字）。
      *
-     * 12-07 与死区带宽一起收紧：带宽从 4.5~6.0 收到 4.8~5.4 后，
-     * 千问（纯语速约 6.7）需要 0.80、悦读听川（约 3.9）需要 1.24，
-     * 旧的 0.85~1.30 两头都够不着，故放宽到 0.75~1.45。
-     * Sonic 变速在 0.75~1.45 内仍属轻度（旧一稿的 0.55~1.9 才是重压）。
+     * ## 压慢一侧：12-09 从 0.75 收到 **0.90**（最多压 10%）
+     *
+     * 用户 12-09 真机听完的原话：「我是对拉平效果不满意，有些拉太慢了」。
+     * 本机 42 个已学音色复核，被压最狠的正是引擎原生最快的几个——
+     * 沐阳 7.07 / 562462386 7.02 / 夸克lulu 7.31 / ICL 6.80 / 云彦 6.44 / 顾思缪 6.52，
+     * 它们全撞 0.75 下限 ⇒ **一律被砍 25%**（压到 5.25~5.5 之外还继续按 0.75 播），
+     * 这就是「拉平后有些太慢」的直接来源：下限夹幅比死区本身更凶。
+     *
+     * 收到 0.90 后：本次朗读 18 个音色里，夏舒/庭川/佩兰/沐尘完全不变，
+     * 沐阳与温暖磁性各回来 20 个点、古风侠女 +12%、云晓 +10%；
+     * 全体平均倍率 ×0.897 → ×0.938（整体仅快 4.6%，不是把快的全放开）。
+     *
+     * ## 提快一侧：保持 1.45（用户没反馈过"太慢的音色被拉太快"）
+     *
+     * 历史：12-06 是 0.85~1.30；12-07 放宽到 0.75~1.45（千问约 6.7 需 0.80、
+     * 悦读听川约 3.9 需 1.24，旧夹幅两头都够不着）。12-09 只收紧压慢一侧，
+     * 提快一侧的论证不变。Sonic 在 0.90~1.45 内属轻度，不会有金属感。
      */
-    private const val GAIN_SLOW_LIMIT = 0.75f
+    private const val GAIN_SLOW_LIMIT = 0.90f
     private const val GAIN_FAST_LIMIT = 1.45f
 
     /**
@@ -1138,10 +1152,16 @@ object SpeakerSpeedManager {
 
     private fun parse(root: JSONObject): MutableMap<String, SpeedStat> {
         val result = linkedMapOf<String, SpeedStat>()
+        var staleDropped = 0
         root.keys().forEach { key ->
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
             val inner = obj.optString("_内部key", "").takeIf { it.isNotBlank() } ?: return@forEach
+            // 12-09：同响度侧，丢掉音色标识退化的历史记录（键兜底上线后这类 key 再也拼不出来）。
+            if (SpeakerKeys.isStaleKey(inner)) {
+                staleDropped++
+                return@forEach
+            }
             // 样本 = 活跃帧语速（字数 ÷ 活跃帧时长，**不扣**标点停顿；12-09 复核订正旧注释）。
             // 读取端保留对旧「语速」单值的容错（正常不会走到：版本不符时整个文件已作废）。
             val arr = obj.optJSONArray("样本")
@@ -1177,6 +1197,9 @@ object SpeakerSpeedManager {
                 displayName = obj.optString("发音人", ""),
                 rawSamples = raw,
             )
+        }
+        if (staleDropped > 0) {
+            logger.info { "speed stats: dropped $staleDropped stale record(s) with degenerate voice id" }
         }
         return result
     }

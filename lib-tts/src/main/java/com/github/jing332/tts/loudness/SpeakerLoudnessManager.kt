@@ -742,6 +742,7 @@ object SpeakerLoudnessManager {
      */
     private fun parse(root: JSONObject): MutableMap<String, LoudnessStat> {
         val result = linkedMapOf<String, LoudnessStat>()
+        var staleDropped = 0
         root.keys().forEach { key ->
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
@@ -754,11 +755,20 @@ object SpeakerLoudnessManager {
             // 内存 map 必须用 speakerKey 作 key（与 infoFor/needsAnalysis 查找一致），
             // 文件顶层是展示用的 displayKey，真正的 speakerKey 存在 _内部key 字段
             val internalKey = obj.optString("_内部key", "").ifBlank { key }
+            // 12-09：丢掉音色标识退化的历史记录（实测 translate 的 `…|custom` 一条混了 4 个音色）。
+            // 键兜底上线后这类 key 再也拼不出来，留着只占名额、还每次写盘被搬回去。
+            if (SpeakerKeys.isStaleKey(internalKey)) {
+                staleDropped++
+                return@forEach
+            }
             if (count > 0 && activeRmsDb.isFinite()) {
                 result[internalKey] = LoudnessStat(
                     count, activeRmsDb, activeRmsDb, peak, voicedRatio, updatedAt, displayNameCn
                 )
             }
+        }
+        if (staleDropped > 0) {
+            logger.info { "loudness stats: dropped $staleDropped stale record(s) with degenerate voice id" }
         }
         return result
     }

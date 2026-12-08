@@ -74,4 +74,22 @@ object SpeakerKeys {
 
     /** 去掉会破坏 key 解析的字符（`|` 是分段符）。 */
     private fun sanitize(s: String?): String = s.orEmpty().trim().replace('|', '/')
+
+    /**
+     * 判断一条历史学习记录的 key 是否已经作废（该丢弃）。
+     *
+     * 判据：插件型 key 且音色段是退化占位串（`custom` / 空 / `unknown` 一类）。
+     * 12-09 键兜底上线后，这类 key 再也拼不出来（新键带 `#cfg…`/`#显示名`），
+     * 留着只会占「已学习 N 个发音人」的名额、并在每次写盘时被原样搬回去，
+     * 所以加载时直接丢弃（幂等：清过一次就不会再有）。
+     *
+     * 只对 `plugin|` 前缀生效：`local|` / `tts|` 的音色串各引擎自定义，
+     * 出现 `custom` 是正常的，不能误删。
+     */
+    fun isStaleKey(key: String): Boolean {
+        if (!key.startsWith("plugin|")) return false
+        val idx = key.lastIndexOf('|')
+        if (idx < 0) return false
+        return key.substring(idx + 1).trim().lowercase() in DEGENERATE_VOICE_IDS
+    }
 }
