@@ -1089,6 +1089,28 @@ internal class LogGroups(
                 if (head >= 0 && !canceledGroup) {
                     // 12-01：身份随组带走（head 行自带 isPreload，落盘时由 MDC 写入）
                     val headIsPreload = list.getOrNull(head)?.isPreload == true
+                    // 12-08（兜底标记的第二道保险）：并发下「使用兜底发音人」那条过程行
+                    // 可能晚于兜底请求行落盘，于是 openCard 的 startsAsStandby 判不出来，
+                    // 这张兜底卡就丢了琥珀「兜底」丸。收卡时再补一次判定：
+                    // 本组之前已有一张**同 reqId（旧日志退化为同书章段号）但配置项不同**的卡
+                    // ⇒ 本组就是换了音色的那一笔。
+                    if (!groupHasStandby) {
+                        val me = list.getOrNull(head)
+                        if (me != null && me.configId != 0L) {
+                            for (prev in raw.indices.reversed()) {
+                                val pg = raw[prev] as? Item.Group ?: continue
+                                val ph = list.getOrNull(pg.head) ?: continue
+                                if (ph.configId == 0L) continue
+                                val sameReq = me.reqId.isNotEmpty() && ph.reqId == me.reqId
+                                val sameSeg = me.paraIndex >= 0 && ph.paraIndex == me.paraIndex &&
+                                    ph.bookName == me.bookName && ph.chapterTitle == me.chapterTitle
+                                if (!sameReq && !sameSeg) continue
+                                if (!withinSeconds(ph.time, me.time, 120)) continue
+                                if (ph.configId != me.configId) groupHasStandby = true
+                                break
+                            }
+                        }
+                    }
                     if (groupFailed) {
                         failedHeads.add(head)
                         raw.add(
