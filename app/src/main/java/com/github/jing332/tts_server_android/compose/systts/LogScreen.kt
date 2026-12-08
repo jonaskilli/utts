@@ -1054,9 +1054,12 @@ internal class LogGroups(
                 //   · configId=0 的行（旧日志/规则行）无法判身份 ⇒ 放行，沿用旧合并规则，
                 //     否则老日志会被整批拆成一张张孤卡；
                 //   · 两边都有 id 且不同 ⇒ 换音色，不续卡（另起一张，由 standbyPill 标「兜底」）；
-                //   · id 相同但角色不同 ⇒ 一个音色念旁白/对话两类，也算换发音人。
+                //     角色（旁白/对话）不参与判据：见下方说明。
                 if (h.configId != 0L && e.configId != 0L) {
                     if (h.configId != e.configId) return false
+                    // 角色同配置不同时**不另判**：一段里的旁白/对话本来就是分开的请求、
+                    // 各自一张卡（用户 12-08 明确「旁白和对话是分开的，不同的对话也是分开的」），
+                    // 同段号下不会再冒出两个角色 ⇒ 这条判据实际不会命中，留着只是防御。
                     if (h.roleName != e.roleName) return false
                 }
                 if (!withinSeconds(h.time, e.time, 120)) return false
@@ -3100,9 +3103,15 @@ internal fun LogScreen(
                                         // 曾把成功字提到时间前，用户明确否掉，别再动。
                                         val retryPill = if (item.retryCount > 0)
                                             LogPill(LogPillKind.RETRY, "重试") else null
-                                        // 12-08：兜底丸与重试丸并排（两枚都表示「这一卡的来路」）
-                                        val standbyPill = if (item.standby && item.retryCount == 0)
-                                            LogPill(LogPillKind.RETRY, "兜底") else null
+                                        // 12-08：兜底丸与重试丸并排（两枚都表示「这一卡的来路」）。
+                                        // 12-08 二改（用户实报「兜底丸跟重试一样是灰的、重试过还不显示」）：
+                                        //   ① 用 logPillKind.STANDBY（琥珀），不再借 RETRY 的灰——它是
+                                        //      「换过音色」这件独立的事，跟「重试了几轮」不是一个语义层；
+                                        //   ② 去掉 `retryCount == 0` 的隐藏条件：兜底这一笔自己也可能
+                                        //      内部重试过，一旦重试过就吞掉「兜底」标记，用户就分不清
+                                        //      这张卡到底是原音色还是换了备用。
+                                        val standbyPill = if (item.standby)
+                                            LogPill(LogPillKind.STANDBY, "兜底") else null
                                         // 11-15 用户定稿：没有结局的卡如实显示「请求中」
                                         // （中性灰，不借用成功绿、也不借用失败红）。
                                         // 有结局的卡不会同时挂它——pending 只在无结果时置位。
@@ -3115,7 +3124,7 @@ internal fun LogScreen(
                                         retryPill?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
-                                        // 12-08：兜底丸（换过备用音色、且没重试过时单独显示）
+                                        // 12-08：兜底丸（换过备用音色的卡都标，与重试丸可并存）
                                         standbyPill?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
