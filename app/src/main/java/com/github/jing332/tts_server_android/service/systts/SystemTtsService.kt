@@ -657,6 +657,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         currentChapterTitle = request.params.getString(PARAM_CHAPTER_TITLE)?.trim().orEmpty()
         // 12-09：缓存文件名（U阅「点卡起读」旁挂表的键）。空串=旧调用方，不写表。
         currentCacheFileName = request.params.getString(PARAM_CACHE_FILE_NAME)?.trim().orEmpty()
+        // 12-09：本请求的旁挂表键**当场捕获**，收尾时只用这个局部值。
+        // 为什么不能收尾再读成员：currentCacheFileName 是服务级 @Volatile，连续/并发请求
+        // 会把它改写，收尾读到的可能是下一笔的名字 ⇒ 表写到别人的键上，U阅 按错表 seek。
+        val segmapKey = currentCacheFileName
         // 11-15：批量段列表（可空）。解析失败按单段路径处理，绝不因此整笔失败。
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
 
@@ -690,7 +694,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // segBytes：本段累计 PCM 字节数（16bit 单声道 ⇒ 2 字节/样本）。
                 // segEnds[i]：第 i 笔的**结束毫秒**（即第 i+1 笔的起点）。
                 // segSampleRate：onSynthesizeStart 报的采样率（回调对象里同步）。
-                // 只在 currentCacheFileName 非空时才落盘旁挂表（旧调用方跳过）。
+                // 只在 segmapKey（本请求捕获的键）非空时才落盘旁挂表（旧调用方跳过）。
                 var segBytes = 0
                 var segSampleRate = -1
                 val segEnds = ArrayList<Int>(4)
@@ -761,7 +765,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 单笔段的起点就是段首，写了也没信息量；失败/超时不写（无可靠边界）。
                         // 文件写共享目录 Download/chajian/uyue-utts/segmap/（与日志同根，
                         // 两端都可见）；写失败静默——辅助功能绝不影响正常合成。
-                        if (currentCacheFileName.isNotBlank() && isAudioOutputted &&
+                        if (segmapKey.isNotBlank() && isAudioOutputted &&
                             segEnds.size >= 2 && segEnds.size == segTexts.size
                         ) {
                             runCatching {
@@ -776,18 +780,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                     )
                                 }
                                 val body = org.json.JSONObject()
-                                    .put("cacheFile", currentCacheFileName)
+                                    .put("cacheFile", segmapKey)
                                     .put("segCount", segEnds.size)
                                     .put("segments", arr)
-                                val tmp = java.io.File(dir, "${currentCacheFileName}.json.tmp")
+                                val tmp = java.io.File(dir, "${segmapKey}.json.tmp")
                                 tmp.writeText(body.toString())
-                                val dest = java.io.File(dir, "${currentCacheFileName}.json")
+                                val dest = java.io.File(dir, "${segmapKey}.json")
                                 if (!tmp.renameTo(dest)) {
                                     dest.writeText(body.toString())
                                     tmp.delete()
                                 }
                                 logger.debug {
-                                    "segmap written: ${currentCacheFileName}.json segments=${segEnds.size}"
+                                    "segmap written: ${segmapKey}.json segments=${segEnds.size}"
                                 }
                             }.onFailure {
                                 logger.warn(it) { "segmap write failed: ${it.message}" }
