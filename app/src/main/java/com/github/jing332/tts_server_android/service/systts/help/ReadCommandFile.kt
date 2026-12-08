@@ -79,6 +79,11 @@ object ReadCommandFile {
         // 点第 2 张卡就从第 2 笔起读，不再从段首念。
         // 空串 = 段首卡或旧调用方 → U阅 整段从段首读，行为与改动前一致。
         segText: String = "",
+        // 12-09（点卡起读·复核必修1）：本张卡在**同段候选卡里的序**（0-based，即第几笔）。
+        // 为什么必须给序号：段内两笔文本完全可能相同（例如两句都是「嗯。」），
+        // 只按文本查表必然命中第一笔 ⇒ 点第 2 张卡又从段首念，正是本功能要治的病症。
+        // 序号是权威键，文本只作校验；-1 = 调用方没给（旧调用方）→ 退回纯文本匹配。
+        penIndex: Int = -1,
     ): Boolean {
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             Log.w(TAG, "writePlayFrom 参数无效: book=$book ch=$chapterTitle seg=$segIndex")
@@ -99,6 +104,7 @@ object ReadCommandFile {
                 // 12-09：笔文本（空串时不写字段也行，但显式写空串更利于排障——
                 // U阅 日志里能看到「segText=空」就明白是段首起读）
                 put("segText", segText)
+                put("penIndex", penIndex)
                 put("at", System.currentTimeMillis())
             }
             // tmp + rename：消费方可能正在读，避免读到半截 JSON

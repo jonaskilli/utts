@@ -1098,6 +1098,21 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         // 就从第 2 笔起读。同段多笔 = 同一 paraIndex 多张卡，
                         // 各卡的 boldBody 不同，恰好就是表里的笔文本。
                         segText = com.github.jing332.tts_server_android.compose.systts.boldBodyOf(entry),
+                        // 12-09（复核必修1）：本卡在同段候选卡里的**序**（0-based = 笔序）。
+                        // 段内两笔文本可能完全相同（例如两句「嗯。」），只靠文本查表
+                        // 必然命中第一笔 ⇒ 点第 2 张又从段首念。序号是权威键。
+                        // 口径 = 日志里同书同章同段、indent==0、正文非空的主行，按先后排；
+                        // 与日志页点亮用的 entryIdxList2 同一份数据。
+                        // 找不到本卡（不是主行/对象不是同一实例）→ -1，U阅 退回纯文本匹配。
+                        penIndex = displayLogs
+                            .filter {
+                                it.indent == 0 && it.bookName == entry.bookName &&
+                                    it.chapterTitle == entry.chapterTitle &&
+                                    it.paraIndex == entry.paraIndex &&
+                                    com.github.jing332.tts_server_android.compose.systts
+                                        .boldBodyOf(it).isNotBlank()
+                            }
+                            .indexOfFirst { it === entry },
                     ).let { ok ->
                         context.toast(
                             if (ok) "已通知从该段开始连续朗读"

@@ -54,11 +54,18 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         const val PROCUDE_CAPACITY: Int = 128
 
         /**
-         * 12-08：单次尝试的上限（毫秒）。
-         * 压在 30 秒，使「单段硬上限 = 该值 + 5s」不超过 35 秒，
-         * 正好落在 U阅 外置引擎保险丝（40 秒）之内，两边不会互相判死。
+         * 单次尝试的上限（毫秒）。
+         *
+         * ===== 12-09 复核修（用户红线「绝不跳句」）=====
+         * 12-08 曾把这个值压在 30 秒，理由是「单段硬上限=该值+5s=35s 落在 U阅 40s 保险丝内」。
+         * 但 230857ad 的「按字数放大」在 150ms/字 的公式下 **180 字就触顶**，
+         * 240 字段（≈30s 合成 + 排队）照样被判死跳句——放大等于没放大。
+         *
+         * 现在抬到 40 秒：单段硬上限 45s，U阅 保险丝同步抬到 50s（4ebc7e8e 的 40s → 50s），
+         * 顺序恒为「UTTS 先到点、U阅 后兜底」，两边不会互相判死。
+         * 代价是极端卡死要多等 10 秒才出空音频——比跳句可接受。
          */
-        const val ATTEMPT_BUDGET_CEIL_MS: Long = 30_000L
+        const val ATTEMPT_BUDGET_CEIL_MS: Long = 40_000L
 
 
         /**
@@ -308,9 +315,18 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         suspend fun retry() {
             CachedEngineManager.removeEngine(config.source)
             delay(context.cfg.retryDelay())
-            val toggleTryValue = context.cfg.toggleTry()
+            // ===== 12-09 复核修（兜底可能一次都轮不到）=====
+            // 「备用条件」(toggleTry) 与「最大重试」(maxRetries) 互不约束：
+            // 旧默认是 最大重试=1 + 备用条件=3，retry() 最多被调用到 retries=1，
+            // 判据 `toggleTry <= retries+1` 恒为 3<=2 假 ⇒ **备用音色一次都不跑**，
+            // 用户看到的就是「明明配了兜底却直接空音频跳过」。
+            // 收敛上限：备用条件最多等到「最后一次允许的重试」为止（maxRetries+1），
+            // 既不越过重试上限（那会白拗一次），也保证兜底一定能被轮到。
+            val toggleTryRaw = context.cfg.toggleTry()
+            val toggleTryValue = toggleTryRaw.coerceAtMost(maxRetries + 1)
             logger.debug {
-                "retry: retries=$retries, toggleTry=$toggleTryValue, maxRetries=$maxRetries, hasStandby=${config.standbyConfig != null}"
+                "retry: retries=$retries, toggleTry=$toggleTryRaw(生效 $toggleTryValue), " +
+                    "maxRetries=$maxRetries, hasStandby=${config.standbyConfig != null}"
             }
             return if (config.standbyConfig != null && toggleTryValue <= retries + 1) {
                 val fromTag = config.speechInfo.tag
@@ -434,6 +450,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 现在：一次尝试只有一个 deadline（见 attemptBudgetMs），取流先花掉的要从这里扣掉。
         // 用「真实流逝时间」而不是 requestCostMs 来扣：预取路径的 requestCostMs 是
         // 早先那一笔的耗时，不能代表本笔已经花掉多少。
+        // ⚠️ 复核提问：这里留 1 秒下限，意味着极端情况下单次尝试会比 attemptBudgetMs
+        // **多出最多 1 秒**，与「只认一个 deadline」略有出入。这是刻意的：
+        // 预算已被前面的取流吃光时，给 1 秒让错误能正常抛出并被记成失败，
+        // 而不是 0ms 超时把「预算耗尽」伪装成「立刻失败」（会丢真实原因）。
+        // 若要严格相等，应改成 coerceAtLeast(1L)，但那会牺牲错误可读性。
         val attemptLeftMs =
             (attemptBudgetMs(request.text.length) - (SystemClock.elapsedRealtime() - reqStart))
                 .coerceAtLeast(1_000L)
@@ -567,7 +588,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     try {
                         // 12-08：单段硬上限（与串行路径同一条公式，见 segmentBudgetMs）
                         val budgetMs = segmentBudgetMs(segment.text.length)
-                val finished = withTimeoutOrNull(budgetMs) {
+                        val finished = withTimeoutOrNull(budgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
                                 roleName = segment.roleName,
@@ -768,7 +789,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * **单次尝试最多能等到设置值的两倍**（设置写 10s，实际 20s），设置与行为对不上。
      * 现在一次尝试只认一个 deadline：取流与解码**共享**这份预算，谁先超谁触发重试。
      *
-     * 取值 = max(设置值, 3s + 150ms/字)，上限 **30 秒**：
+     * 取值 = max(设置值, 3s + 150ms/字)，上限 **40 秒**（12-09 复核抬升，理由见
+     * ATTEMPT_BUDGET_CEIL_MS 的注释：30 秒封顶会让 180 字以上的长段照旧跳句）：
      *   · 设置值是普通段落的口径（默认 20s）；
      *   · 长句按字数自动放宽（1115 段实测 132 字 17 秒 ≈ 129ms/字），
      *     否则正常的长段会被判死、切兜底音色，用户听到的就是「念到一半音色变了」；
@@ -785,7 +807,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 为什么是「加几秒」而不是另设一条公式：三档（原音色 2 次 / 备用 1 次）共享同一个
      * 段预算，任何一档跑长都可能把后面的档饿死。多给 5 秒，是为了让**快速失败**的
      * 段落把三档都跑完；真·静默卡死时，到点就是空音频跳过。
-     * U阅 的保险丝在此基础上再加 5 秒（见 TTSReadAloudService.externalInsuranceMs）。
+     * U阅 的保险丝在此基础上再加 5 秒（见 TTSReadAloudService.externalInsuranceMs）——
+     * 12-09 起：单段 45s、U阅 50s。改任一边都要同步另一边，否则又会互相判死。
      */
     private fun segmentBudgetMs(textLength: Int): Long = attemptBudgetMs(textLength) + 5_000L
 

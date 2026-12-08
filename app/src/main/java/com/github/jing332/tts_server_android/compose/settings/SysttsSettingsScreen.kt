@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts_server_android.compose.systts.list.GlobalAudioParamsDialog
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
+import com.github.jing332.tts.synthesizer.AbstractMixSynthesizer
 
 /**
  * 本文件负责的两个区（10-05 用户令：稳定性不再是"页面内折叠"，改为设置页上的一个入口行，
@@ -503,6 +505,18 @@ internal fun ColumnScope.SysttsSettingsScreen(
 
 
     var requestTimeout by remember { SystemTtsConfig.requestTimeout }
+    // ===== 12-09 复核修（滑块与真实生效值打对台）=====
+    // 原滑块 1..300 秒，但实际生效值是
+    //   max(本值, 3s + 150ms/字) 且**封顶 40 秒**（AbstractMixSynthesizer.ATTEMPT_BUDGET_CEIL_MS，
+    //   12-09 由 30s 抬到 40s）。老配置里存着 60s/120s 的，滑块显示 60、行为 40，
+    //   用户会以为「调大了没生效」。
+    // 修法：滑块上限收到与代码同一个常量，读出来的旧值也按同一个上限收敛显示，
+    //   并且副标题里直接写明「长句会自动放宽、封顶 40 秒」。
+    val timeoutCeilSec = (AbstractMixSynthesizer.ATTEMPT_BUDGET_CEIL_MS / 1000).toInt()
+    if (requestTimeout / 1000 > timeoutCeilSec) {
+        // 旧配置超上限：落一次收敛，避免「显示 60s、实际 40s」长期漂移
+        LaunchedEffect(requestTimeout) { requestTimeout = timeoutCeilSec * 1000 }
+    }
     val requestTimeoutValue = "${requestTimeout / 1000}s"
     SettingItem(search, "请求超时", "超时", "timeout", "request") {
         SliderPreference(
@@ -510,7 +524,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
             subTitle = { Text(stringResource(id = R.string.request_timeout_summary)) },
             value = (requestTimeout / 1000).toFloat(),
             onValueChange = { requestTimeout = it.toInt() * 1000 },
-            valueRange = 1f..300f,
+            valueRange = 1f..timeoutCeilSec.toFloat(),
             icon = { Icon(Icons.Default.AccessTime, null) },
             label = requestTimeoutValue
         )
