@@ -661,10 +661,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 为什么不能收尾再读成员：currentCacheFileName 是服务级 @Volatile，连续/并发请求
         // 会把它改写，收尾读到的可能是下一笔的名字 ⇒ 表写到别人的键上，U阅 按错表 seek。
         val segmapKey = currentCacheFileName
-        // 12-09：批量标记同样当场捕获（与 segmapKey 同一个理由：收尾再读会被下一笔改写）。
-        val segmapIsBatch = currentBatchSegments != null
         // 11-15：批量段列表（可空）。解析失败按单段路径处理，绝不因此整笔失败。
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
+        // 12-09：批量标记同样当场捕获（与 segmapKey 同一个理由：收尾再读会被下一笔改写）。
+        val segmapIsBatch = currentBatchSegments != null
 
         runBlocking {
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
