@@ -54,6 +54,34 @@ object SpeakerLoudnessManager {
     private val logger = KotlinLogging.logger("SpeakerLoudnessManager")
 
     private const val MIN_RMS = 0.001f
+
+    /**
+     * 语音判定门限的「相对」口径（12-08 换）。
+     *
+     * ## 为什么不再用固定绝对门限 0.012
+     *
+     * 旧实现用固定 0.012（≈ -38 dBFS）判「这一帧算不算语音」。对一句里弱音多、起伏大的
+     * 音色（微软 OHD 家族最典型），大量低电平语音帧被排除在平均之外 ⇒ 测出来的
+     * 「平均响度」虚高 ⇒ 补的增益不够 ⇒ **App 显示已到 -17 dB，用户实际听着小**。
+     *
+     * 12-08 全库实测（650 段精确归属的成品 wav，25 个音色）：
+     * - 云希OHD 语音帧占比仅 34%（一般音色 60%），固定门限比相对门限多报 1.66dB；
+     * - 全库「语音帧占比越低 → 成品比目标越低」相关性 r = +0.545；
+     * - 云希OHD 成品实测 -19.8dB（目标 -17），晓晓OHD -18.7dB。
+     *
+     * 换成相对门限（峰值分位 × 比例）后，弱音帧重新计入，测出来的就是真实能量。
+     * ⚠️ 这是「测量口径」的变化，**必须与 schema 一起升版本**：旧记录是按固定门限学的，
+     * 留着会让同一音色新旧数据混在一起。
+     */
+    private const val GATE_RELATIVE_TO_PEAK = 0.35f
+
+    /** 参考峰值取帧 RMS 的哪一分位（90 分位比最大值抗单点爆音） */
+    private const val PEAK_PERCENTILE = 90f
+
+    /** 帧长（样本数）。响度分析与语速采样器统一用 20ms 帧；解码后按 24k 计 = 480。 */
+    private const val FRAME_SAMPLES = 480
+
+    /** 旧口径的固定门限，仅作为相对门限的下限兜底 */
     private const val VOICE_GATE = 0.012f
     private const val MIN_ANALYSIS_SAMPLES = 4_000
     private const val MAX_ANALYSIS_SAMPLES = 960_000
@@ -127,7 +155,7 @@ object SpeakerLoudnessManager {
     private const val WARMUP_MIN_SIBLINGS = 2
 
     /** 学习数据 schema 版本：算法口径变化时自增，版本不符的历史文件直接作废重学 */
-    private const val SCHEMA_VERSION = 2
+    private const val SCHEMA_VERSION = 3
 
     /** 文件内记录 schema 版本的顶层键（不参与发音人条目遍历） */
     private const val FILE_SCHEMA_KEY = "_格式版本"
@@ -837,26 +865,75 @@ object SpeakerLoudnessManager {
         )
     }
 
+    /**
+     * 读取 PCM 并统计响度（12-08 改为**相对门限**）。
+     *
+     * 两遍扫描：①先用全部样本估计「语音帧电平」的上限基准（帧 RMS 的 [PEAK_PERCENTILE] 分位）；
+     * ②门限 = 基准 × [GATE_RELATIVE_TO_PEAK]，且不低于 [VOICE_GATE] 兜底；再累计
+     * 语音帧能量与语音帧占比。
+     *
+     * 为什么两遍：单遍时门限只能靠全段 RMS 之类的粗糙基准，遇到「开头静音垫长、
+     * 句中起伏大」的音色仍会漏算。两遍的代价只是多算一次平方，可以忽略。
+     * 帧长 20ms，与语速采样器（SpeedSamplingAudioProcessor）保持同一粒度。
+     */
     private fun readPcm16(buffer: ByteBuffer, maxSamples: Int): PcmStats {
-        var fullSumSquares = 0.0
-        var activeSumSquares = 0.0
-        var peak = 0f
+        val start = buffer.position()
+        // —— 第一遍：收集帧 RMS（用于确定相对门限）——
+        val frameRms = ArrayList<Float>(256)
+        val frameSqSums = ArrayList<Double>(256)
+        var frameSquares = 0.0
+        var frameCount = 0
         var samples = 0
-        var activeSamples = 0
-        while (buffer.remaining() >= 2 && samples < maxSamples) {
+        var peak = 0f
+        var sumSquares = 0.0
+        val frameSamples = FRAME_SAMPLES
+        while (samples < maxSamples) {
+            val remaining = buffer.remaining()
+            if (remaining < 2) break
             val lo = buffer.get().toInt() and 0xFF
             val hi = buffer.get().toInt()
             val value = ((hi shl 8) or lo).toShort().toInt() / 32768f
             val abs = kotlin.math.abs(value)
-            peak = max(peak, abs)
-            fullSumSquares += (value * value).toDouble()
-            if (abs >= VOICE_GATE) {
-                activeSumSquares += (value * value).toDouble()
-                activeSamples += 1
+            if (abs > peak) peak = abs
+            val sq = (value * value).toDouble()
+            sumSquares += sq
+            frameSquares += sq
+            frameCount++
+            samples++
+            if (frameCount >= frameSamples) {
+                frameRms.add(sqrt(frameSquares / frameCount).toFloat())
+                frameSqSums.add(frameSquares)
+                frameSquares = 0.0
+                frameCount = 0
             }
-            samples += 1
         }
-        return PcmStats(fullSumSquares, activeSumSquares, peak, samples, activeSamples)
+        if (frameCount > 0) {
+            frameRms.add(sqrt(frameSquares / frameCount).toFloat())
+            frameSqSums.add(frameSquares)
+        }
+
+        // 相对门限：帧 RMS 的分位基准 × 比例，并保留绝对地板兜底
+        var activeGate = VOICE_GATE
+        if (frameRms.size > 1) {
+            val sorted = frameRms.sorted()
+            val idx = (((sorted.size - 1) * PEAK_PERCENTILE / 100f)).toInt().coerceIn(0, sorted.size - 1)
+            activeGate = maxOf(sorted[idx] * GATE_RELATIVE_TO_PEAK, VOICE_GATE)
+        }
+
+        // 直接按帧结算：语音帧的平方和累加，帧长一致 ⇒ 不需要再解码一遍。
+        // frameSqSums[i] 与 frameRms[i] 一一对应（末尾不足一帧的那个也计入了）。
+        var activeSumSquares = 0.0
+        var activeSamples = 0
+        for (i in frameRms.indices) {
+            if (frameRms[i] >= activeGate) {
+                activeSumSquares += frameSqSums[i]
+                // 帧样本数：满帧为 frameSamples，最后一帧可能不足
+                val isLast = i == frameRms.size - 1
+                val n = if (isLast) (samples - frameSamples * (frameRms.size - 1)) else frameSamples
+                activeSamples += n
+            }
+        }
+        return PcmStats(sumSquares, activeSumSquares, peak, samples, activeSamples)
     }
 
     private fun LoudnessStat.dbForGain(): Float {
