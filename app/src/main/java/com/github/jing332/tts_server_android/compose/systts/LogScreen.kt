@@ -1187,7 +1187,13 @@ internal class LogGroups(
                     val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
                     val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                         h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                    if (!sameReq && !sameSeg) continue
+                    // 第三判据（真机必需）：「使用兜底发音人」/「空音频占位」这两行落盘时
+                    // **书章段号 reqId 全空**（12-08 12:04:19 那条就是 `| | | | | | |`），
+                    // 上面两条都不会命中。书章由排序段写回（keys.map），所以还有书章可比：
+                    // 同书 + 同章 + 120 秒内 + 最近那张失败卡 ⇒ 认作它的过程行。
+                    val sameBookChapter = e.paraIndex < 0 && h.bookName.isNotBlank() &&
+                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                    if (!sameReq && !sameSeg && !sameBookChapter) continue
                     if (!withinSeconds(h.time, e.time, 120)) continue
                     raw[k] = Item.Group(
                         g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
