@@ -112,6 +112,15 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
 
     /** 纯旁路：统计后原样透传，不改一个字节 */
     override fun queueInput(inputBuffer: ByteBuffer) {
+        // 空输入必须早退（与 LoudnessSamplingAudioProcessor 同一个坑，12-09 一并修）：
+        // 管线会送共享的 AudioProcessor.EMPTY_BUFFER，而自身 `buffer` 若还没分配过
+        // 就是同一个实例，`output.put(inputBuffer)` 会抛
+        // IllegalArgumentException: The source buffer is this buffer。
+        if (!inputBuffer.hasRemaining()) {
+            replaceOutputBuffer(0)
+            return
+        }
+
         val dup = inputBuffer.duplicate()
         accumulate(dup)
 

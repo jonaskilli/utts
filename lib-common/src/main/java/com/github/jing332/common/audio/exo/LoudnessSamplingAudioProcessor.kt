@@ -81,6 +81,18 @@ class LoudnessSamplingAudioProcessor : BaseAudioProcessor() {
      * 注意不能改动 inputBuffer 的位置语义（下游还要读），这里用 duplicate() 读副本。
      */
     override fun queueInput(inputBuffer: ByteBuffer) {
+        // 空输入必须早退（12-09 真机定因）：短句经 Sonic 变速后首块吐不出样本，
+        // 管线把共享的 AudioProcessor.EMPTY_BUFFER 原样送进来；此时本处理器的
+        // `buffer` 字段还是同一个 EMPTY_BUFFER 实例，`replaceOutputBuffer(0)`
+        // 又把它原样返回 ⇒ 下面的 `output.put(inputBuffer)` 变成「拷到自己」，
+        // JDK 会抛 IllegalArgumentException: The source buffer is this buffer
+        // ⇒ 整笔解码被当成 ExoPlaybackException，短对白段每次重试都必挂。
+        // 空输入本来就没有字节要透传，清空输出即可。
+        if (!inputBuffer.hasRemaining()) {
+            replaceOutputBuffer(0)
+            return
+        }
+
         val dup = inputBuffer.duplicate()
         accumulate(dup)
 
