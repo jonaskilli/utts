@@ -222,6 +222,78 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         val frameSeconds = samplesPerFrame.toFloat() / sampleRate.toFloat()
         return (last - first + 1) * frameSeconds
     }
+    /**
+     * 12-08 新增：**活跃帧总时长**（秒）——只累加「超门限且补洞后」的帧，不含句中气口与首尾静音垫。
+     *
+     * ## 为什么需要（与 [voicedSeconds] 的分工）
+     *
+     * [voicedSeconds] 量的是「第一个语音帧 → 最后一个语音帧」的**跨度**，句中的换气、
+     * 气口全被算进语音时长。用它当语速分母时，气口多的音色语速被系统性低估
+     * （12-08 实测：播客男声短段跨度 3.22 vs 活跃 3.92；云希OHD 每标点真静音 506ms）。
+     * 更糟的是**短段的静音垫占比大**（4~8 字的对话句），跨度口径下读数能掉到 2.4，
+     * 于是语速门槛（[MIN_MEASURE_CHARS]）不得不定到 28 字把短段全挡在外面，
+     * 结果对白多的角色攒不出样本。
+     *
+     * 改成活跃帧总时长当分母后：静音垫与气口**根本不进分母**，短段的读数回归正常
+     * （12-08 实测：短段与长段读数差从 0.85 字/秒缩到 0.5），门槛也就能放宽到 18 字。
+     *
+     * 帧统计、平滑、相对门限、补洞全部与 [voicedSeconds] 共用同一套，只差最后一步求和。
+     */
+    fun activeSeconds(sampleRate: Int): Float {
+        if (sampleRate <= 0) return 0f
+        val (frames, referencePeak) = smoothedFrames()
+        if (frames.isEmpty() || referencePeak < FLOOR_RMS) return 0f
+        val gate = maxOf(referencePeak * GATE_RATIO, FLOOR_RMS)
+        val voiced = BooleanArray(frames.size) { frames[it] >= gate }
+        val filled = fillShortGaps(voiced)
+        var count = 0
+        for (b in filled) if (b) count++
+        if (count == 0) return 0f
+        return count * samplesPerFrame.toFloat() / sampleRate.toFloat()
+    }
+
+    /** 取帧 RMS（含末尾余量）并做 3 帧平滑，返回 (平滑后帧, 参考峰值)。[voicedSeconds] 与 [activeSeconds] 共用。 */
+    private fun smoothedFrames(): Pair<FloatArray, Float> {
+        val raw = ArrayList<Float>(frameRms.size + 1)
+        val leftoverSum: Double
+        val leftoverCount: Int
+        synchronized(this) {
+            raw.addAll(frameRms)
+            leftoverSum = frameSumSquares
+            leftoverCount = frameSamples
+        }
+        if (leftoverCount > 0) raw.add(sqrt(leftoverSum / leftoverCount).toFloat())
+        if (raw.isEmpty()) return FloatArray(0) to 0f
+        val frames = FloatArray(raw.size)
+        for (i in raw.indices) {
+            var sum = 0f
+            var cnt = 0
+            for (j in (i - SMOOTH_RADIUS)..(i + SMOOTH_RADIUS)) {
+                if (j in raw.indices) {
+                    sum += raw[j]
+                    cnt++
+                }
+            }
+            frames[i] = sum / cnt
+        }
+        val sorted = frames.sortedArray()
+        val idx = (((sorted.size - 1) * PEAK_PERCENTILE).toInt()).coerceIn(0, sorted.size - 1)
+        return frames to sorted[idx]
+    }
+
+    /** 补洞：把 ≤[GAP_FILL_MS] 的静音缺口桥接成语音，避免句中小气口被当成边界。 */
+    private fun fillShortGaps(voiced: BooleanArray): BooleanArray {
+        val filled = voiced.copyOf()
+        var lastVoiced = -1
+        for (i in voiced.indices) {
+            if (!voiced[i]) continue
+            if (lastVoiced >= 0 && (i - lastVoiced - 1) in 1..GAP_FILL_FRAMES) {
+                for (k in (lastVoiced + 1) until i) filled[k] = true
+            }
+            lastVoiced = i
+        }
+        return filled
+    }
 
     /** 总样本数 */
     fun totalSampleCount(): Long = totalSamples

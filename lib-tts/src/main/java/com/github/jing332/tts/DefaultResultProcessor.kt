@@ -490,7 +490,10 @@ internal class DefaultResultProcessor(
             if (needsSpeedAnalysis) {
                 val chars = countEffectiveChars(request.text)
                 val pauseMarks = countPauseMarks(request.text)
-                val voicedSeconds = speedSamplingProcessor.voicedSeconds(inputSampleRate)
+                // 12-08：分母改用**活跃帧总时长**（不含句中气口与首尾静音垫），
+                // 理由见 SpeedSamplingAudioProcessor.activeSeconds 的注释——
+                // 跨度口径让气口多的音色语速被系统性低估，且逼得门槛定到 28 字。
+                val voicedSeconds = speedSamplingProcessor.activeSeconds(inputSampleRate)
                 SpeakerSpeedManager.recordMeasured(
                     config = config,
                     chars = chars,
