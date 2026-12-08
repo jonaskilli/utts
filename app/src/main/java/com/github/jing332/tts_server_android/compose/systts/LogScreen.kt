@@ -1303,7 +1303,13 @@ internal class LogGroups(
                         closeCard()
                         // 有卡=已被组吸收（absorbError 渲染），不再落裸行避免双显；
                         // 无卡=请求头被筛掉的孤儿，照旧裸行兜底
-                        if (!hadHead && !isDup) {
+                        // ===== 12-09：同文去重只对「落成裸行」生效 =====
+                        // 用户样板里「第 1 次」和「第 2 次」的原因原文**完全一样**
+                        //（都是「超时：20秒」）——真要按同文去重，第二次就被吞掉，
+                        // 卡头写着「失败 ×2」、卡里却只有一行，又回到自相矛盾。
+                        // 去重原本防的是「重试风暴把同一句错误刷两遍成两条裸行」，
+                        // 所以现在只拦裸行那条路；能挂回失败卡的，一律保留并编号。
+                        if (!hadHead) {
                             // ===== 22:5x（重试 ×2/×3）：第二次及以后的失败要**挂回那张失败卡** =====
                             //
                             // 重试链的形状（闸门修好后）：
@@ -1328,11 +1334,23 @@ internal class LogGroups(
                             }
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
-                                raw[gIdx] = Item.Group(
-                                    g.head, g.members, absorbError = i, g.retryCount, g.pending,
-                                    standby = g.standby,
+                                // ===== 12-09（用户：下方的失败原因要留全）=====
+                                // 旧实现把 absorbError 换成**最新**那条 ⇒ 卡头写着「失败 ×2」，
+                                // 卡里却只剩第二次的原因，第一次的原因被顶掉了。
+                                // 现在：第一次仍当渲染主体（第 1 次），后续失败追加进成员区，
+                                // 渲染成「第 2 次 …」「第 3 次 …」，一条不丢。
+                                // 追加而不覆盖还有个副作用是好的：进度条/耗时仍取主体，
+                                // 不会因为后一条失败把整卡时间线打乱。
+                                raw[gIdx] = if (g.absorbError < 0)
+                                    Item.Group(
+                                        g.head, g.members, absorbError = i,
+                                        g.retryCount, g.pending, standby = g.standby,
+                                    )
+                                else Item.Group(
+                                    g.head, g.members + i, g.absorbError,
+                                    g.retryCount, g.pending, standby = g.standby,
                                 )
-                            } else {
+                            } else if (!isDup) {
                                 raw.add(Item.Bare(i))
                             }
                         }
@@ -2969,6 +2987,18 @@ internal fun LogScreen(
                             // 胶囊「源错误」+英文错误红+正文红粗+发音人信息不红，
                             // 请求主行正文不再重复（同一次失败一条说完，老版观感）
                             val absorbed = if (item.absorbError >= 0) renderList[item.absorbError] else null
+                            // ===== 12-09（用户实拍样式）：每次失败原因各占一行，带「第 N 次」=====
+                            // 用户给的样板（12-09 02:0x 截图）：
+                            //   请求音频：“可是她看起来怎么比我们没大几岁？”同学
+                            //   同学 · A少年03 · 男声（豆包官方）
+                            //   第 1 次 超时：20秒
+                            //   第 2 次 超时：20秒
+                            // 所以：失败 ≥2 次时才编号（单次失败加「第 1 次」是噪音）；
+                            // 第 1 次永远是吸收条（渲染主体），其余在成员区按顺序续号。
+                            // ⚠️ 判据只看 ERROR 成员：WARN 重试行/成功行不参与编号。
+                            val failMemberCount = memberEntries.count { it.level == LogLevel.ERROR }
+                            val failTotal = (if (absorbed != null) 1 else 0) + failMemberCount
+                            val numberFails = failTotal >= 2
                             // 行级丸：成功=「成功」（从组内 SUCCESS 成员推导——成功子行隐藏
                             // 信息上头行，主行是 INFO 推不出，aad9867 修）；失败=「源错误」
                             //（有吸收条）/「失败」（其他死法：超时/获取失败等，文案跟错误类型走）。
@@ -3502,7 +3532,12 @@ internal fun LogScreen(
                                 // 成功组不变（head 请求行照旧）。13sp 与成员行/裸行同档
                                 if (absorbed != null) {
                                     LogEntryBody(
-                                        entry = absorbed,
+                                        // 12-09：多次失败时给主体补「第 1 次」前缀（用户样板样式）。
+                                        // 只在真有多条失败时补——单次失败本来就是「这一次」，
+                                        // 编号反而多占两个字宽。
+                                        entry = if (numberFails)
+                                            absorbed.copy(message = "第 1 次 " + absorbed.message)
+                                        else absorbed,
                                         darkTheme = darkTheme,
                                         metaColor = metaColor,
                                         voiceColor = voiceColor,
@@ -3542,12 +3577,20 @@ internal fun LogScreen(
                                 // WARN 重试/兜底等过程行不在成员区（失败链单条化后它们已
                                 // 独立成裸行，见裸行分支）
                                 if (showMembers) {
+                                    // 12-09：失败行编号接着主体往下数（主体=第 1 次）
+                                    var failNo = if (absorbed != null) 1 else 0
                                     item.members.forEach { mIdx ->
                                         val m = renderList[mIdx]
                                         if (m.level == LogLevel.SUCCESS) return@forEach
+                                        // 只有 ERROR（真失败原因）参与编号；兜底/其它过程行照旧
+                                        val isFailRow = m.level == LogLevel.ERROR
+                                        if (isFailRow) failNo++
                                         Column(Modifier.padding(top = 2.dp)) {
                                             LogEntryBody(
-                                                entry = m,
+                                                // 12-09：多次失败时逐条编号，与主体同一套口径
+                                                entry = if (isFailRow && numberFails)
+                                                    m.copy(message = "第 $failNo 次 " + m.message)
+                                                else m,
                                                 darkTheme = darkTheme,
                                                 metaColor = metaColor,
                                                 voiceColor = voiceColor,
@@ -4199,7 +4242,21 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         // 在途过程丸：请求中 / 重试，与卡头互斥规则相同
         if (item.pending) add(if (item.retryCount > 0) "重试" else "请求中")
     }.joinToString(" ").ifBlank { head.getLevelChar() }
-    val body = (absorbed ?: head).message.toPlainText()
+    // ===== 12-09：正文带上卡里显示的全部失败原因 =====
+    // 卡上现在逐条列「第 1 次 / 第 2 次 …」的原因，复制若只取主体，
+    // 复制出去就只有第一次 —— 又成了「卡上两次、复制一次」的分叉。
+    // 编号规则与渲染层同口径：失败 ≥2 次才编号，第 1 次是主体。
+    val failRows = members.filter { it.level == LogLevel.ERROR }
+    val failTotal = (if (absorbed != null) 1 else 0) + failRows.size
+    val body = buildString {
+        if (failTotal >= 2 && absorbed != null) append("第 1 次 ")
+        append((absorbed ?: head).message.toPlainText())
+        failRows.forEachIndexed { k, e ->
+            append("\n")
+            if (failTotal >= 2) append("第 ${k + if (absorbed != null) 2 else 1} 次 ")
+            append(e.message.toPlainText())
+        }
+    }
     return "$timeText | $meta | $body"
 }
 
