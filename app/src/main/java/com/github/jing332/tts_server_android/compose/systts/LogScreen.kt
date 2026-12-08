@@ -428,6 +428,13 @@ internal class LogGroups(
              * 「这张卡是什么/做了几次」的过程量，一律走灰字（与 [dupCount] 同一层）。
              */
             val isPreload: Boolean = false,
+            /**
+             * 12-08：本组内发生过「切兜底发音人」（「使用兜底发音人：A → B」那条过程行）。
+             * 放在**参数表末尾**是刻意的：本类有若干处按位置传参
+             * （如 `Item.Group(g.head, g.members, g.absorbError, g.retryCount, g.pending)`），
+             * 插在中间会让 `g.pending` 静默绑到新字段上——同为 Boolean，编译不报错，最坑。
+             */
+            val standby: Boolean = false,
         ) : Item()
     }
 
@@ -993,6 +1000,8 @@ internal class LogGroups(
             var errMemberIdx = -1
             // 本组内重试次数（10-12）：重试行不单独占行，挂到组头做小丸
             var retryCount = 0
+            // 12-08：本组是否切过兜底发音人（「使用兜底发音人：A → B」那条过程行）
+            var groupHasStandby = false
             // 11-16 用户实报（截图「日志末尾出现两个单独的获取成功卡片」）：
             // 被取消的请求按「不显示」档整组丢弃后，**它尾巴上补上来的结果子行还会漏出来**。
             //
@@ -1010,6 +1019,50 @@ internal class LogGroups(
             // 且裸行的 reqId 为空不会误伤；只吞「刚被丢弃的那个请求」的后续子行。
             val droppedReqIds = HashSet<String>()
 
+            /**
+             * 12-08（用户定案「一卡一段」）：**重试/兜底不要另开一张卡，续回原来那张**。
+             *
+             * 现状（真机 12:04–12:08 第 88 段）：一次失败就 closeCard 收成一张失败卡，
+             * 紧接着重试又发一笔「请求音频」→ openCard 开出**第二张卡**。于是同一段
+             * 在日志页并排出现「失败卡 + 重试卡 +（再失败）+ 再一张」，
+             * 右上角各自一个丸，用户看不出这是一段的三次尝试。
+             *
+             * 判据（三条同时成立才续，宁可多一张卡也不错并）：
+             *   ① raw 末项必须是**已收卡的失败组**（failedHeads 记过）——成功的卡不续，
+             *      否则「隔一阵重读同一段」会被并成一次（用户明确要求那种情况分成两张）；
+             *   ② 同一个 reqId（UTTS 的多次尝试沿用同一 reqId），
+             *      或旧格式行没有 reqId 时退化为「同书+同章+同段号」；
+             *   ③ 相隔不超过 120 秒（单段硬上限 ≤35 秒，留足余量；跨分钟视为重读）。
+             *
+             * 续卡的收尾：把已收的那张组从 raw 摘掉、状态回填到「正在开卡」的变量上，
+             * 后续成员行照旧追加，最后仍由 closeCard 统一收口 —— 于是三次尝试落成一张卡。
+             */
+            fun reopenSameSegmentCard(requestIdx: Int): Boolean {
+                val e = list[requestIdx]
+                val last = raw.lastOrNull() as? Item.Group ?: return false
+                val h = list.getOrNull(last.head) ?: return false
+                if (!failedHeads.contains(last.head)) return false
+                val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                val samePara = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
+                    h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                if (!sameReq && !samePara) return false
+                if (!withinSeconds(h.time, e.time, 120)) return false
+                raw.removeAt(raw.size - 1)
+                failedHeads.remove(last.head)
+                head = last.head
+                // absorbError 那条（失败全文）原本不進 members，续卡后要把它挪进成员区，
+                // 否则失败原因会整条消失（用户要靠它看「为什么失败」）
+                members = ArrayList(last.members).apply {
+                    if (last.absorbError >= 0) add(last.absorbError)
+                }
+                retryCount = last.retryCount
+                groupHasStandby = last.standby
+                groupFailed = false
+                errMemberIdx = -1
+                lastErrorStripped = null
+                return true
+            }
+
             fun closeCard() {
                 // 11-13 用户令（不显示档）：被用户掐断的请求**整组丢弃**——
                 // 请求行本身都不进列表。取消是主动操作，日志里留着只会占屏；
@@ -1025,14 +1078,15 @@ internal class LogGroups(
                         raw.add(
                             Item.Group(
                                 head, members.toList(), absorbError = errMemberIdx,
-                                retryCount = retryCount, isPreload = headIsPreload,
+                                retryCount = retryCount, standby = groupHasStandby,
+                                isPreload = headIsPreload,
                             )
                         )
                     } else {
                         raw.add(
                             Item.Group(
                                 head, members.toList(), retryCount = retryCount,
-                                isPreload = headIsPreload,
+                                standby = groupHasStandby, isPreload = headIsPreload,
                             )
                         )
                     }
@@ -1045,6 +1099,7 @@ internal class LogGroups(
                 groupFailed = false
                 errMemberIdx = -1
                 retryCount = 0
+                groupHasStandby = false
             }
             fun openCard(requestIdx: Int) {
                 // 11-14 深夜（用户实报「同一段落拆成旁白+对话两笔请求，被并成一张卡」）：
@@ -1085,7 +1140,12 @@ internal class LogGroups(
                     // 该前缀只由 logI("请求音频：…") 唯一调用点产生，不会误伤其他行
                     //（插件/规则行正文不以它开头，故仍走各自分支）。
                     // 请求行正文一定以「请求音频」开头；用去 HTML 后的原文判断更稳。
-                    e.message.replace(RE_HTML_TAG, "").trim().startsWith("请求音频") -> openCard(i)
+                    e.message.replace(RE_HTML_TAG, "").trim().startsWith("请求音频") -> {
+                        // 12-08：同段的重试请求续回原卡（见 reopenSameSegmentCard），
+                        // 续不上才开新卡。这样「失败 → 重试 → 失败 → 兜底」落成一张卡，
+                        // 卡片自然落在该段的段序位置上（提交顺序即段序）。
+                        if (!reopenSameSegmentCard(i)) openCard(i)
+                    }
                     // ⚠️ 插件日志判断必须在 indent 分支之前：插件行天然 indent=1（子行形态），
                     // 走 indent 分支会进组——与「一律独立裸行」的终令相悖
                     // 插件日志一律独立裸行（10-10 用户终令「插件日志要拆开，一条归一条，
@@ -1151,7 +1211,8 @@ internal class LogGroups(
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
                                 raw[gIdx] = Item.Group(
-                                    g.head, g.members, absorbError = i, g.retryCount, g.pending
+                                    g.head, g.members, absorbError = i, g.retryCount, g.pending,
+                                    standby = g.standby,
                                 )
                             } else {
                                 raw.add(Item.Bare(i))
@@ -1254,7 +1315,8 @@ internal class LogGroups(
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
                                 raw[gIdx] = Item.Group(
-                                    g.head, g.members, g.absorbError, g.retryCount + 1, g.pending
+                                    g.head, g.members, g.absorbError, g.retryCount + 1, g.pending,
+                                    standby = g.standby,
                                 )
                             } else {
                                 raw.add(Item.Bare(i))
@@ -1294,7 +1356,7 @@ internal class LogGroups(
                                 val g = raw[gIdx] as Item.Group
                                 raw[gIdx] = Item.Group(
                                     g.head, g.members + i, g.absorbError, g.retryCount, g.pending,
-                                    isPreload = g.isPreload,
+                                    isPreload = g.isPreload, standby = g.standby,
                                 )
                             } else raw.add(Item.Bare(i))
                         }
@@ -1302,6 +1364,16 @@ internal class LogGroups(
                     // configId 非 0 的其他主行：同样开新卡（历史遗留判据，保留兼容）。
                     // 请求行的主判据已提到 when 最前面（见该分支注释），这里只兜底
                     // 那些正文被包了 HTML、前缀判据没命中的少见情形。
+                    // 12-08：兜底/跳过这类**属于本段的过程行**不单独成卡。
+                    // 「使用兜底发音人：少年03 → duihuaA」原来带 configId，被下面
+                    // `(e.configId != 0L) -> openCard` 当成一笔新请求开了新卡 ——
+                    // 用户看到的「切备用」独立一行正是这个。现在并入当前卡。
+                    e.message.replace(RE_HTML_TAG, "").let {
+                        it.startsWith("使用兜底发音人") || it.contains("空音频占位")
+                    } && head >= 0 -> {
+                        members.add(i)
+                        if (e.message.contains("使用兜底发音人")) groupHasStandby = true
+                    }
                     (e.configId != 0L) -> openCard(i)
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
                     // 终点收卡（标记 groupFailed）；无卡落裸行——失败链不再悬置并组（10-10 终案）
@@ -3012,6 +3084,9 @@ internal fun LogScreen(
                                         // 曾把成功字提到时间前，用户明确否掉，别再动。
                                         val retryPill = if (item.retryCount > 0)
                                             LogPill(LogPillKind.RETRY, "重试") else null
+                                        // 12-08：兜底丸与重试丸并排（两枚都表示「这一卡的来路」）
+                                        val standbyPill = if (item.standby && item.retryCount == 0)
+                                            LogPill(LogPillKind.RETRY, "兜底") else null
                                         // 11-15 用户定稿：没有结局的卡如实显示「请求中」
                                         // （中性灰，不借用成功绿、也不借用失败红）。
                                         // 有结局的卡不会同时挂它——pending 只在无结果时置位。
@@ -3022,6 +3097,10 @@ internal fun LogScreen(
                                         }
                                         // 成功但重试过：过程同样要看得见 → 「成功 重试」
                                         retryPill?.let {
+                                            Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
+                                        }
+                                        // 12-08：兜底丸（换过备用音色、且没重试过时单独显示）
+                                        standbyPill?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
                                         pendingPill?.let {
@@ -3933,6 +4012,8 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         if (status.isNotBlank()) add(status)
         if (!tail.isNullOrBlank()) add(tail)
         if (item.retryCount > 0) add("重试")
+        // 12-08：切过兜底发音人就在状态串里标出来（用户要「重试/兜底」一眼可辨）
+        if (item.standby) add("兜底")
     }.joinToString(" ").ifBlank { head.getLevelChar() }
     val body = (absorbed ?: head).message.toPlainText()
     return "$timeText | $meta | $body"
