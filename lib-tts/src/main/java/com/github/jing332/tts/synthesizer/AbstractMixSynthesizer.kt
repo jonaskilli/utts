@@ -53,21 +53,24 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 高倍速听书（1-3x）时盖插件网络等待，消除段间接缝；停止时通道直接丢弃，不影响停止响应
         const val PROCUDE_CAPACITY: Int = 128
 
+        /** 单段硬上限的下限（短段恒定 20 秒）。见 [segmentBudgetMs]。 */
+        const val SEGMENT_BUDGET_FLOOR_MS: Long = 20_000L
+        const val SEGMENT_BUDGET_CEIL_MS: Long = 40_000L
+
         /**
-         * 12-08（用户定案）：**单段硬上限 20 秒**，到点不管卡在哪一步，一律空音频跳过。
+         * 12-08（用户定案）：单段硬上限 = 3s + 150ms/字 + 5s 余量，夹在 [20s, 40s]。
          *
-         * 为什么必须有它：内层的「请求超时 / 出音频预算」是**按阶段**算的，
-         * 一次尝试最多能吃 请求超时 + 出音频预算（10s + 10s），三次尝试叠起来还是分钟级。
-         * 用户要的是一条**确定的**承诺：「这一段最多等 20 秒，还没声音就往下走」。
+         * 为什么不能一刀切 20 秒：长段本来就慢（12-08 实测 132 字 17 秒），
+         * 再碰上并发排队几秒就顶穿 20 秒 ⇒ **正常的段被判死、空音频跳过**，
+         * 而「绝不跳句」是用户红线。短段恒为 20s，长段放宽到最多 40s。
          *
-         * 与 U阅 的配合：U阅 对外置引擎的保险丝是 25 秒（见 TTSReadAloudService
-         * 的 EXTERNAL_TTS_INSURANCE_MS），**必须大于这个 20 秒**——否则 U阅 会在
-         * UTTS 还在内部兜底时就判死跳过，两边的「最坏等待」各说各话。
-         *
-         * 注意代价（如实记）：真·静默卡死时 20 秒会被这条砍断，兜底音色可能**还没轮到**；
-         * 快速报错（插件秒回失败）时三档都能跑完，通常 3~5 秒出结果。
+         * 与 U阅 的配合：U阅 对外置引擎的保险丝用**同一条公式再加 5 秒**
+         * （TTSReadAloudService.externalInsuranceMs），必须比这里大，
+         * 否则 U阅 会在 UTTS 还在内部兜底时就判死跳过。
          */
-        const val SEGMENT_BUDGET_MS: Long = 20_000L
+        fun segmentBudgetMs(textLength: Int): Long =
+            (3_000L + textLength * 150L + 5_000L)
+                .coerceIn(SEGMENT_BUDGET_FLOOR_MS, SEGMENT_BUDGET_CEIL_MS)
 
         /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
@@ -498,10 +501,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         if (concurrency <= 1 || list.size <= 1) {
             val sink = ChannelSink(channel)
             for ((index, segment) in list.withIndex()) {
-                // 12-08：单段硬上限（见 SEGMENT_BUDGET_MS）。超时后 requestAndProcess
+                // 12-08：单段硬上限（见 segmentBudgetMs）。超时后 requestAndProcess
                 // 连同它的重试/兜底一起被取消（Mutex.withLock 在取消时放锁），
                 // 这里补一段空音频，调用方照常继续下一段。
-                val finished = withTimeoutOrNull(SEGMENT_BUDGET_MS) {
+                val budgetMs = segmentBudgetMs(segment.text.length)
+                val finished = withTimeoutOrNull(budgetMs) {
                     requestAndProcess(
                         sink, params.copy(text = segment.text), segment.tts,
                         roleName = segment.roleName,
@@ -514,7 +518,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 }
                 if (finished == null) {
                     logger.warn {
-                        "segment budget ${SEGMENT_BUDGET_MS}ms exceeded → 空音频跳过" +
+                        "segment budget ${budgetMs}ms exceeded → 空音频跳过" +
                             "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                     }
                     sink.trySendBlocking(
@@ -572,8 +576,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     }
                     val collector = PayloadCollector()
                     try {
-                        // 12-08：单段硬上限（与串行路径同一个数，见 SEGMENT_BUDGET_MS）
-                        val finished = withTimeoutOrNull(SEGMENT_BUDGET_MS) {
+                        // 12-08：单段硬上限（与串行路径同一条公式，见 segmentBudgetMs）
+                        val budgetMs = segmentBudgetMs(segment.text.length)
+                val finished = withTimeoutOrNull(budgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
                                 roleName = segment.roleName,
@@ -588,7 +593,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         }
                         if (finished == null) {
                             logger.warn {
-                                "segment budget ${SEGMENT_BUDGET_MS}ms exceeded → 空音频跳过" +
+                                "segment budget ${budgetMs}ms exceeded → 空音频跳过" +
                                     "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                             }
                             collector.trySendBlocking(
