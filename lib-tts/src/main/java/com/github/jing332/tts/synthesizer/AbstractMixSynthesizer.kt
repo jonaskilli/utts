@@ -226,6 +226,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // （CI 实锤：第一版漏了这一行，229:58 Unresolved reference 'segmentDeadlineMs'。）
         segmentDeadlineMs: Long = 0,
     ): InputStream? {
+        // 12-09：记下真实用时与本次预算，供服务层把「超时：20秒」印成实际值
+        //（原来只能印设置值，读起来像"等了 20 秒"，与事实不符）。
+        val fetchStartMs = SystemClock.elapsedRealtime()
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
             // 12-09：改取 min(笔公式预算, 段剩余)，与解码段共用同一个 penBudgetMs
@@ -233,7 +236,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 ttsRequester.request(request.params, request.config)
             }
         } catch (e: TimeoutCancellationException) {
-            event(ErrorEvent.RequestTimeout(request), request)
+            event(
+                ErrorEvent.RequestTimeout(
+                    request,
+                    elapsedMs = SystemClock.elapsedRealtime() - fetchStartMs,
+                    budgetMs = attemptBudgetMs(request.text.length),
+                ),
+                request,
+            )
             return null
         } catch (e: CancellationException) {
             throw e
@@ -532,7 +542,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             }
         } catch (e: TimeoutCancellationException) {
             runCatching { stream.close() }
-            event(ErrorEvent.RequestTimeout(request), request)
+            event(
+                ErrorEvent.RequestTimeout(
+                    request,
+                    // 整笔尝试的真实用时（取流 + 解码），预算取笔公式预算——
+                    // 排障要看「这次到底等了多久」，不是设置里写了多少
+                    elapsedMs = SystemClock.elapsedRealtime() - reqStart,
+                    budgetMs = attemptBudgetMs(request.text.length),
+                ),
+                request,
+            )
             return retry()
         } catch (e: CancellationException) {
             throw e

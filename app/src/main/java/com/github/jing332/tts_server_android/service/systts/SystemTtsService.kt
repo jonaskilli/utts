@@ -1703,7 +1703,22 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 12-06：同 ErrorEvent.Request ——超时是终点，摘出在途表，
                 // 免得用户停止时把这张失败卡当「已取消」整组丢掉。
                 untrackInflight(e.request.reqId)
-                logE("超时：${SysTtsConfig.requestTimeout / 1000}秒<br>" + e.request.text())
+                // ===== 12-09（用户实报「图二那个超时咋来的」）=====
+                // 原来这里只印 `SysTtsConfig.requestTimeout`（**设置值**），于是永远写着
+                // 「超时：20秒」——读起来像"等了 20 秒"，实际那次是 15.1 秒就判死
+                //（取流 14.1 + 解码 1.0），重试那笔更只等了 3.85 秒（段 deadline 已尽）。
+                // 排障要看的是实际值：改印「超时：15.1s（预算 20s）」。
+                // elapsed/budget 均为 0 的老事件（旧调用方/无上下文）退回旧写法，行为不变。
+                val timeoutHead =
+                    if (e.elapsedMs > 0 && e.budgetMs > 0) {
+                        "超时：" +
+                            String.format(java.util.Locale.US, "%.1fs", e.elapsedMs / 1000.0) +
+                            "（预算 " +
+                            String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0) + "）"
+                    } else {
+                        "超时：${SysTtsConfig.requestTimeout / 1000}秒"
+                    }
+                logE(timeoutHead + "<br>" + e.request.text())
             }
 
             ErrorEvent.ConfigEmpty -> {
