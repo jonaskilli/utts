@@ -87,6 +87,9 @@ object SpeakerSpeedManager {
     private const val MIN_MEASURE_SECONDS = 1.5f
 
     /**
+     * ⚠️ 以下 12-06 的论证已被 12-08 口径变更取代（纯语速 → 跨度语速，中心 5.0 → 4.95），
+     * 仅作历史，勿据它改回 5.0。现行数值与论证见下一个注释块。
+     *
      * 舒适带中心语速：字/秒（死区中心；5.0 → 舒适带 4.8~5.4）。
      *
      * ## 5.0 的来源（12-06 二稿已用真机数据校准过，不再是纯经验值）
@@ -120,8 +123,39 @@ object SpeakerSpeedManager {
      *
      * 极端情况的量程：3 字/秒的会被加速 1.67 倍、7 字/秒的被压到 0.71 倍，
      * 都在 Sonic 舒适区内（超过 2 倍才明显失真）。
+     *
+     * ## 12-08 口径变更：入库语速从「纯语速」改为「跨度语速」，中心随之下调 5.0 → 4.95
+     *
+     * ### 为什么换口径（真机实测，`/sdcard/DSH Go/音频样本` 650 段精确归属）
+     *
+     * 用户 12-08 逐音色报听感，把「跨度节奏」这一列当成了尺子：
+     *
+     * | 音色 | 每标点真静音 | 纯语速 | 跨度语速 | 用户听感 |
+     * |---|---|---|---|---|
+     * | 本悦读 班主 | 246ms | 4.45 | 4.75 | 正好 |
+     * | 本悦读 夏舒 | 243ms | 5.01 | 4.86 | 略慢一点 |
+     * | 本悦读 佩兰 | 391ms | 5.16 | 4.98 | 正好 |
+     * | 微软 云希OHD | 506ms | 6.76 | 4.57 | 有点慢 |
+     * | 千问 若初 | 144ms | 6.65 | 5.98 | 太快 |
+     *
+     * 听感排序完全跟**跨度**走，跟纯语速排序冲突（班主纯语速最低 4.45 却「正好」；
+     * 云希纯语速最高 6.76 却「偏慢」）。原因是纯语速把「标点数 × 系数」的估算停顿
+     * 扣掉了：气口短的音色扣得准，气口长的音色（OHD 每标点 500ms、是班主的 2 倍）
+     * 纯语速被系统性抬高 ⇒ 被判「偏快」再压慢 ⇒ 越压越慢（云希压 0.899 后跨度只剩 4.11）。
+     *
+     * 所以入库值改用 `chars ÷ voicedSeconds`（首末跨度，不扣任何停顿），
+     * 判据与听感同一个量纲，**不再需要任何按音色/插件的豁免名单**。
+     *
+     * ### 4.95 与 4.80~5.10 的来源
+     *
+     * 从上表反推：4.75、4.98 属「正好」，4.86 已「略慢」，5.33（若初现被压后）已「太快」
+     * ⇒ 中心 4.95、带 4.80~5.10（下沿紧、上沿更紧，因为用户对「快」更敏感）。
+     * 12-06 的 5.0 是纯语速口径的旧值，口径换了必须一起换，否则等于整体再压 4%。
+     *
+     * 极端量程：3.46 字/秒的会被加速 1.39 倍、7.2 的被压到 0.71 倍，仍在 Sonic 舒适区。
      */
-    private const val TARGET_CHARS_PER_SEC = 5.0f
+
+    private const val TARGET_CHARS_PER_SEC = 4.95f
 
     /** 目标语速可调区间：低于 3 太拖沓，高于 8 人耳已跟不上且 Sonic 失真明显 */
     private const val MIN_TARGET = 3.0f
@@ -129,14 +163,18 @@ object SpeakerSpeedManager {
 
     /**
      * 死区（舒适带）：以 [targetCharsPerSec] 为中心，上下各留一段不动的区间。
+     *
+     * ⚠️ 下面的 4.8~5.4 是 12-07 纯语速口径的旧值；12-08 换口径后已改为 4.80~5.10，
+     * 现行值见本注释末尾两行常量。
      * 带内一律按原速播（增益 1.0）；只有超出带子才朝边界轻拉一把。
      * 12-07 会话定稿：带宽从 0.9~1.2 收到 0.96~1.08（中心 5.0 时 = 4.8 ~ 5.4）。
      * 依据：标点实验证明旧带宽下「拉平」对带内发音人根本不发生（7 个在用音色只动了 3 个，
      * 拉平后极差仍 1.50 字/秒）；收紧后极差 0.60，且夹幅同步放宽到 0.75~1.45 保证够得着。
      * 12-06 旧值 0.9/1.2 的出处与论证见 git 历史（本注释不留假信息）。
      */
-    private const val BAND_LO_RATIO = 0.96f  // 下沿 = 中心 × 0.96（5.0 → 4.8；12-07 会话定稿：两头都往中心收）
-    private const val BAND_HI_RATIO = 1.08f  // 上沿 = 中心 × 1.08（5.0 → 5.4）
+    // 12-08：随口径换成跨度语速，带宽重新标定为 4.80 ~ 5.10（见 [TARGET_CHARS_PER_SEC]）。
+    private const val BAND_LO_RATIO = 0.970f  // 下沿 = 4.95 × 0.970 ≈ 4.80
+    private const val BAND_HI_RATIO = 1.030f  // 上沿 = 4.95 × 1.030 ≈ 5.10
 
     /**
      * 死区增益的夹幅（避免重压/猛拉产生 Sonic 金属感、吞字）。
@@ -150,12 +188,16 @@ object SpeakerSpeedManager {
     private const val GAIN_FAST_LIMIT = 1.45f
 
     /**
-     * 拉平强度系数（12-07 深夜，用户听感定案：0.5）。
+     * 拉平强度系数。
+     *
+     * **现行值 1.0（12-08 起）**：口径已从「纯语速」换成「跨度语速」，偏差不再被
+     * 「气口多」放大，偏离幅度本身就小了（千问 5.98→5.10 只需 0.85 倍），
+     * 且用户 12-08 明确要求「千问太快，肯定要改」⇒ 需要全强度才够得着。
      *
      * 施加的最终增益 = `1 + (死区目标增益 - 1) × 本系数`。
-     * 1.0 = 全强度（12-07 之前的行为）；0.5 = 只拉一半；0 = 完全不拉、全部保留原速。
+     * 1.0 = 全强度；0.5 = 只拉一半；0 = 完全不拉、全部保留原速。
      *
-     * ## 为什么减半（两个抱怨的共同根因）
+     * ## 以下 12-07 的「减半」论证仅作历史（纯语速口径下成立，口径已换，勿再据此改回 0.5）
      *
      * 用户 12-07 听完三章的原话：「阳光甜妹拉的过慢，旁白女声拉的过快」。
      * 我先后试过错的方向（改目标中心、收窄死区），用户当场指出
@@ -179,7 +221,10 @@ object SpeakerSpeedManager {
      * 把中心调低会让旁白女声好转但阳光甜妹更慢；调高则反过来。
      * 只有降低强度能同时缓解两头。
      */
-    private const val FLATTEN_STRENGTH = 0.5f
+    private const val FLATTEN_STRENGTH = 1.0f
+    // 12-08：口径换成跨度语速后，偏离幅度比旧口径小（千问 5.98→5.10 只需 0.85，
+    // 旧纯语速口径是 6.65→5.0 需 0.75），且偏差不再被「气口多」放大 ⇒ 恢复全强度。
+    // 0.5 是 12-07 在纯语速口径下为防「拉太多」定的，口径变了它就没意义了。
 
     /** 前多少段全学（每段都测），快速把发音人语速测准 */
     private const val FULL_LEARN_SAMPLES = 5
@@ -223,7 +268,7 @@ object SpeakerSpeedManager {
      * ⚠️ 踩过的坑：12-07 上一轮只改系数没升版本时，靠「升 5」顺带解决了；
      * 这次是第三次改系数，**改任何系数都必须同步检查本常量**。
      */
-    private const val SCHEMA_VERSION = 7
+    private const val SCHEMA_VERSION = 8
 
     /**
      * 同插件基准需要的最少已学音色数。
@@ -478,34 +523,6 @@ object SpeakerSpeedManager {
      *
      * 算出目标增益后按 [FLATTEN_STRENGTH] 缩回一半（12-07 深夜，用户听感定案）。
      */
-    /**
-     * 是否豁免自动拉平（保留原速）。
-     *
-     * ## 为什么需要（12-08 真机实测）
-     *
-     * 判据用的是**纯语速**（chars ÷ (voiced − 标点数×系数)），即已经把气口扣掉了。
-     * 对气口短的音色，纯语速 ≈ 跨度语速，判得准（本悦读 班主 246ms/标点、
-     * 夏舒 243ms/标点、千问 若初 144ms/标点，纯语速 4.45~6.65 与实听一致）。
-     * 但气口长的音色，纯语速会**系统性虚高**：
-     *
-     * - 云希OHD（`zh-CN-Yunxi:DragonHDOmniLatestNeural`）：27 段实测每标点真静音 **506ms**、
-     *   句内静音占 25%，扣完停顿的纯语速 6.76 字/秒 ⇒ 被判「偏快」压到 **0.899 倍**，
-     *   而跨度语速只有 4.57、压完只剩 4.11 字/秒（舒适中心 5.0）⇒ 用户实听「有点慢」。
-     * - 晓晓OHD 同族：每标点 528ms、句内静音 20%。
-     *
-     * 也就是说：气口长 ≠ 嘴快。这类音色一律**不拉平、按原始语速播**，
-     * 让插件自己的气口节奏显出来，比被程序压慢更接近用户听感。
-     *
-     * ## 判据来源
-     *
-     * 2026-12-08 的 wav 实测（`/sdcard/DSH Go/音频样本`，650 段精确归属），
-     * 全库 22 个音色的「每标点真静音」中位 273ms，微软 OHD 家族 500ms 级属离群。
-     * 以后若再遇到同类离群音色，加到这里即可（**不要**为此改全局判据口径：
-     * 改口径等于全库重算，且讯飞流式音频的分块静音会把跨度语速压得更低）。
-     */
-    private fun flattenExempt(key: String): Boolean =
-        key.contains("DragonHDOmni") || key.contains("DragonHDFlash")
-
     private fun deadBandGain(rateCps: Float): Float {
         if (rateCps <= 0f) return 1f
         val center = targetCharsPerSec()
@@ -535,8 +552,8 @@ object SpeakerSpeedManager {
      *    例外插件（讯飞内极差 2.5、音恋 2.5）自动不满足极差条件，退回逐人。
      * 2. **逐人基准**：不满足插件基准条件时，按该发音人自己的样本中位数（原 v3 行为）。
      *
-     * **豁免层（12-08）**：气口过长导致纯语速虚高的音色（微软 OHD/HD 家族）直接不拉平、
-     * 保留原速，见 [flattenExempt]。判据是「每标点真静音」，不是插件名。
+     * （12-08 曾按名单豁免微软 OHD/HD 家族，口径换成跨度语速后该名单已删除：
+     *  气口长的音色在新口径下自己就落在带内，不需要任何按名字打补丁的逻辑。）
      *
      * 未学过且拿不到插件基准（冷启动）时，退回同插件均值先验 → 用户总调节。
      */
@@ -547,10 +564,6 @@ object SpeakerSpeedManager {
         val key = speakerKey(config)
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
-        // 气口过长、纯语速虚高的音色：不拉平，保留原始语速（见 [flattenExempt]）。
-        if (flattenExempt(key)) {
-            return SpeedInfo(key, user, stat != null)
-        }
         val pluginCps = coherentPluginCps(key)
         val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }
         if (effectiveCps == null || effectiveCps <= 0f) {
@@ -751,23 +764,29 @@ object SpeakerSpeedManager {
         voicedSeconds: Float,
         pauseMarks: Int,
     ) {
-        // 标点停顿补偿（12-07 标点实验）：句中标点停顿被「首尾跨度」口径算进了语音时长，
-        // 同一人标点每多一层 cps 掉 0.35（两组等字数实验都复现）。从分母扣掉
-        // 「标点数 × 插件系数」得到纯语速，把文本属性从发音人属性里剥离。
-        // 下限保护：补偿不能把时长扣成负数或过小（标点极多的段），至少留 0.5 秒。
+        // 标点停顿补偿只用于**诊断日志**（标点数 × 插件系数），不再参与入库语速。
+        // 下限保护：不能把时长扣成负数或过小。
         val pauseSec = (pauseMarks * pauseSecondsPerMark(key)).coerceAtMost(voicedSeconds - 0.5f)
         val pureVoiced = (voicedSeconds - pauseSec).coerceAtLeast(0.5f)
-        val cps = chars / pureVoiced
+        // 12-08 口径变更：入库语速改为**跨度语速**（chars ÷ 首末跨度），不再扣停顿。
+        // 见 [TARGET_CHARS_PER_SEC] 的实测论证——用户听感对应的是跨度节奏，不是纯语速。
+        val cps = chars / voicedSeconds.coerceAtLeast(0.5f)
+        val pureCps = chars / pureVoiced
         // 物理合理区间外的测量直接丢弃（多为音频异常/静音识别失败）
         if (cps < 1.0f || cps > 20f) {
             logger.debug { "speed measure out of range: cps=$cps chars=$chars dur=$voicedSeconds pause=$pauseSec" }
             return
         }
         // 诊断行：排障时能直接从日志核对「测到多少 / 施加多少倍率」。
-        // v4 起记录扣停顿前后的两个值，方便与旧口径数据对照。
+        // span= 入库值（跨度语速），pure= 旧口径（扣停顿），两者并列便于对照。
         logger.debug {
-            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs pause=%.2fs pure=%.2fs"
-                .format(cps, chars, voicedSeconds, pauseSec, pureVoiced)
+            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d voiced=%.2fs pause=%.2fs pure=%.2fs span=%.2f"
+                .format(cps, chars, voicedSeconds, pauseSec, pureVoiced, cps)
+        }
+        // 旧口径值单独打一条，方便与 12-08 之前的历史数据对照。
+        logger.debug {
+            "speed learn pure: speaker=${displayNameOf(config)} pureCps=%.2f chars=%d pure=%.2fs"
+                .format(pureCps, chars, pureVoiced)
         }
         // 同时存原始三元组：停顿系数自学习要靠它反解（见 SpeedStat.rawSamples 注释）。
         recordLocked(
