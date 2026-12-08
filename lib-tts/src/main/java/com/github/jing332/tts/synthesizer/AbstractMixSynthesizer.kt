@@ -53,24 +53,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 高倍速听书（1-3x）时盖插件网络等待，消除段间接缝；停止时通道直接丢弃，不影响停止响应
         const val PROCUDE_CAPACITY: Int = 128
 
-        /** 单段硬上限的下限（短段恒定 20 秒）。见 [segmentBudgetMs]。 */
-        const val SEGMENT_BUDGET_FLOOR_MS: Long = 20_000L
-        const val SEGMENT_BUDGET_CEIL_MS: Long = 40_000L
-
         /**
-         * 12-08（用户定案）：单段硬上限 = 3s + 150ms/字 + 5s 余量，夹在 [20s, 40s]。
-         *
-         * 为什么不能一刀切 20 秒：长段本来就慢（12-08 实测 132 字 17 秒），
-         * 再碰上并发排队几秒就顶穿 20 秒 ⇒ **正常的段被判死、空音频跳过**，
-         * 而「绝不跳句」是用户红线。短段恒为 20s，长段放宽到最多 40s。
-         *
-         * 与 U阅 的配合：U阅 对外置引擎的保险丝用**同一条公式再加 5 秒**
-         * （TTSReadAloudService.externalInsuranceMs），必须比这里大，
-         * 否则 U阅 会在 UTTS 还在内部兜底时就判死跳过。
+         * 12-08：单次尝试的上限（毫秒）。
+         * 压在 30 秒，使「单段硬上限 = 该值 + 5s」不超过 35 秒，
+         * 正好落在 U阅 外置引擎保险丝（40 秒）之内，两边不会互相判死。
          */
-        fun segmentBudgetMs(textLength: Int): Long =
-            (3_000L + textLength * 150L + 5_000L)
-                .coerceIn(SEGMENT_BUDGET_FLOOR_MS, SEGMENT_BUDGET_CEIL_MS)
+        const val ATTEMPT_BUDGET_CEIL_MS: Long = 30_000L
+
 
         /**
          * 生成静音 PCM 音频数据（不含 WAV 头）
@@ -219,7 +208,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         playCallback: suspend (ITtsRequester.ISyncPlayCallback) -> Unit,
     ): InputStream? {
         val result = try {
-            withTimeout(context.cfg.requestTimeout()) {
+            // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
+            withTimeout(attemptBudgetMs(request.text.length)) {
                 ttsRequester.request(request.params, request.config)
             }
         } catch (e: TimeoutCancellationException) {
@@ -437,21 +427,18 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 网络流的 read() 可能无限阻塞导致既不成功也不失败、卡住无法重试。
         // 这里用超时保护，超时后关闭流打断阻塞 IO 并触发重试。
         //
-        // 12-08（用户定案）：**上限按字数放大，不再一刀切 30 秒起**。原来的
-        // `maxOf(requestTimeout × 3, 30_000L)` 有两个毛病：
-        //   ① 用户把「请求超时」调到 10s，这里仍被 30s 下限顶住 —— 那个设置形同虚设，
-        //      20 秒的解码锁自愈都跑出来了，这里还在傻等（真机 21 次卡死都是这条路径）；
-        //   ② 长段天然慢（1115 段实测：132 字 17 秒），一刀切会把**正常的长段**判失败
-        //      并切兜底音色，用户耳朵听到的就是「念到一半音色变了」。
-        // 现口径 = 「出音频的预算」：按 150ms/字 估（132 字 ≈ 129ms/字，留一点余量），
-        // 以「请求超时」为下限（短段不因字数少被压太短）、40 秒为上限（真挂死也要有出口）。
-        // 下限先夹到 40 秒以内再 coerceIn：coerceIn 要求 min <= max，
-        // 用户把「请求超时」设成 60s 时直接传进去会抛 IllegalArgumentException。
-        val retryFloorMs = context.cfg.requestTimeout().coerceAtMost(40_000L)
-        val streamTimeout = (3_000L + request.text.length * 150L)
-            .coerceIn(retryFloorMs, 40_000L)
+        // 12-08（用户定案）：**这里只领剩余预算，不再另起一个完整时限**。
+        // 旧写法是 `maxOf(请求超时 × 3, 30_000L)`——用户把请求超时设成 10s，这里仍被
+        // 30s 下限顶住，设置形同虚设（真机 21 次卡死全走这条路径）；而且它与取流那段
+        // **各自计时**，单次尝试实际能等到两倍时长。
+        // 现在：一次尝试只有一个 deadline（见 attemptBudgetMs），取流先花掉的要从这里扣掉。
+        // 用「真实流逝时间」而不是 requestCostMs 来扣：预取路径的 requestCostMs 是
+        // 早先那一笔的耗时，不能代表本笔已经花掉多少。
+        val attemptLeftMs =
+            (attemptBudgetMs(request.text.length) - (SystemClock.elapsedRealtime() - reqStart))
+                .coerceAtLeast(1_000L)
         val processResult = try {
-            withTimeout(streamTimeout) {
+            withTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
                     ins = stream,
                     request = request,
@@ -764,6 +751,35 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     override val isSynthesizing: Boolean
         get() = mutex.isLocked
 
+
+    /**
+     * 12-08（用户定案）：**单次尝试的总时限**——「从发出请求到音频拿到手」是一个整体。
+     *
+     * 为什么不能拆成「取流时限 + 解码时限」两段：用户明确指出不存在「先回来一个音频头」
+     * 这种可分割的中间态，音频就是一次性到手的；拆成两个 withTimeout 的实际后果是
+     * **单次尝试最多能等到设置值的两倍**（设置写 10s，实际 20s），设置与行为对不上。
+     * 现在一次尝试只认一个 deadline：取流与解码**共享**这份预算，谁先超谁触发重试。
+     *
+     * 取值 = max(设置值, 3s + 150ms/字)，上限 **30 秒**：
+     *   · 设置值是普通段落的口径（默认 20s）；
+     *   · 长句按字数自动放宽（1115 段实测 132 字 17 秒 ≈ 129ms/字），
+     *     否则正常的长段会被判死、切兜底音色，用户听到的就是「念到一半音色变了」；
+     *   · 30 秒上限保证真挂死也有出口，同时把「单段硬上限」压到 35 秒以内，
+     *     正好落在 U阅 的 40 秒保险丝之内（见 TTSReadAloudService.externalInsuranceMs）。
+     */
+    private fun attemptBudgetMs(textLength: Int): Long =
+        maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 150L)
+            .coerceAtMost(ATTEMPT_BUDGET_CEIL_MS)
+
+    /**
+     * 单段硬上限 = 单次尝试预算 + 5 秒。
+     *
+     * 为什么是「加几秒」而不是另设一条公式：三档（原音色 2 次 / 备用 1 次）共享同一个
+     * 段预算，任何一档跑长都可能把后面的档饿死。多给 5 秒，是为了让**快速失败**的
+     * 段落把三档都跑完；真·静默卡死时，到点就是空音频跳过。
+     * U阅 的保险丝在此基础上再加 5 秒（见 TTSReadAloudService.externalInsuranceMs）。
+     */
+    private fun segmentBudgetMs(textLength: Int): Long = attemptBudgetMs(textLength) + 5_000L
 
     private var initError: SynthesisError? = null
 
