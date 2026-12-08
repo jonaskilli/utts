@@ -2164,13 +2164,23 @@ internal fun LogScreen(
                     if (last == null) emptyList() else listOf(last)
                 }
             }
-            // 跟随/定位锚点取该段**第一笔**（即段首那一笔），滚动行为与改前一致
-            val anchorIdx = entryIdxList2.firstOrNull()
+            // ===== 12-09（点卡起读）：笔级点亮 =====
+            // U阅 在 readProgress.json 里随段号写了 subIndex（段内第几笔，0-based）。
+            // 同段多笔（entryIdxList2.size > 1）且 subIndex 落在候选范围内时，
+            // 按日志先后序取第 subIndex 张卡点亮；越界/单笔段/旧版 U阅
+            //（subIndex 恒 0）→ 保留整段点亮，不比改前差。
+            // 为什么按下标序而不是按文本匹配：entryIdxList2 本来就是**该段全部主行
+            // 按日志先后**排好的（保序铁律：日志行序恒等于笔序），第 n 笔就是第 n 张。
+            val litIdxList = if (snap.subIndex > 0 && snap.subIndex < entryIdxList2.size) {
+                listOf(entryIdxList2[snap.subIndex])
+            } else entryIdxList2
+            // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
+            val anchorIdx = litIdxList.firstOrNull()
             if (anchorIdx != null) {
                 BuiltPlayingMatch(
                     entryIndex = anchorIdx,
                     listItem = builtGroups.listItemFor(anchorIdx),
-                    entryIndexes = entryIdxList2.toSet(),
+                    entryIndexes = litIdxList.toSet(),
                 )
             } else null
         }

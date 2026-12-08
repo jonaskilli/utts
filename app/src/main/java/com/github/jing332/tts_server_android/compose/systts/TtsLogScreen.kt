@@ -1093,6 +1093,11 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         segIndex = entry.paraIndex,
                         singleParagraph = false,
                         purgeCache = false,
+                        // 12-09（点卡起读）：带上本卡笔文本。U阅 拿它到分笔旁挂表
+                        // 里定位该笔起点毫秒，播放时 seek 过去——点第 2 张卡
+                        // 就从第 2 笔起读。同段多笔 = 同一 paraIndex 多张卡，
+                        // 各卡的 boldBody 不同，恰好就是表里的笔文本。
+                        segText = com.github.jing332.tts_server_android.compose.systts.boldBodyOf(entry),
                     ).let { ok ->
                         context.toast(
                             if (ok) "已通知从该段开始连续朗读"

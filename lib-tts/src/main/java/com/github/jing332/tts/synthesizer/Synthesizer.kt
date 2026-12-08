@@ -29,4 +29,26 @@ interface Synthesizer {
 interface SynthesisCallback {
     fun onSynthesizeStart(sampleRate: Int)
     fun onSynthesizeAvailable(audio: ByteArray)
+
+    /**
+     * 12-09（U阅「点卡起读」）：**一笔的音频到此结束**。
+     *
+     * ## 为什么要这个回调
+     *
+     * 一个正文段被朗读规则按发音人/引号拆成 2~3 笔（同一个 paraIndex），
+     * 它们被合成进**同一个音频文件**。用户在日志页点第 2 张卡想从那一笔起听，
+     * 但调用方（U阅）拿到的只有一个整段文件，不知道第 2 笔从第几毫秒开始。
+     *
+     * 本回调把「每笔的结束位置」告诉调用方（调用方自己累计 onSynthesizeAvailable
+     * 的字节数即得起点），调用方据此在播放时 seek，即可从任意一笔起播。
+     *
+     * ## 语义约定
+     *
+     * - 只在**一笔的全部音频已交完**后调用一次，index 从 0 递增，与
+     *   [com.github.jing332.tts.synthesizer.TextSegment] 在本次请求内的顺序一致。
+     * - 段间停顿（segmentPauseMs）算在**前一笔**里：调用方在收到本回调时
+     *   记下的字节数就是下一笔的起点，停顿归前一笔不会让起点偏。
+     * - 默认空实现：老调用方（第三方 App / 旧 U阅）不实现也不受影响。
+     */
+    fun onSegmentBoundary(index: Int, text: String) {}
 }

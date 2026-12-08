@@ -513,6 +513,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     )
                 }
                 insertSegmentPause(channel, index, list.size)
+                // 12-09：本笔到此结束（停顿已在上面插完，归入本笔，故起点不会偏）
+                channel.trySendBlocking(ChannelPayload.SegmentEnd(index, segment.text))
             }
             return
         }
@@ -629,6 +631,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 eventGate.flush(index)
                 // 该段直接播放（EmptyInputStream 无 Bytes 产物）时信箱为空，停顿照插
                 insertSegmentPause(channel, index, list.size)
+                // 12-09：本笔到此结束（同串行路径，停顿归本笔）
+                channel.send(ChannelPayload.SegmentEnd(index, list[index].text))
                 // 通知同插件门：本段已消费完，可放行下一个同插件段
                 consumed[index].complete(Unit)
             }
@@ -720,6 +724,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
                 when (payload) {
                     is ChannelPayload.Bytes -> callback.onSynthesizeAvailable(payload.data)
+
+                    // 12-09：本笔结束 → 通知调用方（U阅 据此记每笔起点，供点卡起读 seek）
+                    is ChannelPayload.SegmentEnd ->
+                        callback.onSegmentBoundary(payload.index, payload.text)
 
                     is ChannelPayload.DirectPlayCallback -> try {
                         event(NormalEvent.DirectPlay(payload.request))
@@ -889,6 +897,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
     sealed interface ChannelPayload {
         data class Bytes(val data: ByteArray) : ChannelPayload
+
+        /**
+         * 12-09（U阅「点卡起读」）：本笔音频结束标记。
+         *
+         * 与 [Bytes] 走同一条通道、同一个保序循环——**顺序天然正确**，
+         * 不需要额外排序。它不产生音频，只把「一笔到此为止」这个事实
+         * 按序交给消费端（消费者据此算每笔起点的累计字节数）。
+         *
+         * 放在通道里而不是直接回调，是为了继承已有的「按序回填」保证：
+         * 并发预取时产物乱序完成，只有回填循环里的顺序才是段序。
+         */
+        data class SegmentEnd(val index: Int, val text: String) : ChannelPayload
+
         data class DirectPlayCallback(
             val request: RequestPayload,
             val callback: ITtsRequester.ISyncPlayCallback,

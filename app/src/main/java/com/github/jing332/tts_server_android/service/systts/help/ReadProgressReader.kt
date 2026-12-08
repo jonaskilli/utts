@@ -55,6 +55,11 @@ object ReadProgressReader {
         val totalSegs: Int,
         val segText: String = "",
         val atMs: Long,
+        // 12-09（点卡起读）：段内笔号（0-based，段首笔=0）。
+        // U阅 播放中按旁挂表推算当前笔，随 readProgress.json 落盘。
+        // 同段多笔时「正在朗读」只点亮这一张卡，不再整段全亮。
+        // 0 = 段首笔/旧版 U阅（无此字段）——单笔段只有一张卡，效果与旧口径相同。
+        val subIndex: Int = 0,
         // 合成前沿（U阅 合成循环每笔提交时刷新；预取跨章时与播放章不同）
         val synthChapterIndex: Int = -1,
         val synthSegIndex: Int = -1,
@@ -174,6 +179,7 @@ object ReadProgressReader {
                 segIndex = obj.optInt("segIndex", -1),
                 totalSegs = obj.optInt("totalSegs", 0),
                 segText = obj.optString("segText"),
+                subIndex = obj.optInt("subIndex", 0),
                 atMs = obj.optLong("at", 0L),
                 synthChapterIndex = obj.optInt("synthChapterIndex", -1),
                 synthSegIndex = obj.optInt("synthSegIndex", -1),

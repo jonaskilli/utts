@@ -74,6 +74,11 @@ object ReadCommandFile {
         segIndex: Int,
         singleParagraph: Boolean = false,
         purgeCache: Boolean = false,
+        // 12-09（点卡起读）：本张卡的**笔文本**（UTTS 日志卡正文）。
+        // U阅 据它在分笔旁挂表里定位该笔起点毫秒，播放时 seek 过去——
+        // 点第 2 张卡就从第 2 笔起读，不再从段首念。
+        // 空串 = 段首卡或旧调用方 → U阅 整段从段首读，行为与改动前一致。
+        segText: String = "",
     ): Boolean {
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             Log.w(TAG, "writePlayFrom 参数无效: book=$book ch=$chapterTitle seg=$segIndex")
@@ -91,6 +96,9 @@ object ReadCommandFile {
                 put("segIndex", segIndex)
                 put("singleParagraph", singleParagraph)
                 put("purgeCache", purgeCache)
+                // 12-09：笔文本（空串时不写字段也行，但显式写空串更利于排障——
+                // U阅 日志里能看到「segText=空」就明白是段首起读）
+                put("segText", segText)
                 put("at", System.currentTimeMillis())
             }
             // tmp + rename：消费方可能正在读，避免读到半截 JSON

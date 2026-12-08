@@ -174,6 +174,27 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         const val PARAM_CHAPTER_TITLE = "chapter_title"
 
         /**
+         * 12-09（U阅「点卡起读」）：调用方（U阅）这次合成**最终落盘的缓存文件名**。
+         *
+         * ## 为什么要调用方给
+         *
+         * 缓存文件名是 U阅 侧的算法（引擎|音色|语速|段号|正文 的 MD5，见其
+         * `TtsCacheFileName.sysTts`）。UTTS 不知道这个算法，但需要它当**键**：
+         * 把「本段拆成了哪几笔、每笔从第几毫秒开始」写成旁挂表，存到两端都能读的
+         * 共享目录，U阅 播放时按它 seek。
+         *
+         * 空串 = 旧版 U阅/第三方调用方 → 不写旁挂表，行为与改动前完全一致。
+         */
+        const val PARAM_CACHE_FILE_NAME = "cache_file_name"
+
+        /**
+         * 12-09（点卡起读）：分笔旁挂表目录。
+         * 与日志同根（`Download/chajian/uyue-utts/`），两端都可见、都可写。
+         * 文件名 = `<缓存文件名>.json`（缓存文件名由 U阅 Bundle 带来）。
+         */
+        const val SEGMAP_DIR = "/storage/emulated/0/Download/chajian/uyue-utts/segmap"
+
+        /**
          * 11-15（任务书-U阅批量提交多段）：一次请求带多段并并行合成。
          *
          * 格式：JSON `{"segments":[{"text":"...","paraIndex":12}, ...]}`，
@@ -519,6 +540,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     @Volatile
     internal var currentChapterTitle: String = ""
 
+    // 12-09（U阅「点卡起读」）：本笔请求的**缓存文件名**（U阅 Bundle 带来）。
+    // 合成成功后把「本段拆成哪几笔、每笔从第几毫秒起」写到
+    // `Download/chajian/uyue-utts/segmap/<cache_file_name>.json`，U阅 播放时按它 seek。
+    // 空串 = 旧版 U阅/第三方 → 不写旁挂表，行为与改动前一致。
+    @Volatile
+    internal var currentCacheFileName: String = ""
+
     /**
      * 11-15（任务书-U阅批量提交多段）：本笔请求携带的批量段列表。
      * null = 单段路径（旧调用方/未启用批量），行为与改动前完全一致。
@@ -627,6 +655,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 有值时日志归属一律用它——规则返回值对「章名段」会滞后一章（见 PARAM_CHAPTER_TITLE 注释）。
         currentBookName = request.params.getString(PARAM_BOOK_NAME)?.trim().orEmpty()
         currentChapterTitle = request.params.getString(PARAM_CHAPTER_TITLE)?.trim().orEmpty()
+        // 12-09：缓存文件名（U阅「点卡起读」旁挂表的键）。空串=旧调用方，不写表。
+        currentCacheFileName = request.params.getString(PARAM_CACHE_FILE_NAME)?.trim().orEmpty()
         // 11-15：批量段列表（可空）。解析失败按单段路径处理，绝不因此整笔失败。
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
 
@@ -656,6 +686,15 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
             synthesizerJob = mScope.launch(exceptionHandler) {
                 var isAudioOutputted = false
+                // ===== 12-09（点卡起读）：分笔边界采集 =====
+                // segBytes：本段累计 PCM 字节数（16bit 单声道 ⇒ 2 字节/样本）。
+                // segEnds[i]：第 i 笔的**结束毫秒**（即第 i+1 笔的起点）。
+                // segSampleRate：onSynthesizeStart 报的采样率（回调对象里同步）。
+                // 只在 currentCacheFileName 非空时才落盘旁挂表（旧调用方跳过）。
+                var segBytes = 0
+                var segSampleRate = -1
+                val segEnds = ArrayList<Int>(4)
+                val segTexts = ArrayList<String>(4)
                 try {
                     // 🛠️ 增加 350 秒总保护（>请求超时上限300秒，给朗读规则处理与重试留足余量）
                     // 12-04（X1 修）：awaitReady() 原在保护圈**外**——一旦 init 抢不到
@@ -686,6 +725,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             callback = object :
                                 com.github.jing332.tts.synthesizer.SynthesisCallback {
                                 override fun onSynthesizeStart(sampleRate: Int) {
+                                    segSampleRate = sampleRate
                                     callback.start(
                                         /* sampleRateInHz = */ sampleRate,
                                         /* audioFormat = */ AudioFormat.ENCODING_PCM_16BIT,
@@ -695,7 +735,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
                                 override fun onSynthesizeAvailable(audio: ByteArray) {
                                     isAudioOutputted = true
+                                    segBytes += audio.size
                                     writeToCallBack(callback, audio)
+                                }
+
+                                // 12-09（点卡起读）：一笔到此结束 → 记它的结束字节位，
+                                // 换算毫秒起点，成功收尾时随旁挂表落盘。
+                                override fun onSegmentBoundary(index: Int, text: String) {
+                                    if (segSampleRate <= 0) return  // 还没 onStart，异常序，跳过
+                                    segEnds.add(
+                                        (segBytes * 1000L / (segSampleRate * 2L)).toInt()
+                                    )
+                                    segTexts.add(text)
                                 }
 
                             }
@@ -704,6 +755,43 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 如果插件“跳过”了重试且没给音频，向系统报错
                         if (!isAudioOutputted) {
                             callback.error(TextToSpeech.ERROR_NETWORK_TIMEOUT)
+                        }
+                        // ===== 12-09（点卡起读）：分笔旁挂表落盘 =====
+                        // 只在「调用方给了缓存文件名 && 真的出了音频 && 拆出 ≥2 笔」时写：
+                        // 单笔段的起点就是段首，写了也没信息量；失败/超时不写（无可靠边界）。
+                        // 文件写共享目录 Download/chajian/uyue-utts/segmap/（与日志同根，
+                        // 两端都可见）；写失败静默——辅助功能绝不影响正常合成。
+                        if (currentCacheFileName.isNotBlank() && isAudioOutputted &&
+                            segEnds.size >= 2 && segEnds.size == segTexts.size
+                        ) {
+                            runCatching {
+                                val dir = java.io.File(SEGMAP_DIR)
+                                if (!dir.exists()) dir.mkdirs()
+                                val arr = org.json.JSONArray()
+                                for (i in segEnds.indices) {
+                                    arr.put(
+                                        org.json.JSONObject()
+                                            .put("endMs", segEnds[i])
+                                            .put("text", segTexts[i])
+                                    )
+                                }
+                                val body = org.json.JSONObject()
+                                    .put("cacheFile", currentCacheFileName)
+                                    .put("segCount", segEnds.size)
+                                    .put("segments", arr)
+                                val tmp = java.io.File(dir, "${currentCacheFileName}.json.tmp")
+                                tmp.writeText(body.toString())
+                                val dest = java.io.File(dir, "${currentCacheFileName}.json")
+                                if (!tmp.renameTo(dest)) {
+                                    dest.writeText(body.toString())
+                                    tmp.delete()
+                                }
+                                logger.debug {
+                                    "segmap written: ${currentCacheFileName}.json segments=${segEnds.size}"
+                                }
+                            }.onFailure {
+                                logger.warn(it) { "segmap write failed: ${it.message}" }
+                            }
                         }
                     }?.onFailure {
                         handleSynthesisError(it, callback)
