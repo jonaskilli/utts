@@ -194,6 +194,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          */
         const val SEGMAP_DIR = "/storage/emulated/0/Download/chajian/uyue-utts/segmap"
 
+        /** 12-09（复核建议 ⑪）：表文件数上限／清理后保留数。只为封顶，不参与正确性。 */
+        private const val SEGMAP_MAX_FILES = 4000
+        private const val SEGMAP_KEEP_FILES = 3000
+
         /**
          * 11-15（任务书-U阅批量提交多段）：一次请求带多段并并行合成。
          *
@@ -547,6 +551,24 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     @Volatile
     internal var currentCacheFileName: String = ""
 
+    /** 旁挂表写入计数（只在 pruneSegmap 的触发上用到，不参与业务） */
+    private val segmapWriteCount = java.util.concurrent.atomic.AtomicInteger()
+
+    /**
+     * 12-09（复核建议 ⑪）：分笔旁挂表按 mtime 封顶清理。
+     * 只在 [SEGMAP_MAX_FILES] 之上动手，删最老的到 [SEGMAP_KEEP_FILES]，失败静默。
+     */
+    private fun pruneSegmap(dir: java.io.File) {
+        runCatching {
+            val files = dir.listFiles() ?: return
+            if (files.size <= SEGMAP_MAX_FILES) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - SEGMAP_KEEP_FILES)
+                .forEach { f -> runCatching { f.delete() } }
+            logger.debug { "segmap pruned: kept ${SEGMAP_KEEP_FILES} of ${files.size}" }
+        }
+    }
+
     /**
      * 11-15（任务书-U阅批量提交多段）：本笔请求携带的批量段列表。
      * null = 单段路径（旧调用方/未启用批量），行为与改动前完全一致。
@@ -665,6 +687,15 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
         // 12-09：批量标记同样当场捕获（与 segmapKey 同一个理由：收尾再读会被下一笔改写）。
         val segmapIsBatch = currentBatchSegments != null
+        // 12-09（复核建议 ⑫）：日志归属四件套也**当场捕获**，协程里只用局部值。
+        // 旧写法在合成协程里读 currentParaIndex/currentBookName/… 这些服务级成员，
+        // 下一笔请求进来就把它们改写 ⇒ 这一笔的日志可能被记到下一笔的段号/书章上
+        //（同型缺陷上一轮已在旁挂表键上实测过，这里一并收口）。
+        val reqParaIndex = currentParaIndex
+        val reqParaTotal = currentParaTotal
+        val reqBookName = currentBookName
+        val reqChapterTitle = currentChapterTitle
+        val reqBatchSegments = currentBatchSegments
 
         runBlocking {
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
@@ -717,17 +748,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             // 12-05：书/章随 SystemParams 一路带到 RequestPayload
                             //（与 paraIndex/paraTotal 同源，见 SystemParams 注释）。
                             // 有值时覆盖朗读规则的解析值——规则对「章名段」会沿用上一章。
-                            bookName = currentBookName,
-                            chapterTitle = currentChapterTitle
+                            bookName = reqBookName,
+                            chapterTitle = reqChapterTitle
                         ),
                             forceConfigId = cfgId,
                             // 11-14：段落位置接力（onSynthesizeText 从 Bundle 读的成员变量）。
                             // 本协程处理的就是这一笔请求，读一次快照即可；
                             // 下一笔请求进来时成员变量已被覆盖，互不干扰。
-                            paraIndex = currentParaIndex,
-                            paraTotal = currentParaTotal,
+                            paraIndex = reqParaIndex,
+                            paraTotal = reqParaTotal,
                             // 11-15：批量段列表（null=单段路径，行为不变）
-                            batchSegments = currentBatchSegments,
+                            batchSegments = reqBatchSegments,
                             callback = object :
                                 com.github.jing332.tts.synthesizer.SynthesisCallback {
                                 override fun onSynthesizeStart(sampleRate: Int) {
@@ -804,6 +835,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                                 }
                                 logger.debug {
                                     "segmap written: ${segmapKey}.json segments=${segEnds.size}"
+                                }
+                                // 12-09（复核建议 ⑪）：表**只增不删**（U阅 清缓存只删音频），
+                                // 所以这里顺手封顶：每 64 次写扫一次目录，超过上限就按 mtime
+                                // 删到保留数。目录读取在 /sdcard 上是一次 FUSE 操作，
+                                // 摊到 64 笔上可忽略；删掉的只是最老的段表，重合成会重新生成。
+                                if (segmapWriteCount.incrementAndGet() % 64 == 0) {
+                                    pruneSegmap(dir)
                                 }
                             }.onFailure {
                                 logger.warn(it) { "segmap write failed: ${it.message}" }

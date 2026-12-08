@@ -2201,8 +2201,16 @@ internal fun LogScreen(
             // ⚠️ 已知局限（复核建议 3/5）：同段若出现**重复轮次**的卡（预载卡 + 播放重合成卡
             // 并存），下标会整体错位、点亮邻笔。修法需要命令文件带上笔序（penIndex），
             // 尚未落地——见待办。
-            val litIdxList = if (snap.subIndex >= 0 && snap.subIndex < entryIdxList2.size) {
-                listOf(entryIdxList2[snap.subIndex])
+            // 12-09（复核建议 ⑨）：只认**最后一轮**。同一张卡被再点一次「从这段开始读」，
+            // 同一段的卡会出现两轮（旧轮在前、新轮在后），而 U阅 给的 subIndex 是当前轮的
+            // 笔号 ⇒ 直接 `entryIdxList2[subIndex]` 会点亮**旧轮**那张（正文一样，但跟随滚动
+            // 会跳到旧卡）。penCount = 本段笔数（U阅 从旁挂表取），取 takeLast(penCount)
+            // 就是"最后一轮的那几张卡"，无需猜轮次；没给/超范围时退回全列表（老口径）。
+            val lastRound = if (snap.penCount > 0 && snap.penCount <= entryIdxList2.size) {
+                entryIdxList2.takeLast(snap.penCount)
+            } else entryIdxList2
+            val litIdxList = if (snap.subIndex >= 0 && snap.subIndex < lastRound.size) {
+                listOf(lastRound[snap.subIndex])
             } else entryIdxList2
             // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
             val anchorIdx = litIdxList.firstOrNull()

@@ -62,6 +62,11 @@ object ReadProgressReader {
         //  0 是**真实的首笔**，必须和"没有字段"分开，否则新版 U阅 念第 0 笔时
         //  会整段全亮、到第 2 笔才突然收窄，与「只点亮正在念的那张卡」自相矛盾。
         val subIndex: Int = -1,
+        // 12-09（复核建议 ⑨）：本段**一共几笔**（U阅 从旁挂表取；-1 = 没给/表缺失）。
+        // 同一张卡被再点一次"从这段开始读"，日志里同一段会出现**两轮**卡（旧轮在前），
+        // 只按 `entryIdxList2[subIndex]` 取会点亮**旧轮**那张（正文一样，但不是正在念的）。
+        // 有它就能 `takeLast(penCount)` 只认最后一轮，不必猜轮次。
+        val penCount: Int = -1,
         // 合成前沿（U阅 合成循环每笔提交时刷新；预取跨章时与播放章不同）
         val synthChapterIndex: Int = -1,
         val synthSegIndex: Int = -1,
@@ -182,6 +187,7 @@ object ReadProgressReader {
                 totalSegs = obj.optInt("totalSegs", 0),
                 segText = obj.optString("segText"),
                 subIndex = obj.optInt("subIndex", -1),  // 缺字段=-1（旧版 U阅），与真实首笔 0 区分
+                penCount = obj.optInt("penCount", -1),
                 atMs = obj.optLong("at", 0L),
                 synthChapterIndex = obj.optInt("synthChapterIndex", -1),
                 synthSegIndex = obj.optInt("synthSegIndex", -1),
