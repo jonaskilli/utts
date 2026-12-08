@@ -794,8 +794,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      *   · 设置值是普通段落的口径（默认 20s）；
      *   · 长句按字数自动放宽（1115 段实测 132 字 17 秒 ≈ 129ms/字），
      *     否则正常的长段会被判死、切兜底音色，用户听到的就是「念到一半音色变了」；
-     *   · 30 秒上限保证真挂死也有出口，同时把「单段硬上限」压到 35 秒以内，
-     *     正好落在 U阅 的 40 秒保险丝之内（见 TTSReadAloudService.externalInsuranceMs）。
+     *   · 40 秒上限保证真挂死也有出口，同时把「单段硬上限」压到 45 秒，
+     *     落在 U阅 的 50 秒保险丝之内（见 TTSReadAloudService.externalInsuranceMs）。
+     *     ⚠️ 12-09 复核订正：此处原写 30/35/40，与抬升后的 40/45/50 对不上。
      */
     private fun attemptBudgetMs(textLength: Int): Long =
         maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 150L)

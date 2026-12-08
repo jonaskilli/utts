@@ -809,12 +809,12 @@ object SpeakerLoudnessManager {
         val info = MediaCodec.BufferInfo()
         var inputEnded = false
         var outputEnded = false
-        var fullSumSquares = 0.0
-        var activeSumSquares = 0.0
-        var peak = 0f
-        var samples = 0
-        var activeSamples = 0
-        while (!outputEnded && samples < MAX_ANALYSIS_SAMPLES) {
+        // 12-09 复核修：先**攒整段 PCM**再分析，与 analyzePcmAndRecord 走同一条
+        // readPcm16 路径（全局 90 分位门限、全局能量）。旧实现按输出块分别算门限，
+        // 同一段音频两条路径读数不同，正是 12-08「相对门限」要消掉的偏差。
+        // 上限沿用 MAX_ANALYSIS_SAMPLES（16000Hz 约 60 秒），不再另设口径。
+        val pcmAccum = java.io.ByteArrayOutputStream(MAX_ANALYSIS_SAMPLES * 2)
+        while (!outputEnded && pcmAccum.size() < MAX_ANALYSIS_SAMPLES * 2) {
             if (!inputEnded) {
                 val inputIndex = codec.dequeueInputBuffer(10_000)
                 if (inputIndex >= 0) {
@@ -838,30 +838,39 @@ object SpeakerLoudnessManager {
                     if (buffer != null && info.size > 0) {
                         buffer.position(info.offset)
                         buffer.limit(info.offset + info.size)
-                        val result = readPcm16(buffer, MAX_ANALYSIS_SAMPLES - samples)
-                        fullSumSquares += result.fullSumSquares
-                        activeSumSquares += result.activeSumSquares
-                        peak = max(peak, result.peak)
-                        samples += result.samples
-                        activeSamples += result.activeSamples
+                        // ===== 12-09 复核修：与 PCM 直读路径统一口径 =====
+                        // 旧实现把 readPcm16 用在**每个 MediaCodec 输出块**上：帧 RMS 的
+                        // 90 分位基准与门限都按块重算 ⇒ 同一段音频「文件解码 vs PCM 直读」
+                        // 读出两个数，正是 12-08「相对门限」要消掉的那类偏差。
+                        // 现在只**累积字节**，循环结束后整段一次性走 readPcm16，
+                        // 与 analyzePcmAndRecord 走完全相同的代码路径（全局分位、全局能量）。
+                        val chunk = ByteArray(info.size)
+                        buffer.get(chunk)
+                        pcmAccum.write(chunk)
                     }
                     outputEnded = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     codec.releaseOutputBuffer(outputIndex, false)
                 }
             }
         }
-        if (samples <= 0) return null
-        val usableActiveSamples = activeSamples.takeIf { it >= MIN_ANALYSIS_SAMPLES / 6 } ?: 0
-        val fullRms = sqrt(fullSumSquares / samples).toFloat()
+        // 累积完成：整段一次性交给 readPcm16（与 PCM 直读同一入口、同一口径）
+        val pcm = pcmAccum.toByteArray()
+        if (pcm.isEmpty()) return null
+        val result = readPcm16(java.nio.ByteBuffer.wrap(pcm), MAX_ANALYSIS_SAMPLES)
+        if (result.samples <= 0) return null
+        val usableActiveSamples =
+            result.activeSamples.takeIf { it >= MIN_ANALYSIS_SAMPLES / 6 } ?: 0
+        val fullRms = sqrt(result.fullSumSquares / result.samples).toFloat()
         val activeRms = if (usableActiveSamples > 0) {
-            sqrt(activeSumSquares / usableActiveSamples).toFloat()
+            sqrt(result.activeSumSquares / usableActiveSamples).toFloat()
         } else fullRms
         return AudioAnalysis(
             activeRms = activeRms,
             fullRms = fullRms,
-            peak = peak,
-            voicedRatio = (activeSamples.toFloat() / samples.toFloat()).coerceIn(0f, 1f),
-            samples = samples
+            peak = result.peak,
+            voicedRatio = (result.activeSamples.toFloat() / result.samples.toFloat())
+                .coerceIn(0f, 1f),
+            samples = result.samples
         )
     }
 
@@ -877,7 +886,8 @@ object SpeakerLoudnessManager {
      * 帧长 20ms，与语速采样器（SpeedSamplingAudioProcessor）保持同一粒度。
      */
     private fun readPcm16(buffer: ByteBuffer, maxSamples: Int): PcmStats {
-        val start = buffer.position()
+        // ⚠️ 12-09 复核删：原有一行 `val start = buffer.position()` 从没被用过
+        // （分析完也不需要回退 position——调用方要么用整个 buffer，要么用完即弃）。
         // —— 第一遍：收集帧 RMS（用于确定相对门限）——
         val frameRms = ArrayList<Float>(256)
         val frameSqSums = ArrayList<Double>(256)
