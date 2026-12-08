@@ -478,6 +478,34 @@ object SpeakerSpeedManager {
      *
      * 算出目标增益后按 [FLATTEN_STRENGTH] 缩回一半（12-07 深夜，用户听感定案）。
      */
+    /**
+     * 是否豁免自动拉平（保留原速）。
+     *
+     * ## 为什么需要（12-08 真机实测）
+     *
+     * 判据用的是**纯语速**（chars ÷ (voiced − 标点数×系数)），即已经把气口扣掉了。
+     * 对气口短的音色，纯语速 ≈ 跨度语速，判得准（本悦读 班主 246ms/标点、
+     * 夏舒 243ms/标点、千问 若初 144ms/标点，纯语速 4.45~6.65 与实听一致）。
+     * 但气口长的音色，纯语速会**系统性虚高**：
+     *
+     * - 云希OHD（`zh-CN-Yunxi:DragonHDOmniLatestNeural`）：27 段实测每标点真静音 **506ms**、
+     *   句内静音占 25%，扣完停顿的纯语速 6.76 字/秒 ⇒ 被判「偏快」压到 **0.899 倍**，
+     *   而跨度语速只有 4.57、压完只剩 4.11 字/秒（舒适中心 5.0）⇒ 用户实听「有点慢」。
+     * - 晓晓OHD 同族：每标点 528ms、句内静音 20%。
+     *
+     * 也就是说：气口长 ≠ 嘴快。这类音色一律**不拉平、按原始语速播**，
+     * 让插件自己的气口节奏显出来，比被程序压慢更接近用户听感。
+     *
+     * ## 判据来源
+     *
+     * 2026-12-08 的 wav 实测（`/sdcard/DSH Go/音频样本`，650 段精确归属），
+     * 全库 22 个音色的「每标点真静音」中位 273ms，微软 OHD 家族 500ms 级属离群。
+     * 以后若再遇到同类离群音色，加到这里即可（**不要**为此改全局判据口径：
+     * 改口径等于全库重算，且讯飞流式音频的分块静音会把跨度语速压得更低）。
+     */
+    private fun flattenExempt(key: String): Boolean =
+        key.contains("DragonHDOmni") || key.contains("DragonHDFlash")
+
     private fun deadBandGain(rateCps: Float): Float {
         if (rateCps <= 0f) return 1f
         val center = targetCharsPerSec()
@@ -507,6 +535,9 @@ object SpeakerSpeedManager {
      *    例外插件（讯飞内极差 2.5、音恋 2.5）自动不满足极差条件，退回逐人。
      * 2. **逐人基准**：不满足插件基准条件时，按该发音人自己的样本中位数（原 v3 行为）。
      *
+     * **豁免层（12-08）**：气口过长导致纯语速虚高的音色（微软 OHD/HD 家族）直接不拉平、
+     * 保留原速，见 [flattenExempt]。判据是「每标点真静音」，不是插件名。
+     *
      * 未学过且拿不到插件基准（冷启动）时，退回同插件均值先验 → 用户总调节。
      */
     fun speedFor(config: TtsConfiguration?): SpeedInfo {
@@ -516,6 +547,10 @@ object SpeakerSpeedManager {
         val key = speakerKey(config)
         val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
+        // 气口过长、纯语速虚高的音色：不拉平，保留原始语速（见 [flattenExempt]）。
+        if (flattenExempt(key)) {
+            return SpeedInfo(key, user, stat != null)
+        }
         val pluginCps = coherentPluginCps(key)
         val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }
         if (effectiveCps == null || effectiveCps <= 0f) {
