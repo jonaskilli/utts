@@ -1672,6 +1672,7 @@ internal class LogGroups(
                                 Item.Group(
                                     g.head, g.members, g.absorbError, g.retryCount,
                                     g.pending, dupCountOf[idx], isPreload = g.isPreload,
+                                    standby = g.standby,
                                 )
                             )
                         } else kept.add(item)
@@ -1709,6 +1710,7 @@ internal class LogGroups(
                     raw[ri] = Item.Group(
                         g.head, g.members, g.absorbError, g.retryCount,
                         pending = true, dupCount = g.dupCount, isPreload = g.isPreload,
+                        standby = g.standby,
                     )
                 }
             }
