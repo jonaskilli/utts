@@ -222,6 +222,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     private suspend fun requestInternal(
         request: RequestPayload,
         playCallback: suspend (ITtsRequester.ISyncPlayCallback) -> Unit,
+        // 12-09：段级 deadline 必须显式传进来——它是上一层的形参，本函数看不到。
+        // （CI 实锤：第一版漏了这一行，229:58 Unresolved reference 'segmentDeadlineMs'。）
+        segmentDeadlineMs: Long = 0,
     ): InputStream? {
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
@@ -447,7 +450,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 请求段耗时单独计量：ByteArray型插件(豆包/千问)的下载发生在 requestInternal 内部，
         // 流式插件的下载发生在后续读流阶段，两段相加才是完整的真实耗时(获取成功日志)
         val reqStart = SystemClock.elapsedRealtime()
-        val stream = prefetchedStream ?: requestInternal(request, playCallback = {
+        // ⚠️ 具名传参：segmentDeadlineMs 在形参表里排在 playCallback 之后，
+        // 按位置传会把它塞进 suspend lambda 的位置（类型不符）。
+        val stream = prefetchedStream ?: requestInternal(
+            request, segmentDeadlineMs = segmentDeadlineMs, playCallback = {
                 logger.debug { "send direct play callback..." }
                 sink.send(ChannelPayload.DirectPlayCallback(request, it))
             })
