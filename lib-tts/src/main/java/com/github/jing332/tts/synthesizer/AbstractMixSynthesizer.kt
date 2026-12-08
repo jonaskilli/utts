@@ -58,10 +58,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          *
          * ===== 12-09 复核修（用户红线「绝不跳句」）=====
          * 12-08 曾把这个值压在 30 秒，理由是「单段硬上限=该值+5s=35s 落在 U阅 40s 保险丝内」。
-         * 但 230857ad 的「按字数放大」在 150ms/字 的公式下 **180 字就触顶**，
+         * 但 230857ad 的「按字数放大」在 150ms/字 的公式下 **180 字就触顶**（现已 250ms/字），
          * 240 字段（≈30s 合成 + 排队）照样被判死跳句——放大等于没放大。
          *
-         * 现在抬到 40 秒：单段硬上限 45s，U阅 保险丝同步抬到 50s（4ebc7e8e 的 40s → 50s），
+         * 现在抬到 40 秒：单段硬上限 60s，U阅 保险丝同步抬到 65s（4ebc7e8e 的 40s → 50s），
          * 顺序恒为「UTTS 先到点、U阅 后兜底」，两边不会互相判死。
          * 代价是极端卡死要多等 10 秒才出空音频——比跳句可接受。
          */
@@ -70,9 +70,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         /**
          * 12-09：**整段**预算的封顶（毫秒）。
          *
-         * 必须 < U阅 的保险丝（EXTERNAL_TTS_INSURANCE_MS = 50s）至少 5 秒，
+         * 必须 < U阅 的保险丝（EXTERNAL_TTS_INSURANCE_MS = 65s）至少 5 秒，
          * 否则「U阅 判死跳过」会先于「UTTS 自己回占位音频」发生，用户听到跳句。
-         * 45 + 5 = 50，正好卡住。改这里必须同步改 U阅 那一条。
+         * 60 + 5 = 65，正好卡住。改这里必须同步改 U阅 那一条。
          */
         const val SEGMENT_BUDGET_CEIL_MS: Long = 60_000L
 
@@ -80,8 +80,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 12-09：取流成功后，**解码阶段的最低可用时长**（毫秒）。
          *
          * 取流已经把音频下载下来（流量已花），这时只剩几百毫秒给解码是最亏的：
-         * 要么白花流量，要么这段静音。给 3 秒兜底；最坏越界 段 60 + 3 = 63s，
-         * 仍在 U阅 保险丝 65s 之内，不变式不破。
+         * 要么白花流量，要么这段静音。给它一个 3 秒的最低值。
+         *
+         * ⚠️ 12-09 复核订正：本下限**不会把段预算顶出去**——每笔外面还有一层
+         * `withTimeoutOrNull(penBudgetMs(...))`（并发/串行两条路径都有），
+         * 内层拿到的实际是 min(本下限, 外层剩余)。所以真正的越界来源不是这 3 秒，
+         * 而是外层 penBudgetMs 自己的 `coerceAtLeast(1_000L)`：段 deadline 用尽后
+         * **每一笔**仍能各拿 1 秒 ⇒ 最坏 ≈ 段 60s + 笔数×1s。
+         * 2~3 笔（朗读规则的实际拆法）＝ 61~62s，仍在保险丝 65s 内；
+         * 笔数若到 7 左右才会顶到 65s——那时真正的修法是「deadline 已过的笔直接给
+         * 空音频、不再给 1 秒下限」，属独立议题，别在本值上找补。
          */
         const val DECODE_FLOOR_MS: Long = 3_000L
 
@@ -238,10 +246,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 12-09：记下真实用时与本次预算，供服务层把「超时：20秒」印成实际值
         //（原来只能印设置值，读起来像"等了 20 秒"，与事实不符）。
         val fetchStartMs = SystemClock.elapsedRealtime()
+        // 12-09 复核修：预算只算一次并留用——日志要填**实际传给 withTimeout 的那个值**，
+        // 不能填公式预算（段 deadline 将尽时两者差得远，日志会自相矛盾）。
+        val fetchBudgetMs = penBudgetMs(request.text.length, segmentDeadlineMs)
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
             // 12-09：改取 min(笔公式预算, 段剩余)，与解码段共用同一个 penBudgetMs
-            withTimeout(penBudgetMs(request.text.length, segmentDeadlineMs)) {
+            withTimeout(fetchBudgetMs) {
                 ttsRequester.request(request.params, request.config)
             }
         } catch (e: TimeoutCancellationException) {
@@ -249,7 +260,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 ErrorEvent.RequestTimeout(
                     request,
                     elapsedMs = SystemClock.elapsedRealtime() - fetchStartMs,
-                    budgetMs = attemptBudgetMs(request.text.length),
+                    budgetMs = fetchBudgetMs,
                 ),
                 request,
             )
@@ -330,7 +341,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         segmentKey: Int = -1,
         // 12-09：段级绝对 deadline（SystemClock.elapsedRealtime 基准）。
         // 笔与笔、以及本笔的重试/兜底**共享**它（递归原样透传）——
-        // 这样「一段最长 45s」才恒成立，U阅 50s 的保险丝永远在它之外。
+        // 这样「一段最长 60s」才恒成立，U阅 65s 的保险丝永远在它之外。
         // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
         segmentDeadlineMs: Long = 0,
     ) {
@@ -436,7 +447,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 11-16：重试递归同样透传闸门与段号
                     eventGate = eventGate, segmentKey = segmentKey,
                     // 12-09：重试**共享**段预算——否则每次重试都重置计时，
-                    // 「一段最长 45s」又变成「每笔每次重试各 45s」，U阅 照样先判死
+                    // 「一段最长 60s」又变成「每笔每次重试各 50s」，U阅 照样先判死
                     segmentDeadlineMs = segmentDeadlineMs,
                 )
             }
@@ -541,8 +552,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 12-09（用户令「得适当放宽」）：解码阶段的下限抬到 3 秒。
         // 原 1 秒下限会让「取流已经成功、音频已下载」的笔在 1 秒内被砍死
         //（真机 04:48:38：获取成功 142.6 KB 后 1.001 秒判超时，整段落成空音频）。
-        // 最坏越界 = 段上限 60s + 3s = 63s，仍 < U阅 保险丝 65s，不变式成立。
+        // ⚠️ 实际生效值还要被外层 penBudgetMs 的剩余量夹住（见 DECODE_FLOOR_MS 注释），
+        // 这里不额外抬高段预算，不变式（段 60 / 保险丝 65）不变。
         val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(DECODE_FLOOR_MS)
+        val decodeStartMs = SystemClock.elapsedRealtime()
         val processResult = try {
             withTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
@@ -558,10 +571,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             event(
                 ErrorEvent.RequestTimeout(
                     request,
-                    // 整笔尝试的真实用时（取流 + 解码），预算取笔公式预算——
-                    // 排障要看「这次到底等了多久」，不是设置里写了多少
-                    elapsedMs = SystemClock.elapsedRealtime() - reqStart,
-                    budgetMs = attemptBudgetMs(request.text.length),
+                    // 12-09 复核修：与取流那条同口径——用时与预算都只算**解码这一段**，
+                    // 且预算填实际传给 withTimeout 的 attemptLeftMs。
+                    // 旧版这里用时算整笔、预算算公式，两个数对不上：
+                    // 段 deadline 将尽时会印出「用时 15.1s（预算 20s）」而实际只给了 1s。
+                    elapsedMs = SystemClock.elapsedRealtime() - decodeStartMs,
+                    budgetMs = attemptLeftMs,
                 ),
                 request,
             )
@@ -601,7 +616,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         logger.info { "produceSegments: concurrency=$concurrency, segments=${list.size}" }
         // ===== 12-09：整段一个 deadline（笔与笔共享，见 segmentBudgetMs 注释）=====
         // 字数取**整段总字数**：这样「笔数越多、上限越高」的旧结构问题被抹平，
-        // 无论拆成几笔，UTTS 最长 45s 必回，恒在 U阅 50s 保险丝之内。
+        // 无论拆成几笔，UTTS 最长 60s 必回（解码另有 3s 下限，最坏 63s），恒在 U阅 65s 保险丝之内。
         val segmentDeadlineMs =
             SystemClock.elapsedRealtime() + segmentBudgetMs(list.sumOf { it.text.length })
         logger.info {
@@ -896,14 +911,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * **单次尝试最多能等到设置值的两倍**（设置写 10s，实际 20s），设置与行为对不上。
      * 现在一次尝试只认一个 deadline：取流与解码**共享**这份预算，谁先超谁触发重试。
      *
-     * 取值 = max(设置值, 3s + 150ms/字)，上限 **40 秒**（12-09 复核抬升，理由见
+     * 取值 = max(设置值, 3s + 250ms/字)，上限 **50 秒**（12-09 复核抬升，理由见
      * ATTEMPT_BUDGET_CEIL_MS 的注释：30 秒封顶会让 180 字以上的长段照旧跳句）：
      *   · 设置值是普通段落的口径（默认 20s）；
      *   · 长句按字数自动放宽（1115 段实测 132 字 17 秒 ≈ 129ms/字），
      *     否则正常的长段会被判死、切兜底音色，用户听到的就是「念到一半音色变了」；
-     *   · 40 秒上限保证真挂死也有出口，同时把「单段硬上限」压到 45 秒，
-     *     落在 U阅 的 50 秒保险丝之内（见 TTSReadAloudService.externalInsuranceMs）。
-     *     ⚠️ 12-09 复核订正：此处原写 30/35/40，与抬升后的 40/45/50 对不上。
+     *   · 50 秒上限保证真挂死也有出口，同时把「单段硬上限」压到 60 秒，
+     *     落在 U阅 的 65 秒保险丝之内（见 TTSReadAloudService.externalInsuranceMs）。
+     *     ⚠️ 12-09 复核订正：此处原写 30/35/40；现口径 单次 50 / 整段 60 / 保险丝 65。
      */
     private fun attemptBudgetMs(textLength: Int): Long =
         maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 250L)
@@ -914,14 +929,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      *
      * ## 为什么必须按段而不是按笔
      * 一段会被朗读规则拆成 2~3 笔，笔是**串行**合成的（播放并发=1 时）。
-     * 旧口径每笔各拿 attemptBudgetMs+5s=45s，于是最坏 2 笔 = 90s、3 笔 = 135s，
+     * 旧口径每笔各拿 attemptBudgetMs+5s=50s，于是最坏 2 笔 = 90s、3 笔 = 135s，
      * 而 U阅 的保险丝只有 50s ⇒ **U阅 必然先判死并整段跳过**（用户听到跳句）。
      * 这是结构性的：笔数越多，UTTS 的最坏耗时越高，U阅 的天花板却不动。
      *
      * ## 新口径
-     * 公式不变（max(设置值, 3s + 150ms/字)），但字数取**整段总字数**、封顶抬到 45s，
+     * 公式不变（max(设置值, 3s + 250ms/字)），但字数取**整段总字数**、封顶抬到 60s，
      * 一个段只发一个 deadline，笔与笔共享它（见 penBudgetMs）。
-     * 于是「整段最长 45s」恒定成立，U阅 50s 的保险丝永远在它之外。
+     * 于是「整段最长 60s」恒定成立，U阅 65s 的保险丝永远在它之外。
      *
      * 代价：3 笔都很慢时，后面的笔会落成空音频占位（这段变静音），
      * 而不是像旧口径那样整段被 U阅 跳过。静音优于跳句——已经出过音频的笔照常播，
@@ -939,7 +954,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      *   <=0 表示调用方没给段上下文（旧调用方/单笔场景）→ 退回旧的按笔口径。
      *
      * 为什么还要 min 一次：段内第一笔若正常只花 1 秒，剩下的笔就不该被迫挤在
-     * 「整段 45s」里互相饿死——min 让每笔仍享有自己的公式预算，
+     * 「整段 60s」里互相饿死——min 让每笔仍享有自己的公式预算，
      * 段 deadline 只作**总闸**，只有累计超时才把后面的笔砍成占位音频。
      */
     private fun penBudgetMs(penTextLength: Int, segmentDeadlineMs: Long): Long {

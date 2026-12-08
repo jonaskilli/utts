@@ -507,11 +507,11 @@ internal fun ColumnScope.SysttsSettingsScreen(
     var requestTimeout by remember { SystemTtsConfig.requestTimeout }
     // ===== 12-09 复核修（滑块与真实生效值打对台）=====
     // 原滑块 1..300 秒，但实际生效值是
-    //   max(本值, 3s + 150ms/字) 且**封顶 40 秒**（AbstractMixSynthesizer.ATTEMPT_BUDGET_CEIL_MS，
+    //   max(本值, 3s + 250ms/字) 且**封顶 50 秒**（AbstractMixSynthesizer.ATTEMPT_BUDGET_CEIL_MS，
     //   12-09 由 30s 抬到 40s）。老配置里存着 60s/120s 的，滑块显示 60、行为 40，
     //   用户会以为「调大了没生效」。
     // 修法：滑块上限收到与代码同一个常量，读出来的旧值也按同一个上限收敛显示，
-    //   并且副标题里直接写明「长句会自动放宽、封顶 40 秒」。
+    //   并且副标题里直接写明「长句会自动放宽、单次封顶 50 秒、同段合计封顶 60 秒」。
     val timeoutCeilSec = (AbstractMixSynthesizer.ATTEMPT_BUDGET_CEIL_MS / 1000).toInt()
     if (requestTimeout / 1000 > timeoutCeilSec) {
         // 旧配置超上限：落一次收敛，避免「显示 60s、实际 40s」长期漂移

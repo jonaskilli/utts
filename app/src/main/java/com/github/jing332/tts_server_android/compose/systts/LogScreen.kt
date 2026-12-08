@@ -1032,7 +1032,7 @@ internal class LogGroups(
              *      否则「隔一阵重读同一段」会被并成一次（用户明确要求那种情况分成两张）；
              *   ② 同一个 reqId（UTTS 的多次尝试沿用同一 reqId），
              *      或旧格式行没有 reqId 时退化为「同书+同章+同段号」；
-             *   ③ 相隔不超过 120 秒（单段硬上限 ≤35 秒，留足余量；跨分钟视为重读）。
+             *   ③ 相隔不超过 120 秒（单段硬上限 ≤60 秒，留足余量；跨分钟视为重读）。
              *
              * 续卡的收尾：把已收的那张组从 raw 摘掉、状态回填到「正在开卡」的变量上，
              * 后续成员行照旧追加，最后仍由 closeCard 统一收口 —— 于是三次尝试落成一张卡。
@@ -1098,7 +1098,10 @@ internal class LogGroups(
                 if (head >= 0 && !canceledGroup) {
                     // 12-01：身份随组带走（head 行自带 isPreload，落盘时由 MDC 写入）
                     val headIsPreload = list.getOrNull(head)?.isPreload == true
-                    // 12-08（兜底标记的第二道保险）：并发下「使用兜底发音人」那条过程行
+                    // 12-08 的「兜底标记第二道保险」已作废：12-09 复核把那道
+                    // 「前后两卡 configId 不同 ⇒ 本卡是兜底」的推断整段删除——它正是
+                    // 「明明第一次就成功却标兜底」的来源。兜底身份一律由过程行给出。
+                    // 历史说明：并发下「使用兜底发音人」那条过程行
                     // 可能晚于兜底请求行落盘，于是 openCard/过程行两条路都判不出来，
                     // 这张兜底卡就丢了琥珀「兜底」丸。收卡时再补一次判定：
                     // 本组之前已有一张**同 reqId（旧日志退化为同书章段号）**的卡，
@@ -1187,7 +1190,9 @@ internal class LogGroups(
                 //（last.standby 由 attachProcessRow 置位）——这才是「专门指定的兜底发音人」。
                 val startsAsStandby = run {
                     val last = raw.lastOrNull() as? Item.Group ?: return@run false
-                    if (!failedHeads.contains(last.head)) return@run false
+                    // 12-09 复核修：兜底**不一定伴随失败**——`toggleTry` 设得低时第 1 次
+                    // 失败就切，上一张卡不是失败组。原来先卡 failedHeads 再判 last.standby，
+                    // 那种场景新开的兜底卡永远拿不到琥珀丸（与本函数上方迁卡注释矛盾）。
                     if (!last.standby) return@run false
                     val h = list.getOrNull(last.head) ?: return@run false
                     val e = list[requestIdx]
@@ -1233,6 +1238,14 @@ internal class LogGroups(
                     if (!failedHeads.contains(g.head) && g.absorbError < 0) continue
                     val h = list.getOrNull(g.head) ?: continue
                     if (h.reqId != e.reqId) continue
+                    // 12-09 复核修：一次请求可被规则拆 2~3 笔（旁白/对话共享同一 reqId），
+                    // 只比 reqId 会把「对话笔的成功行」挂进「旁白笔的失败卡」。
+                    // 成功子行本身不含正文，没法像 reopenSameSegmentCard 那样比 boldBodyOf，
+                    // 所以再要求**段号全等**；任一侧缺段号就宁可不挂（落回裸行，也不错挂）。
+                    if (e.paraIndex >= 0 && h.paraIndex >= 0 && h.paraIndex != e.paraIndex) continue
+                    if (h.bookName.isNotBlank() && e.bookName.isNotBlank() &&
+                        (h.bookName != e.bookName || h.chapterTitle != e.chapterTitle)
+                    ) continue
                     if (!withinSeconds(h.time, e.time, 600)) continue
                     raw[k] = Item.Group(
                         g.head, g.members + idx, g.absorbError, g.retryCount,
@@ -1286,6 +1299,9 @@ internal class LogGroups(
                         if ((sameReq2 || sameSeg2) && withinSeconds(h.time, e.time, 120)) {
                             raw[k] = Item.Group(
                                 g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
+                                // 12-09 复核修：位置参数只到 pending，dupCount 会被丢回默认 1
+                                //（本文件 :1423、:1856 两处都批注过这个坑，这是第三次）
+                                dupCount = g.dupCount,
                                 isPreload = g.isPreload, standby = g.standby || isStandby,
                             )
                             return true
@@ -1305,6 +1321,7 @@ internal class LogGroups(
                     if (!withinSeconds(h.time, e.time, 120)) continue
                     raw[k] = Item.Group(
                         g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
+                        dupCount = g.dupCount,
                         isPreload = g.isPreload, standby = g.standby || isStandby,
                     )
                     return true
@@ -1592,8 +1609,11 @@ internal class LogGroups(
                         // 12-09：**备用与兜底是两回事**，两路过程行都要并进当前卡。
                         // 以前只认「使用兜底发音人」，用户显式勾了「作为备用引擎」的那一路
                         //（服务层落的是「使用备用发音人：…」）就漏了，单独成行。
+                        // 12-09 复核修：还有第三种文案——fromTag/toTag 全空时服务层落
+                        // 「使用备用TTS：…」（strings.xml use_standby_tts），原来没列进来
+                        // ⇒ 被下面 openCard 单独成一张卡，正是本轮要修的那个 bug。
                         it.startsWith("使用兜底发音人") || it.startsWith("使用备用发音人") ||
-                            it.contains("空音频占位")
+                            it.startsWith("使用备用TTS") || it.contains("空音频占位")
                     } && attachProcessRow(i) -> Unit
                     (e.configId != 0L) -> openCard(i)
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
@@ -3195,7 +3215,9 @@ internal fun LogScreen(
                             // 与 railColor 同法，在这里先取值。
                             val chapterMarkColor = MaterialTheme.colorScheme
                                 .onSurfaceVariant.copy(alpha = 0.35f)
-                            // 组头时间（11-14 用户改口「有耗时了，结束时间就不用要了」）：
+                            // 组头时间（12-09 复核修 KDoc：下方这段是**旧**口径，已作废——
+                            // 现在失败/合并卡也不再画区间，全站一律单点，见 :3208 调用处）。
+                            // 历史（11-14 用户改口「有耗时了，结束时间就不用要了」）：
                             // 成功组=只显开始时刻（耗时尾串已表达时长，结束时刻冗余，
                             //   省出 ~100dp 给「正在朗读」丸与段号丸，链多数不再折行）；
                             // 失败/合并组=保留 起始→结束（失败链可能拖几十秒，
@@ -4360,12 +4382,9 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
     }
     // 成功系列才带「耗时，大小」；失败卡/吸收条不放数字（10-12 用户令）
     val tail = if (absorbed == null) tailTextOfRow(success ?: head) else null
-    val timeText = groupTimeText(
-        head,
-        success ?: absorbed,
-        keepRange = item.head in g.failedHeads ||
-            (success == null && absorbed == null && head.level == LogLevel.ERROR),
-    )
+    // 12-09 复核修：卡上已改成「只留请求音频起始时间」，复制这里忘了跟——
+    // 同一张卡出现「卡上单点、复制出去是区间」两种口径。统一为单点。
+    val timeText = groupTimeText(head, null, keepRange = false)
     // 失败清单：absorbError + 成员区 ERROR，按条目下标（=日志先后）排序
     val failIdxList = buildList {
         if (item.absorbError >= 0) add(item.absorbError)
