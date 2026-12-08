@@ -3031,10 +3031,11 @@ internal fun LogScreen(
                                     else -> pillOf(head, item.head, currentGroups.failedHeads)
                                 }
                             }
-                            // 丸不带 ×N（10-12 用户令整体撤除，理由见 pillOf 上方注释）。
-                            // 旧的 failCount/pillShown 后缀拼装一并删掉——同一信息在
-                            // 「失败 ×2 / 重试×2 / 失败×3」三枚丸里重复出现，用户读成乱的
-                            val pillShown = pill
+                            // ===== 12-09：pillShown 退回「只表示成功」=====
+                            // 失败丸改由 failPill 统一承担（一枚、带次数），
+                            // 若这里再画一次「失败」就成了两枚红丸——正是用户点名要消掉的样子。
+                            // 所以 pill 现在只可能作为**成功结果丸**出场（含预热卡的「预」）。
+                            val pillShown = pill?.takeIf { it.kind == LogPillKind.OK }
                             // 老版式失败条无丸后灰字（错误全文在正文区），成功尾段照旧
                             val tailText = remember(item.head, successMember, absorbed) {
                                 if (absorbed != null) null else tailTextOfRow(successMember ?: head)
@@ -3209,8 +3210,34 @@ internal fun LogScreen(
                                         // ③「失败×N」第三枚累计丸整撤（它就是用户点名那个乘几）。
                                         // 元素次序维持「时间 → 胶囊 → 尾串」（10-12 用户令「其他不变」）：
                                         // 曾把成功字提到时间前，用户明确否掉，别再动。
-                                        val retryPill = if (item.retryCount > 0)
-                                            LogPill(LogPillKind.RETRY, "重试") else null
+                                        // ===== 12-09（用户三次定稿）：丸是「顶替」，不是「并排堆叠」 =====
+                                        //
+                                        // 用户原话（按先后）：
+                                        //   ①「请求中他出来一个结果，他就把这个请求中给顶替了，不管这个结果是成功还是失败」
+                                        //   ②「那你重试第一次的时候，他的结果不管是成功和失败，也应该把这个重试这个丸给顶替了」
+                                        //   ③「应该是失败×2 ×3，用一个失败丸就可以表示几次重试失败，后面数字改改就行」
+                                        //
+                                        // 于是丸分成两档，且**只在各自时态出现**：
+                                        //   · 在途过程丸：请求中 / 重试（灰）——出结果即被顶替，结束的卡上不出现；
+                                        //   · 结果丸：失败（红，次数进文案）/ 成功（主色）。
+                                        // 例外只有兜底：它是「音色换掉了、换不回来」的最终来路，
+                                        // 不参与顶替，常驻卡头（琥珀，12-08 用户实报要求别跟重试的灰混）。
+                                        //
+                                        // 失败计数：每次重试行都意味着前一次失败（见 SystemTtsService 的
+                                        // 「开始第 N 次重试」），所以
+                                        //   失败次数 = 重试行数 + (本卡是否以失败定格 ? 1 : 0)
+                                        // 成功定格的卡：retryCount 次失败 + 最后成功 ⇒「失败 ×N」「成功」两枚；
+                                        // 失败定格的卡：只一枚「失败 ×N」，N 把最后一次也算进去。
+                                        val endedOk = successMember != null
+                                        val endedFail = !endedOk &&
+                                            (absorbed != null || item.head in currentGroups.failedHeads)
+                                        val failCount = item.retryCount + if (endedFail) 1 else 0
+                                        // 「失败 ×1」不写乘号（一次失败就是「失败」，写 ×1 反而像强调次数）
+                                        val failPill = if (failCount >= 1)
+                                            LogPill(
+                                                LogPillKind.FAIL,
+                                                if (failCount >= 2) "失败 ×$failCount" else "失败",
+                                            ) else null
                                         // 12-08：兜底丸与重试丸并排（两枚都表示「这一卡的来路」）。
                                         // 12-08 二改（用户实报「兜底丸跟重试一样是灰的、重试过还不显示」）：
                                         //   ① 用 logPillKind.STANDBY（琥珀），不再借 RETRY 的灰——它是
@@ -3222,22 +3249,27 @@ internal fun LogScreen(
                                             LogPill(LogPillKind.STANDBY, "兜底") else null
                                         // 11-15 用户定稿：没有结局的卡如实显示「请求中」
                                         // （中性灰，不借用成功绿、也不借用失败红）。
-                                        // 有结局的卡不会同时挂它——pending 只在无结果时置位。
+                                        // 12-09 定稿：它是**在途过程丸**——一旦有结果就被结果丸顶替，
+                                        // 所以只在 pending 时出现；已经在重试的卡显示「重试」而不是
+                                        // 同时挂两枚（用户：「重试跟请求中是一个状态」）。
                                         val pendingPill = if (item.pending)
-                                            LogPill(LogPillKind.PENDING, "请求中") else null
-                                        // ===== 12-09（用户令「顺序不对，先重试再成功」）=====
-                                        // 丸的排列改成**事件发生的先后**：过程丸（重试/兜底）在前，
-                                        // 结果丸（成功/失败）在后 ⇒ 「重试 成功」「重试 失败」「兜底 失败」。
-                                        // 旧版是「成功 重试」——先念结果再说过程，读起来像
-                                        // 「成功了，然后又重试了一次」，与真实时序相反。
-                                        retryPill?.let {
-                                            Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
-                                        }
-                                        // 12-08：兜底丸（换过备用音色的卡都标，与重试丸可并存）
+                                            LogPill(
+                                                if (item.retryCount > 0) LogPillKind.RETRY
+                                                else LogPillKind.PENDING,
+                                                if (item.retryCount > 0) "重试" else "请求中",
+                                            ) else null
+                                        // ===== 12-09 改：丸按「谁顶替谁」排，不再按事件先后堆 =====
+                                        // 兜底（常驻最前：它是这张卡的来路）→ 失败×N（已过去的失败）
+                                        // → 成功（最终结果）→ 在途过程丸（只可能在 pending 时出现，
+                                        // 且与「成功」互斥，所以实际永远排在最后一个可见丸位）。
                                         standbyPill?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
-                                        // 结果丸放最后
+                                        // 失败丸：整卡只此一枚，次数在文案里（用户：「后面数字改改就行」）
+                                        failPill?.let {
+                                            Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
+                                        }
+                                        // 结果丸（成功/预）放最后
                                         pillShown?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
@@ -3261,7 +3293,9 @@ internal fun LogScreen(
                                                 // 11-28：预合成失败走 WARN ⇒ 尾串也用琥珀黄，
                                                 // 与丸同色（否则丸黄、原因灰，两截对不上）。
                                                 // 真失败仍是旧正宗红 #F44336（10-10 用户令）。
-                                                color = when (pillShown?.kind) {
+                                                // 12-09：失败丸改由 failPill 承担，pillShown 只剩成功，
+                                                // 所以配色要取「失败丸优先」——否则失败卡的尾串会掉成灰色。
+                                                color = when ((failPill ?: pillShown)?.kind) {
                                                     LogPillKind.FAIL ->
                                                         Color(if (darkTheme) 0xFFE57373 else 0xFFF44336)
                                                     LogPillKind.WARN ->
@@ -4147,11 +4181,23 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
             (success == null && absorbed == null && head.level == LogLevel.ERROR),
     )
     val meta = buildList {
-        if (status.isNotBlank()) add(status)
-        if (!tail.isNullOrBlank()) add(tail)
-        if (item.retryCount > 0) add("重试")
-        // 12-08：切过兜底发音人就在状态串里标出来（用户要「重试/兜底」一眼可辨）
+        // ===== 12-09（三处同源铁律）：复制文本与卡头丸同口径 =====
+        // 卡头现在是「兜底（常驻）+ 失败×N（一枚带次数）+ 成功/在途」，
+        // 这里若仍按旧写法加「失败」和「重试」两项，就会复现
+        // 「卡上写失败 ×2、复制出去写失败 重试」的分叉（历史已犯过一次）。
+        //
+        // 顺序与卡头一致：兜底 → 失败×N → 成功 → 在途（请求中/重试）。
+        // 失败次数口径同卡头：重试行数 + (以失败定格 ? 1 : 0)。
         if (item.standby) add("兜底")
+        val endedFail = success == null &&
+            (absorbed != null || item.head in g.failedHeads)
+        val failCount = item.retryCount + if (endedFail) 1 else 0
+        if (failCount >= 1) add(if (failCount >= 2) "失败 ×$failCount" else "失败")
+        // 结果丸：成功才写（失败已由上面那枚承担，不再重复）
+        if (success != null && status.isNotBlank()) add(status)
+        if (!tail.isNullOrBlank()) add(tail)
+        // 在途过程丸：请求中 / 重试，与卡头互斥规则相同
+        if (item.pending) add(if (item.retryCount > 0) "重试" else "请求中")
     }.joinToString(" ").ifBlank { head.getLevelChar() }
     val body = (absorbed ?: head).message.toPlainText()
     return "$timeText | $meta | $body"
