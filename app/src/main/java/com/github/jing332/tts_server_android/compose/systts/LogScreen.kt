@@ -3215,15 +3215,20 @@ internal fun LogScreen(
                                         // 有结局的卡不会同时挂它——pending 只在无结果时置位。
                                         val pendingPill = if (item.pending)
                                             LogPill(LogPillKind.PENDING, "请求中") else null
-                                        pillShown?.let {
-                                            Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
-                                        }
-                                        // 成功但重试过：过程同样要看得见 → 「成功 重试」
+                                        // ===== 12-09（用户令「顺序不对，先重试再成功」）=====
+                                        // 丸的排列改成**事件发生的先后**：过程丸（重试/兜底）在前，
+                                        // 结果丸（成功/失败）在后 ⇒ 「重试 成功」「重试 失败」「兜底 失败」。
+                                        // 旧版是「成功 重试」——先念结果再说过程，读起来像
+                                        // 「成功了，然后又重试了一次」，与真实时序相反。
                                         retryPill?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
                                         // 12-08：兜底丸（换过备用音色的卡都标，与重试丸可并存）
                                         standbyPill?.let {
+                                            Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
+                                        }
+                                        // 结果丸放最后
+                                        pillShown?.let {
                                             Box(Modifier.padding(start = 6.dp)) { StatusPill(it) }
                                         }
                                         pendingPill?.let {
