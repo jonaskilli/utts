@@ -499,10 +499,27 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 预算已被前面的取流吃光时，给 1 秒让错误能正常抛出并被记成失败，
         // 而不是 0ms 超时把「预算耗尽」伪装成「立刻失败」（会丢真实原因）。
         // 若要严格相等，应改成 coerceAtLeast(1L)，但那会牺牲错误可读性。
-        val attemptLeftMs =
-            (penBudgetMs(request.text.length, segmentDeadlineMs) -
-                (SystemClock.elapsedRealtime() - reqStart))
-                .coerceAtLeast(1_000L)
+        // ===== 12-09 修（用户实报「图二那个超时咋来的？也没失败吧」）=====
+        // 上面那行旧写法 `penBudgetMs(...) - (now - reqStart)` **把取流耗时扣了两遍**：
+        // penBudgetMs 在带段上下文时返回的就是 min(笔公式预算, 段 deadline − now)
+        // ——已经是「从现在起还剩多少」，再减一次 (now − reqStart) 等于二次扣减。
+        //
+        // 真机实锤（04:48:23 → 04:48:37，段 34/100，53 字，预算 20000ms）：
+        //   · 取流花掉 ~13s，处理 142.6 KB 用掉 ~1.1s，合计 14.1s → 已打出「获取成功」；
+        //   · 但 attemptLeftMs 算成 (20000−13000) − 13000 = −6000 → 被 1s 下限夹成 1000ms，
+        //     于是**音频已经拿到手的那笔**在 1 秒后被判超时（日志里成功与超时相隔 1.001s）；
+        //   · 接着重试又撞上段 deadline 已尽 → 空音频占位，这一段被静音跳过。
+        // 这就是「明明拿到了却报超时」的成因，与用户判断一致：根本没失败。
+        //
+        // 正解：两份预算各自算「从现在起还剩多少」再取小——
+        //   笔公式预算 − 已花掉；段 deadline − now。谁先到算谁。
+        // segmentDeadlineMs<=0（老调用方/单笔）时只看笔公式预算，与旧行为一致。
+        val nowMs = SystemClock.elapsedRealtime()
+        val usedMs = nowMs - reqStart
+        val leftByFormula = attemptBudgetMs(request.text.length) - usedMs
+        val leftBySegment =
+            if (segmentDeadlineMs > 0) segmentDeadlineMs - nowMs else Long.MAX_VALUE
+        val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(1_000L)
         val processResult = try {
             withTimeout(attemptLeftMs) {
                 streamProcessor.processStream(

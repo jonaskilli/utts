@@ -1207,6 +1207,44 @@ internal class LogGroups(
             }
 
             /**
+             * ===== 12-09（用户令「失败和成功应该都是一个卡上的丸，应该合并」）=====
+             * 把**失败卡之后补上来的成功行**挂回那张已收口的失败组。
+             *
+             * 旧口径是 11-15 的「失败+重试一条卡，成功单独一条」，成功行因此落成卡外的
+             * 一条裸行——用户实报的原样：「获取成功：41.7 KB · 2.0s」孤零零挂在失败卡下面，
+             * 既没有丸、也没有时间头归属，读不出它和上面那张失败卡是同一段。
+             * 卡头本来就支持「兜底 → 失败×N → 成功」并排（见渲染侧丸序注释），
+             * 所以这里只补**归组**这一步，不动任何渲染口径。
+             *
+             * 判据（三条同时成立才挂，宁可落裸行也不错挂）：
+             *   ① 本行是成功子行（[groupHasSuccessSub]，取消子行已被它排除）；
+             *   ② 从后往前找**同 reqId** 的已收口组（失败组，或吸收过失败全文的组），
+             *      且该组还没有成功子行——已有就不再挂，避免一张卡出现两枚成功；
+             *   ③ 与组头相隔 600 秒内：重试链的单笔超时（看门狗 350s）能拉这么长，
+             *      窗口取窄了就会漏挂。
+             */
+            fun attachResultToClosedCard(idx: Int): Boolean {
+                val e = list[idx]
+                if (!groupHasSuccessSub(e)) return false
+                if (e.reqId.isEmpty()) return false
+                for (k in raw.indices.reversed()) {
+                    val g = raw[k] as? Item.Group ?: continue
+                    if (g.members.any { groupHasSuccessSub(list[it]) }) continue
+                    if (!failedHeads.contains(g.head) && g.absorbError < 0) continue
+                    val h = list.getOrNull(g.head) ?: continue
+                    if (h.reqId != e.reqId) continue
+                    if (!withinSeconds(h.time, e.time, 600)) continue
+                    raw[k] = Item.Group(
+                        g.head, g.members + idx, g.absorbError, g.retryCount,
+                        pending = g.pending, dupCount = g.dupCount,
+                        isPreload = g.isPreload, standby = g.standby,
+                    )
+                    return true
+                }
+                return false
+            }
+
+            /**
              * 12-08（用户实报「切备用又单独一张卡」）：把「使用兜底发音人」/「空音频占位」
              * 这类**属于本段的过程行**挂到已有的卡上，绝不让它自己开一张卡。
              *
@@ -1414,6 +1452,10 @@ internal class LogGroups(
                         } else if (e.reqId.isNotEmpty() && droppedReqIds.contains(e.reqId)) {
                             // 11-16：所属请求已被「取消不显示」整组丢弃，尾巴上的结果子行
                             // 不再落成孤立裸行（见 droppedReqIds 上方真机实锤）
+                        } else if (!isCancelRow && attachResultToClosedCard(i)) {
+                            // 12-09（用户令「失败和成功应该都是一个卡上的丸，应该合并」）：
+                            // 成功行已挂回那张已收口的失败卡，卡头会同时出现「失败」与「成功」，
+                            // 不再落成卡外裸行（旧 11-15「成功单独一条」口径作废）。
                         } else if (!isCancelRow) {
                             // ===== 11-23 23:5x（用户实报「清空日志后重新朗读，出现很多
                             // 只有『获取成功』的残留行，正文档好像被吞了」）=====
