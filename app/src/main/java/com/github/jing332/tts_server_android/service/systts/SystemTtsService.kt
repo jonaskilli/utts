@@ -661,6 +661,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 为什么不能收尾再读成员：currentCacheFileName 是服务级 @Volatile，连续/并发请求
         // 会把它改写，收尾读到的可能是下一笔的名字 ⇒ 表写到别人的键上，U阅 按错表 seek。
         val segmapKey = currentCacheFileName
+        // 12-09：批量标记同样当场捕获（与 segmapKey 同一个理由：收尾再读会被下一笔改写）。
+        val segmapIsBatch = currentBatchSegments != null
         // 11-15：批量段列表（可空）。解析失败按单段路径处理，绝不因此整笔失败。
         currentBatchSegments = parseBatchSegments(request.params.getString(PARAM_BATCH_JSON))
 
@@ -761,12 +763,22 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             callback.error(TextToSpeech.ERROR_NETWORK_TIMEOUT)
                         }
                         // ===== 12-09（点卡起读）：分笔旁挂表落盘 =====
-                        // 只在「调用方给了缓存文件名 && 真的出了音频 && 拆出 ≥2 笔」时写：
-                        // 单笔段的起点就是段首，写了也没信息量；失败/超时不写（无可靠边界）。
+                        // 落盘条件：调用方给了缓存文件名 && 真的出了音频 && 至少 1 笔 &&
+                        // 笔数一致 && **不是批量请求**。
+                        //
+                        // ① 为什么 1 笔也要写（12-09 复核必修 2）：缓存键只取决于
+                        //    引擎|音色|语速|段号|正文，**不含切分方案**。同一段这次若因规则/
+                        //    兜底只切出 1 笔，不写就会把上一轮的 2~3 笔旧表留着，U阅 照旧表
+                        //    seek ⇒ 跳进新音频中段（「从半句话中间念」，比退回段首更糟）。
+                        //    无条件覆盖即可根治；单笔表的查询侧本来就有 size<2 守卫，不会 seek。
+                        // ② 批量请求（PARAM_BATCH_JSON）一次带多段，而键只有一个，多段的笔会混进
+                        //    同一张表、偏移是相对整批拼接音频的 ⇒ 一律不写。U阅 不发批量
+                        //   （全仓无 batch_json），这条只防第三方调用方。
                         // 文件写共享目录 Download/chajian/uyue-utts/segmap/（与日志同根，
                         // 两端都可见）；写失败静默——辅助功能绝不影响正常合成。
                         if (segmapKey.isNotBlank() && isAudioOutputted &&
-                            segEnds.size >= 2 && segEnds.size == segTexts.size
+                            !segmapIsBatch &&
+                            segEnds.isNotEmpty() && segEnds.size == segTexts.size
                         ) {
                             runCatching {
                                 val dir = java.io.File(SEGMAP_DIR)

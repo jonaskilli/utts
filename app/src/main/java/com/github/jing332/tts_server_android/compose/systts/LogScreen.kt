@@ -1341,14 +1341,21 @@ internal class LogGroups(
                                 // 渲染成「第 2 次 …」「第 3 次 …」，一条不丢。
                                 // 追加而不覆盖还有个副作用是好的：进度条/耗时仍取主体，
                                 // 不会因为后一条失败把整卡时间线打乱。
+                                // ⚠️ 12-09 复核补：重建 Group 必须把**身份类字段**一起带回来
+                                // （dupCount=合成几笔、isPreload=预加载卡）。漏掉会静默回默认值：
+                                // 预热卡补上第二笔失败后「预」丸/预热标记丢失（历史上 standby 就栽过同款）。
                                 raw[gIdx] = if (g.absorbError < 0)
                                     Item.Group(
                                         g.head, g.members, absorbError = i,
-                                        g.retryCount, g.pending, standby = g.standby,
+                                        g.retryCount, g.pending,
+                                        dupCount = g.dupCount, isPreload = g.isPreload,
+                                        standby = g.standby,
                                     )
                                 else Item.Group(
                                     g.head, g.members + i, g.absorbError,
-                                    g.retryCount, g.pending, standby = g.standby,
+                                    g.retryCount, g.pending,
+                                    dupCount = g.dupCount, isPreload = g.isPreload,
+                                    standby = g.standby,
                                 )
                             } else if (!isDup) {
                                 raw.add(Item.Bare(i))
@@ -2184,12 +2191,17 @@ internal fun LogScreen(
             }
             // ===== 12-09（点卡起读）：笔级点亮 =====
             // U阅 在 readProgress.json 里随段号写了 subIndex（段内第几笔，0-based）。
-            // 同段多笔（entryIdxList2.size > 1）且 subIndex 落在候选范围内时，
-            // 按日志先后序取第 subIndex 张卡点亮；越界/单笔段/旧版 U阅
-            //（subIndex 恒 0）→ 保留整段点亮，不比改前差。
+            // 落在候选范围内就**只点亮那一张**，**包括第 0 笔**：段首笔是每段最先经历、
+            // 持续最久的状态，若把它排除在外，用户看到的就是「先整段全亮、读到第 2 笔
+            // 才突然收窄」，与「只点亮正在念的那张卡」自相矛盾（12-09 复核 M1）。
+            // -1 = 文件里没有该字段（旧版 U阅）→ 保留整段点亮的老口径；
+            // 越界 / 单笔段 → 同样退回整段（等价于单卡，不比改前差）。
             // 为什么按下标序而不是按文本匹配：entryIdxList2 本来就是**该段全部主行
             // 按日志先后**排好的（保序铁律：日志行序恒等于笔序），第 n 笔就是第 n 张。
-            val litIdxList = if (snap.subIndex > 0 && snap.subIndex < entryIdxList2.size) {
+            // ⚠️ 已知局限（复核建议 3/5）：同段若出现**重复轮次**的卡（预载卡 + 播放重合成卡
+            // 并存），下标会整体错位、点亮邻笔。修法需要命令文件带上笔序（penIndex），
+            // 尚未落地——见待办。
+            val litIdxList = if (snap.subIndex >= 0 && snap.subIndex < entryIdxList2.size) {
                 listOf(entryIdxList2[snap.subIndex])
             } else entryIdxList2
             // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
@@ -2996,9 +3008,26 @@ internal fun LogScreen(
                             // 所以：失败 ≥2 次时才编号（单次失败加「第 1 次」是噪音）；
                             // 第 1 次永远是吸收条（渲染主体），其余在成员区按顺序续号。
                             // ⚠️ 判据只看 ERROR 成员：WARN 重试行/成功行不参与编号。
-                            val failMemberCount = memberEntries.count { it.level == LogLevel.ERROR }
-                            val failTotal = (if (absorbed != null) 1 else 0) + failMemberCount
+                            // ⚠️ 12-09 复核修（编号轮次反了）：不能假设「主体=第 1 次」。
+                            // 续卡路径（reopenSameSegmentCard，见 build 里 :1078 一带）会把
+                            // **旧的** absorbError 挪进 members、再拿**新的**失败当主体——
+                            // 于是主体是最后一次失败，硬写「第 1 次」就把轮次倒过来：
+                            // 两次同文（超时：20秒）看不出来，一旦「超时→401」立刻露馅。
+                            // 正解：失败清单只认**条目下标**（下标即日志先后），排序后再编号，
+                            // 谁是主体只影响画在正文位还是成员位，不影响它叫第几次。
+                            val failIdxList = buildList {
+                                if (item.absorbError >= 0) add(item.absorbError)
+                                item.members.forEach {
+                                    if (renderList[it].level == LogLevel.ERROR) add(it)
+                                }
+                            }.distinct().sorted()
+                            val failTotal = failIdxList.size
                             val numberFails = failTotal >= 2
+                            // 本条目在第几次（1-based）；不在清单里（非失败行）返回 0
+                            val failNoOf: (Int) -> Int = { idx ->
+                                val k = failIdxList.indexOf(idx)
+                                if (k >= 0 && numberFails) k + 1 else 0
+                            }
                             // 行级丸：成功=「成功」（从组内 SUCCESS 成员推导——成功子行隐藏
                             // 信息上头行，主行是 INFO 推不出，aad9867 修）；失败=「源错误」
                             //（有吸收条）/「失败」（其他死法：超时/获取失败等，文案跟错误类型走）。
@@ -3261,7 +3290,14 @@ internal fun LogScreen(
                                         val endedOk = successMember != null
                                         val endedFail = !endedOk &&
                                             (absorbed != null || item.head in currentGroups.failedHeads)
-                                        val failCount = item.retryCount + if (endedFail) 1 else 0
+                                        // 12-09 复核修（两套口径）：卡头次数原先按「重试行数 + 是否失败定格」算，
+                                        // 与卡内实际画出来的失败行数**不同源**，可分叉：
+                                        //   · 占位/兜底失败只置 groupFailed、不产 ERROR 行 ⇒ 卡头「失败 ×2」而卡内 0 行；
+                                        //   · 重试号被夹在中间的裸行挡住、加到旧卡上 ⇒ 卡头次数比卡内行多。
+                                        // 现在优先用**卡内失败清单的长度**（用户看到的行数），
+                                        // 清单为空（失败但没有原因行可画）才退回计数公式，保证不吞失败。
+                                        val failCount = if (failTotal > 0) failTotal
+                                        else item.retryCount + if (endedFail) 1 else 0
                                         // 「失败 ×1」不写乘号（一次失败就是「失败」，写 ×1 反而像强调次数）
                                         val failPill = if (failCount >= 1)
                                             LogPill(
@@ -3325,6 +3361,10 @@ internal fun LogScreen(
                                                 // 真失败仍是旧正宗红 #F44336（10-10 用户令）。
                                                 // 12-09：失败丸改由 failPill 承担，pillShown 只剩成功，
                                                 // 所以配色要取「失败丸优先」——否则失败卡的尾串会掉成灰色。
+                                                // ⚠️ 复核确认：下面的 WARN 分支**已不可达**
+                                                // （failPill 只可能是 FAIL、pillShown 只可能是 OK）。
+                                                // 11-28 那套「预合成失败走琥珀黄」随预合成丸一起撤掉了，
+                                                // 分支留着只为将来真要分黄色时不必再查历史；别当成活代码读。
                                                 color = when ((failPill ?: pillShown)?.kind) {
                                                     LogPillKind.FAIL ->
                                                         Color(if (darkTheme) 0xFFE57373 else 0xFFF44336)
@@ -3535,9 +3575,10 @@ internal fun LogScreen(
                                         // 12-09：多次失败时给主体补「第 1 次」前缀（用户样板样式）。
                                         // 只在真有多条失败时补——单次失败本来就是「这一次」，
                                         // 编号反而多占两个字宽。
-                                        entry = if (numberFails)
-                                            absorbed.copy(message = "第 1 次 " + absorbed.message)
-                                        else absorbed,
+                                        entry = failNoOf(item.absorbError).takeIf { it > 0 }
+                                            ?.let { no ->
+                                                absorbed.copy(message = "第 $no 次 " + absorbed.message)
+                                            } ?: absorbed,
                                         darkTheme = darkTheme,
                                         metaColor = metaColor,
                                         voiceColor = voiceColor,
@@ -3577,19 +3618,17 @@ internal fun LogScreen(
                                 // WARN 重试/兜底等过程行不在成员区（失败链单条化后它们已
                                 // 独立成裸行，见裸行分支）
                                 if (showMembers) {
-                                    // 12-09：失败行编号接着主体往下数（主体=第 1 次）
-                                    var failNo = if (absorbed != null) 1 else 0
                                     item.members.forEach { mIdx ->
                                         val m = renderList[mIdx]
                                         if (m.level == LogLevel.SUCCESS) return@forEach
-                                        // 只有 ERROR（真失败原因）参与编号；兜底/其它过程行照旧
-                                        val isFailRow = m.level == LogLevel.ERROR
-                                        if (isFailRow) failNo++
+                                        // 12-09 复核修：编号取该行在失败清单里的位置，
+                                        // 不再「从主体往下数」——主体未必是第 1 次（见 failIdxList 注释）
+                                        val myFailNo = failNoOf(mIdx)
                                         Column(Modifier.padding(top = 2.dp)) {
                                             LogEntryBody(
                                                 // 12-09：多次失败时逐条编号，与主体同一套口径
-                                                entry = if (isFailRow && numberFails)
-                                                    m.copy(message = "第 $failNo 次 " + m.message)
+                                                entry = if (myFailNo > 0)
+                                                    m.copy(message = "第 $myFailNo 次 " + m.message)
                                                 else m,
                                                 darkTheme = darkTheme,
                                                 metaColor = metaColor,
@@ -4223,6 +4262,11 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         keepRange = item.head in g.failedHeads ||
             (success == null && absorbed == null && head.level == LogLevel.ERROR),
     )
+    // 失败清单：absorbError + 成员区 ERROR，按条目下标（=日志先后）排序
+    val failIdxList = buildList {
+        if (item.absorbError >= 0) add(item.absorbError)
+        item.members.forEach { if (g.entries.getOrNull(it)?.level == LogLevel.ERROR) add(it) }
+    }.distinct().sorted()
     val meta = buildList {
         // ===== 12-09（三处同源铁律）：复制文本与卡头丸同口径 =====
         // 卡头现在是「兜底（常驻）+ 失败×N（一枚带次数）+ 成功/在途」，
@@ -4234,7 +4278,10 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         if (item.standby) add("兜底")
         val endedFail = success == null &&
             (absorbed != null || item.head in g.failedHeads)
-        val failCount = item.retryCount + if (endedFail) 1 else 0
+        // 12-09 复核修：与卡头同一条源——优先用卡内失败清单的长度，
+        // 清单空才退回计数公式（卡头那边同一个回退口径）。
+        val failCount = if (failIdxList.isNotEmpty()) failIdxList.size
+        else item.retryCount + if (endedFail) 1 else 0
         if (failCount >= 1) add(if (failCount >= 2) "失败 ×$failCount" else "失败")
         // 结果丸：成功才写（失败已由上面那枚承担，不再重复）
         if (success != null && status.isNotBlank()) add(status)
@@ -4243,17 +4290,15 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         if (item.pending) add(if (item.retryCount > 0) "重试" else "请求中")
     }.joinToString(" ").ifBlank { head.getLevelChar() }
     // ===== 12-09：正文带上卡里显示的全部失败原因 =====
-    // 卡上现在逐条列「第 1 次 / 第 2 次 …」的原因，复制若只取主体，
-    // 复制出去就只有第一次 —— 又成了「卡上两次、复制一次」的分叉。
-    // 编号规则与渲染层同口径：失败 ≥2 次才编号，第 1 次是主体。
-    val failRows = members.filter { it.level == LogLevel.ERROR }
-    val failTotal = (if (absorbed != null) 1 else 0) + failRows.size
+    // 卡上逐条列「第 1 次 / 第 2 次 …」，复制若只取主体，复制出去就只剩一条。
+    // 12-09 复核修：编号按**条目下标先后**（与渲染层同一套），不再假设主体是第 1 次；
+    // 主体只决定它出现在正文位，不决定它叫第几次。
     val body = buildString {
-        if (failTotal >= 2 && absorbed != null) append("第 1 次 ")
-        append((absorbed ?: head).message.toPlainText())
-        failRows.forEachIndexed { k, e ->
-            append("\n")
-            if (failTotal >= 2) append("第 ${k + if (absorbed != null) 2 else 1} 次 ")
+        val ordered = failIdxList.mapNotNull { g.entries.getOrNull(it) }
+        val numbered = ordered.size >= 2
+        ordered.forEachIndexed { k, e ->
+            if (k > 0) append("\n")
+            if (numbered) append("第 ${k + 1} 次 ")
             append(e.message.toPlainText())
         }
     }
