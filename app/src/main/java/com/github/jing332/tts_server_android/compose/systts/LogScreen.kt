@@ -1373,6 +1373,9 @@ internal class LogGroups(
                     } && head >= 0 -> {
                         members.add(i)
                         if (e.message.contains("使用兜底发音人")) groupHasStandby = true
+                        // 空音频占位 = 三档全败、这段没念（跳过）。
+                        // 归为失败收场，否则这张卡会一直挂「请求中」——用户会以为还在合成。
+                        if (e.message.contains("空音频占位")) groupFailed = true
                     }
                     (e.configId != 0L) -> openCard(i)
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
