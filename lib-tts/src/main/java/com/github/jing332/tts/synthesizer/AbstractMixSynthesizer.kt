@@ -346,12 +346,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 "retry: retries=$retries, toggleTry=$toggleTryRaw(生效 $toggleTryValue), " +
                     "maxRetries=$maxRetries, hasStandby=${config.standbyConfig != null}"
             }
-            return if (config.standbyConfig != null && toggleTryValue <= retries + 1) {
+            // 12-09：取出局部变量纯粹为好读——下面要在判空与 copy() 两处各用一次
+            //（同模块 val 本来就能 smart-cast，不涉及编译要求）。
+            val standby = config.standbyConfig
+            return if (standby != null && toggleTryValue <= retries + 1) {
                 val fromTag = config.speechInfo.tag
-                val toTag = config.standbyConfig?.speechInfo?.tag ?: ""
+                val toTag = standby.speechInfo.tag
                 logger.info { "standby triggered: toggleTry=$toggleTryValue, retries=$retries, fromTag=$fromTag, toTag=$toTag" }
                 event(NormalEvent.StandbyTts(
-                    request.copy(config = config.standbyConfig),
+                    request.copy(config = standby),
                     fromTag = fromTag,
                     toTag = toTag,
                     reason = "retry",
@@ -368,8 +371,23 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 现在口径：原音色 2 次（用户设最大重试 1）+ 兜底 1 次 = 最坏 3 笔。
                 // 同时把兜底配置自身再挂的 standby 掐掉（copy(standbyConfig = null)），
                 // 否则「兜底又切兜底」会绕过上面这条预算，形成新的无限链。
+                //
+                // ===== 12-09（用户实报「日志里明明第一次就合成成功，却标着兜底」）=====
+                // **tag 必须一并换成兜底配置自己的**。
+                // 兜底那笔的请求行在服务层 `SystemTtsService.normalEvent(NormalEvent.Request)`
+                // 里，configId 是从 `config.tag as? SystemTtsV2` 取的（逐笔唯一，见
+                // ResolvedTtsPlayback.kt 的 `tag = entity`）。而这里 copy() 只换了
+                // standbyConfig、原样背走了原音色的 tag ⇒ 兜底那笔落盘的 configId **仍是原音色**。
+                // 后果：① 真的兜底在日志页判不出来（两笔 id 相同）；
+                // ② 反向误判——「同段另一笔 id 不同」被当成换过音色打上兜底丸。
+                // tag 是 Any? 且只在日志/快捷面板定位处使用，不参与合成（见 TtsConfiguration），
+                // 故换成兜底配置的 tag 不改变合成行为，只修正落盘身份。
                 requestAndProcess(
-                    sink, params, config.standbyConfig.copy(standbyConfig = null), 0, 0,
+                    sink, params,
+                    standby.copy(
+                        standbyConfig = null,
+                        tag = standby.tag,
+                    ), 0, 0,
                     roleName = roleName, failoverFromTag = fromTag,
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,

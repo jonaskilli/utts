@@ -1099,27 +1099,18 @@ internal class LogGroups(
                     // 12-01：身份随组带走（head 行自带 isPreload，落盘时由 MDC 写入）
                     val headIsPreload = list.getOrNull(head)?.isPreload == true
                     // 12-08（兜底标记的第二道保险）：并发下「使用兜底发音人」那条过程行
-                    // 可能晚于兜底请求行落盘，于是 openCard 的 startsAsStandby 判不出来，
+                    // 可能晚于兜底请求行落盘，于是 openCard/过程行两条路都判不出来，
                     // 这张兜底卡就丢了琥珀「兜底」丸。收卡时再补一次判定：
-                    // 本组之前已有一张**同 reqId（旧日志退化为同书章段号）但配置项不同**的卡
-                    // ⇒ 本组就是换了音色的那一笔。
-                    if (!groupHasStandby) {
-                        val me = list.getOrNull(head)
-                        if (me != null && me.configId != 0L) {
-                            for (prev in raw.indices.reversed()) {
-                                val pg = raw[prev] as? Item.Group ?: continue
-                                val ph = list.getOrNull(pg.head) ?: continue
-                                if (ph.configId == 0L) continue
-                                val sameReq = me.reqId.isNotEmpty() && ph.reqId == me.reqId
-                                val sameSeg = me.paraIndex >= 0 && ph.paraIndex == me.paraIndex &&
-                                    ph.bookName == me.bookName && ph.chapterTitle == me.chapterTitle
-                                if (!sameReq && !sameSeg) continue
-                                if (!withinSeconds(ph.time, me.time, 120)) continue
-                                if (ph.configId != me.configId) groupHasStandby = true
-                                break
-                            }
-                        }
-                    }
+                    // 本组之前已有一张**同 reqId（旧日志退化为同书章段号）**的卡，
+                    // 且本组**确实带着兜底过程行**（groupHasStandby 已在上面置位）。
+                    //
+                    // ===== 12-09（用户实报「第一次就成功却标兜底」）=====
+                    // 原来这里补判的是「前后两卡 configId 不同 ⇒ 本卡是兜底」——**已删除**。
+                    // 理由同 openCard 处的长注释：兜底是「专门指定的兜底发音人」，
+                    // 唯一可信凭据是服务层 StandbyTts 落的那条过程行；
+                    // 「id 不同」充其量说明换了配置项（同段旁白/对话各一张卡本就如此）。
+                    // 兜底过程行来晚时的归属由 attachProcessRow 负责（它会把行挂回同 reqId
+                    // 的那张卡并置位 groupHasStandby），这里不再从 id 反推身份。
                     if (groupFailed) {
                         failedHeads.add(head)
                         raw.add(
@@ -1170,21 +1161,45 @@ internal class LogGroups(
                 // 但配置项 id 不同。是 ⇒ 新卡开局就带「兜底」标记（琥珀丸）。
                 // 不再依赖「使用兜底发音人」那条过程行：它现在挂在**上一张**卡上
                 //（见 attachProcessRow），不会跟到这张新卡里来。
+                // ===== 12-09（用户实报「明明是第一次就合成成功，却标着兜底」）=====
+                // **删掉「同段另一笔 configId 不同 ⇒ 兜底」这条推断**。
+                //
+                // 用户的判据是对的：兜底不是「换了声音」，而是**专门指定的**兜底发音人
+                //（TtsRepository 里按性别映射：男→duihuaA / 女→duihuaB / 未知→括号4）。
+                // 「id 不同」只能说明换了配置项，可能只是同段的旁白与对话各用各的嗓子——
+                // 那本来就是两张卡，不是兜底。
+                //
+                // 这条推断以前之所以"看着能用"，是因为引擎侧有 bug：切兜底时
+                // `copy(standbyConfig = null)` 没换 tag，兜底那笔落盘的 configId 仍是原音色
+                // ⇒ 「真的兜底」判不出，「同段另一笔」反倒被判成兜底。该 bug 已在
+                // AbstractMixSynthesizer.retry() 里修掉（tag 一并换成兜底配置的），
+                // 这两道 id 推断就该一起撤掉，只留**唯一可信的来路**：
+                // 服务层 `NormalEvent.StandbyTts` 落的那条「使用兜底发音人：A → B」过程行
+                //（见 attachProcessRow）。
+                //
+                // 兜底与备用的最终判定**只收敛到过程行这一处**，不再从 id 反推身份。
+                //
+                // 但「过程行挂在上一张卡、真正的兜底请求另开一张新卡」这个形态仍然存在
+                //（引擎判明换音色后 configId 已不同 ⇒ reopenSameSegmentCard 拒绝续卡，
+                //  见该函数里 configId 那道闸），所以这枚丸要**跟着迁到新卡**，
+                // 否则用户看到「失败卡上标兜底、真正念出来的那张没有标」。
+                // 迁卡凭据不是 id，而是**上一张卡上确实挂过「使用兜底发音人」过程行**
+                //（last.standby 由 attachProcessRow 置位）——这才是「专门指定的兜底发音人」。
                 val startsAsStandby = run {
                     val last = raw.lastOrNull() as? Item.Group ?: return@run false
-                    val h = list.getOrNull(last.head) ?: return@run false
                     if (!failedHeads.contains(last.head)) return@run false
+                    if (!last.standby) return@run false
+                    val h = list.getOrNull(last.head) ?: return@run false
                     val e = list[requestIdx]
                     val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
                     val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                         h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
                     if (!sameReq && !sameSeg) return@run false
-                    // 12-09：同样只认同一条文本（见 reopenSameSegmentCard 注释）
+                    // 同一句话的兜底链才迁卡；同段另一笔（旁白/对话）不许蹭这枚丸
                     val hText = boldBodyOf(h)
                     val eText = boldBodyOf(e)
                     if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) return@run false
-                    if (!withinSeconds(h.time, e.time, 120)) return@run false
-                    h.configId != 0L && e.configId != 0L && h.configId != e.configId
+                    withinSeconds(h.time, e.time, 120)
                 }
                 closeCard()
                 groupHasStandby = startsAsStandby
@@ -1207,7 +1222,9 @@ internal class LogGroups(
             fun attachProcessRow(idx: Int): Boolean {
                 val e = list[idx]
                 val txt = e.message.replace(RE_HTML_TAG, "")
-                val isStandby = txt.contains("使用兜底发音人")
+                // 12-09（用户令「兜底跟备用不一样」）：只有**兜底**打琥珀「兜底」丸。
+                // 「使用备用发音人」是用户显式勾选的替补，语义不同，不能共用一枚丸。
+                val isStandby = txt.startsWith("使用兜底发音人")
                 val isSkip = txt.contains("空音频占位")
                 if (head >= 0) {
                     members.add(idx)
@@ -1218,7 +1235,25 @@ internal class LogGroups(
                 for (k in raw.indices.reversed()) {
                     val g = raw[k] as? Item.Group ?: continue
                     val h = list.getOrNull(g.head) ?: continue
-                    if (!failedHeads.contains(g.head)) continue
+                    // 12-09：**失败组优先**（重试链的老路径）。
+                    // 但兜底并不一定伴随失败：`toggleTry` 设得低时第 1 次失败就切，
+                    // 甚至规则直接投给兜底标签，此时前面根本没有失败卡。原来只找失败组，
+                    // 这类过程行就找不到落点 → 掉到下面的 openCard 单独成卡
+                    //（正是「切兜底又单独一行」的老毛病）。所以第二遍放宽到「最近一张同 reqId
+                    // 或同段的卡」，不限失败组——挂错的风险由 reqId/段号/120 秒三重判据兜住。
+                    if (!failedHeads.contains(g.head)) {
+                        val sameReq2 = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                        val sameSeg2 = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
+                            h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                        if ((sameReq2 || sameSeg2) && withinSeconds(h.time, e.time, 120)) {
+                            raw[k] = Item.Group(
+                                g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
+                                isPreload = g.isPreload, standby = g.standby || isStandby,
+                            )
+                            return true
+                        }
+                        continue
+                    }
                     val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
                     val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                         h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
@@ -1512,7 +1547,11 @@ internal class LogGroups(
                     // `(e.configId != 0L) -> openCard` 当成一笔新请求开了新卡 ——
                     // 用户看到的「切备用」独立一行正是这个。现在并入当前卡。
                     e.message.replace(RE_HTML_TAG, "").let {
-                        it.startsWith("使用兜底发音人") || it.contains("空音频占位")
+                        // 12-09：**备用与兜底是两回事**，两路过程行都要并进当前卡。
+                        // 以前只认「使用兜底发音人」，用户显式勾了「作为备用引擎」的那一路
+                        //（服务层落的是「使用备用发音人：…」）就漏了，单独成行。
+                        it.startsWith("使用兜底发音人") || it.startsWith("使用备用发音人") ||
+                            it.contains("空音频占位")
                     } && attachProcessRow(i) -> Unit
                     (e.configId != 0L) -> openCard(i)
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
