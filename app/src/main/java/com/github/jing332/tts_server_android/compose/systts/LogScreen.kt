@@ -1133,8 +1133,69 @@ internal class LogGroups(
                 // 新请求一定开出**自己的**卡，绝不被塞进任何已有的 members。
                 // （members 的唯一入口是 indent>0 分支与 else 兜底，
                 //   两者都已加了"含请求音频前缀就改为 openCard"的硬闸。）
+                //
+                // 12-08（用户令「一卡一段 × 一个发音人」）：这一笔是不是**换了音色的兜底
+                // 请求**？判据＝上一张已收的失败组与本笔同 reqId（旧日志退化为同书章段号）、
+                // 但配置项 id 不同。是 ⇒ 新卡开局就带「兜底」标记（琥珀丸）。
+                // 不再依赖「使用兜底发音人」那条过程行：它现在挂在**上一张**卡上
+                //（见 attachProcessRow），不会跟到这张新卡里来。
+                val startsAsStandby = run {
+                    val last = raw.lastOrNull() as? Item.Group ?: return@run false
+                    val h = list.getOrNull(last.head) ?: return@run false
+                    if (!failedHeads.contains(last.head)) return@run false
+                    val e = list[requestIdx]
+                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                    val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
+                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                    if (!sameReq && !sameSeg) return@run false
+                    if (!withinSeconds(h.time, e.time, 120)) return@run false
+                    h.configId != 0L && e.configId != 0L && h.configId != e.configId
+                }
                 closeCard()
+                groupHasStandby = startsAsStandby
                 head = requestIdx
+            }
+
+            /**
+             * 12-08（用户实报「切备用又单独一张卡」）：把「使用兜底发音人」/「空音频占位」
+             * 这类**属于本段的过程行**挂到已有的卡上，绝不让它自己开一张卡。
+             *
+             * 两种落点：
+             *   ① 当前有卡开着（head>=0）⇒ 进成员区（原逻辑）；
+             *   ② 卡已在上一条失败行处收掉（head=-1）⇒ 按同 reqId（旧日志退化为
+             *      同书章段号 + 120 秒内）挂回那张**失败组**。
+             * 以前这类行走到 `(configId != 0) -> openCard` ⇒ 单独开出一张只有一行的卡，
+             * 而且它永远等不到结局，会一直挂「请求中」——用户看到的「切备用独立一行」
+             * 和「卡片显示不行」就是它。
+             * 都找不到 ⇒ 返回 false，交回下面的分支（宁可多一条裸行，也不错挂）。
+             */
+            fun attachProcessRow(idx: Int): Boolean {
+                val e = list[idx]
+                val txt = e.message.replace(RE_HTML_TAG, "")
+                val isStandby = txt.contains("使用兜底发音人")
+                val isSkip = txt.contains("空音频占位")
+                if (head >= 0) {
+                    members.add(idx)
+                    if (isStandby) groupHasStandby = true
+                    if (isSkip) groupFailed = true
+                    return true
+                }
+                for (k in raw.indices.reversed()) {
+                    val g = raw[k] as? Item.Group ?: continue
+                    val h = list.getOrNull(g.head) ?: continue
+                    if (!failedHeads.contains(g.head)) continue
+                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                    val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
+                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                    if (!sameReq && !sameSeg) continue
+                    if (!withinSeconds(h.time, e.time, 120)) continue
+                    raw[k] = Item.Group(
+                        g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
+                        isPreload = g.isPreload, standby = g.standby || isStandby,
+                    )
+                    return true
+                }
+                return false
             }
 
             list.forEachIndexed { i, e ->
@@ -1386,13 +1447,7 @@ internal class LogGroups(
                     // 用户看到的「切备用」独立一行正是这个。现在并入当前卡。
                     e.message.replace(RE_HTML_TAG, "").let {
                         it.startsWith("使用兜底发音人") || it.contains("空音频占位")
-                    } && head >= 0 -> {
-                        members.add(i)
-                        if (e.message.contains("使用兜底发音人")) groupHasStandby = true
-                        // 空音频占位 = 三档全败、这段没念（跳过）。
-                        // 归为失败收场，否则这张卡会一直挂「请求中」——用户会以为还在合成。
-                        if (e.message.contains("空音频占位")) groupFailed = true
-                    }
+                    } && attachProcessRow(i) -> Unit
                     (e.configId != 0L) -> openCard(i)
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
                     // 终点收卡（标记 groupFailed）；无卡落裸行——失败链不再悬置并组（10-10 终案）
