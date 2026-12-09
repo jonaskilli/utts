@@ -78,14 +78,13 @@ fun resolveTtsPlayback(
         null -> null
         else -> pluginCache?.get(source.pluginId) ?: dbm.pluginDao.getMetaByPluginId(source.pluginId)
     }
-    // ===== 12-06 重构：三层相乘模型作废 =====
-    // 旧：插件层 × 配置项层 × 全局层，三层全靠用户手调（这就是"到处能调"的来源）。
-    // 新：语速/音量/音高都不再从这三层取值——
-    //   语速 → SpeakerSpeedManager（拉平 × 总调节）
-    //   音量 → 响度均衡（拉平）+ SpeakerOutputVolumeManager（总音量，拉平之后）
-    //   音高 → 恒 1.0
-    // 保留 AudioParams 结构只是为了 Room schema 兼容（内嵌列不能删），值不再参与计算。
-    val finalParams = AudioParams()
+    // ===== 12-09：三层手调恢复（用户令「形式和位置都不用变，改到拉平之后」）=====
+    // 12-06 这里曾把 audioParams 一律清零（"去根"），副作用是：朗读与试听都经过本函数，
+    // 于是配置项层的值**永远读成 1.0**——三层滑杆接了也不生效。
+    // 现在改为原样带出，由 SpeakerRateComposer 在拉平之后相乘。
+    // 安全性：旧手调值已由 LegacyAudioParamsCleaner V2 在启动时归 1.0（含 source 三项），
+    // 不会出现「十二屑六年前的隐形老值生效」的情况；用户不动滑杆就等价于全 1.0。
+    val finalParams = dto.audioParams
 
     val route = parameterRoute(
         pluginId = plugin?.pluginId.orEmpty(),
@@ -106,8 +105,17 @@ fun resolveTtsPlayback(
             // 而 getAllTts 已一次性查好 pluginMeta 缓存（见 TtsRepository），
             // 回填后朗读链与合成器都能直接读到 allowParallel，不必再查库。
             // 元数据查询的 code 是空串，不会把 5MB 插件 JS 拖进内存（09-07 OOM 教训）。
-            source = (dto.source as? PluginTtsSource)?.let { if (plugin != null) it.copy(plugin = plugin) else it }
-                ?: dto.source,
+            // 12-09：试听草稿的「插件层」值在未保存时也要能听见——把 override 叠进注入的插件副本。
+            // 配置项层走 dto.audioParams（草稿已写入手里的 systts），全局层以「已应用值」为准
+            //（全局语速/音量来自 speedUserScale/volumeUserScale 的 provider，草稿态不覆盖，点应用后即生效）。
+            source = (dto.source as? PluginTtsSource)?.let { src ->
+                val withPlugin = if (plugin != null) src.copy(plugin = plugin) else src
+                if (pluginParamsOverride != null && withPlugin.plugin != null)
+                    withPlugin.copy(plugin = withPlugin.plugin!!.copy(
+                        audioParams = pluginParamsOverride,
+                    ))
+                else withPlugin
+            } ?: dto.source,
         ),
         plugin = plugin,
         pluginRoute = route,
