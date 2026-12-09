@@ -554,7 +554,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         //（真机 04:48:38：获取成功 142.6 KB 后 1.001 秒判超时，整段落成空音频）。
         // ⚠️ 实际生效值还要被外层 penBudgetMs 的剩余量夹住（见 DECODE_FLOOR_MS 注释），
         // 这里不额外抬高段预算，不变式（段 60 / 保险丝 65）不变。
-        val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(DECODE_FLOOR_MS)
+        // ===== 12-10 自查修（Q2）=====
+        // 这里原来无条件 coerceAtLeast(DECODE_FLOOR_MS=3s)。DECODE_FLOOR_MS 的本意是
+        // 「取流已成功、音频已在手，别 1 秒内把它砍死」（见上方 04:48:38 案例），
+        // 但它同时兜住了**链尾**：段剩余已耗尽时，第 2/3 次尝试仍各拿 3 秒，
+        // 既几乎必然失败（3 秒合成不出一句 24 字），又把总时长顶出段预算。
+        // 现在分两种情况：
+        //   · 段预算还有富余（leftBySegment 明显为正）⇒ 照旧给 3 秒下限，保护已到手的音频；
+        //   · 段预算已耗尽（leftBySegment <= 0）⇒ 只给 200ms 救援窗，
+        //     与 penBudgetMs 段尾「200ms 救援窗」同一口径，不再白烧 3 秒。
+        // leftByFormula 的下限保留（它是本笔自己的账，与段无关）。
+        val tailWindowMs =
+            if (segmentDeadlineMs > 0 && leftBySegment <= 0) 200L else DECODE_FLOOR_MS
+        val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(tailWindowMs)
         val decodeStartMs = SystemClock.elapsedRealtime()
         val processResult = try {
             withTimeout(attemptLeftMs) {
