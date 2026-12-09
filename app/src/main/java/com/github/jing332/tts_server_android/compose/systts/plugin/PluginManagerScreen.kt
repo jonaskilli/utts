@@ -316,12 +316,27 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
 
     val navController = LocalNavController.current
 
-    // 12-06 用户令「配置项和插件还有全局音频参数设置都不要了，直接去根」：
-    // 插件音频参数对话框整体移除。插件层的语速/音量/音高不再手调——
-    // 语速由语速均衡按发音人自动拉平，音量由响度均衡拉平 + 总音量调节，
-    // 音高不再暴露（恒 1.0）。Plugin.audioParams 字段保留（Room 内嵌列，
-    // 删列要升库重建表，风险大于收益），但已无任何 UI 可改、也不参与计算。
-    // 下方的 onAudioParams 回调仍由调用方传入，这里改为空实现（不再弹窗）。
+    // 12-09 用户令「形式和位置都不用变，改到拉平之后」：插件音频参数对话框恢复。
+    var showAudioParamsDialog by remember { mutableStateOf<Plugin?>(null) }
+    if (showAudioParamsDialog != null) {
+        val plugin = showAudioParamsDialog!!
+        PluginAudioParamsDialog(
+            initialParams = plugin.audioParams,
+            onDismissRequest = { showAudioParamsDialog = null },
+            onConfirm = { newParams ->
+                // ⚠️ 单列 UPDATE：整行 @Update 会把插件 JS（code）一起写回，
+                // code 为空时即静默清空（11-15 实锤）。
+                dbm.pluginDao.updateAudioParams(plugin.pluginId, newParams)
+                // 卡片"插件语速/音量"显示缓存失效（PluginDescriptor）
+                com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
+                    .invalidatePluginParamsCache(plugin.pluginId)
+                // 通知服务更新配置，使插件音频参数立即生效
+                SystemTtsService.notifyUpdateConfig()
+                showAudioParamsDialog = null
+                context.longToast(R.string.plugin_audio_params_saved)
+            }
+        )
+    }
 
     fun onEdit(plugin: Plugin = Plugin()) {
         sharedVM.put(NavRoutes.PluginEdit.KEY_DATA, plugin)
@@ -923,7 +938,7 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
                         },
                         onEdit = { onEdit(item) },
                         onSetVars = { showVarsSettings = item },
-                        onAudioParams = { /* 12-06：插件音频参数已下线，不再弹窗 */ },
+                        onAudioParams = { showAudioParamsDialog = item },
                         onDelete = { showDeleteDialog = item },
                         onClear = {
                             PluginManager(item).clearCache()
