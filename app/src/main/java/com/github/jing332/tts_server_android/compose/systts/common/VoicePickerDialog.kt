@@ -89,6 +89,7 @@ import com.github.jing332.tts_server_android.compose.systts.role.genderDotColor
 import com.github.jing332.tts.TaggedTtsPreviewPlayer
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.conf.coerceToRateRange
 import com.github.jing332.tts_server_android.compose.SharedViewModel
 import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
 import com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
@@ -282,9 +283,9 @@ fun VoicePickerDialog(
     // ===== 本地编辑草稿：各维度「应用」才落库 =====
     var displayName by remember(entity.id) { mutableStateOf(entity.displayName) }
     var voice by remember(entity.id) { mutableStateOf(source?.voice ?: "") }
-    var speed by remember(entity.id) { mutableStateOf(config.audioParams.speed) }
-    var volume by remember(entity.id) { mutableStateOf(config.audioParams.volume) }
-    var pitch by remember(entity.id) { mutableStateOf(config.audioParams.pitch) }
+    var speed by remember(entity.id) { mutableStateOf(config.audioParams.speed.coerceToRateRange()) }
+    var volume by remember(entity.id) { mutableStateOf(config.audioParams.volume.coerceToRateRange()) }
+    var pitch by remember(entity.id) { mutableStateOf(config.audioParams.pitch.coerceToRateRange()) }
 
     // 换声两段式（用户 09-08）：点候选行=暂存选中（不落库），底部「确认」键才生效——
     // 即点即改的 Toast 反馈太弱且易误触；未确认选择在关闭面板时自然丢弃
@@ -516,9 +517,11 @@ fun VoicePickerDialog(
         }
     }
 
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.audioParamsSpeed) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.audioParamsVolume) }
-    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
+    // 12-10 订正（第 5 处漏恢复）：全局层语速/音量原来读 audioParamsSpeed/Volume —— 那两个字段
+    // 已无消费方（播放读 speedUserScale/volumeUserScale），面板于是永远从 1.00 起播、调完也不回显。
+    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale.coerceToRateRange()) }
+    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale.coerceToRateRange()) }
+    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch.coerceToRateRange()) }
 
     // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
     var cfgDirty by remember(entity.id) { mutableStateOf(false) }
@@ -2047,7 +2050,8 @@ private fun LaunchedEffectOnce(key: Any?, block: suspend kotlinx.coroutines.Coro
     androidx.compose.runtime.LaunchedEffect(key) { block() }
 }
 
-private fun snapParam(v: Float): Float = (kotlin.math.round(v * 100f) / 100f)
+private fun snapParam(v: Float): Float =
+    (kotlin.math.round(v * 100f) / 100f).coerceToRateRange()   // 12-10：顺带夹到实际生效区间（库里有 0.1/3.0 旧值）
 
 /**
  * 行末 ⋮ 菜单（换声弹窗的候选行与顶部「当前发音人」行、**角色列表角色行**共用，

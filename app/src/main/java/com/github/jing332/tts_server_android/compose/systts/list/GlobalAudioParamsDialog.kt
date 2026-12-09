@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.conf.coerceToRateRange
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 
@@ -49,9 +50,9 @@ import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 fun GlobalAudioParamsDialog(onDismissRequest: () -> Unit) {
     // 草稿制（沿用 09-11 口径）：拖动只改本地草稿，点「应用」才落盘并通知服务，
     // 「取消」可丢弃改动。直接绑 DataSaver 的话拖一下就存盘、无法反悔。
-    var speed by remember { mutableFloatStateOf(SysTtsConfig.speedUserScale) }
-    var volume by remember { mutableFloatStateOf(SysTtsConfig.volumeUserScale) }
-    var pitch by remember { mutableFloatStateOf(SysTtsConfig.audioParamsPitch) }
+    var speed by remember { mutableFloatStateOf(SysTtsConfig.speedUserScale.coerceToRateRange()) }
+    var volume by remember { mutableFloatStateOf(SysTtsConfig.volumeUserScale.coerceToRateRange()) }
+    var pitch by remember { mutableFloatStateOf(SysTtsConfig.audioParamsPitch.coerceToRateRange()) }
 
     BasicAudioParamsDialog(
         title = { Text(stringResource(id = R.string.audio_params_settings)) },

@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.github.jing332.compose.widgets.LabelSlider
 import com.github.jing332.tts.SpeakerRateComposer
+import com.github.jing332.tts_server_android.conf.coerceToRateRange
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
 
@@ -154,4 +155,5 @@ internal fun LayerSlider(label: String, value: Float, onValueChange: (Float) -> 
  * 滑杆值去噪：0.01 步进对齐，避免浮点尾数（如 1.2000001）写进 JSON。
  * 同包顶层函数，调用方（弹窗/面板）无需 import 直接使用。
  */
-internal fun snap(v: Float): Float = (kotlin.math.round(v * 100f) / 100f)
+internal fun snap(v: Float): Float =
+    (kotlin.math.round(v * 100f) / 100f).coerceToRateRange()   // 12-10：与装配夹幅一致，库里的 0.1/3.0 旧值不准写回

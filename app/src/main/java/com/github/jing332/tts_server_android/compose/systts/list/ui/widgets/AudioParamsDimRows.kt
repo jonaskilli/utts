@@ -37,6 +37,7 @@ import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.conf.coerceToRateRange
 import com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
@@ -97,17 +98,17 @@ fun AudioParamsDimRows(
     var expanded by remember(systemTts.id) { mutableStateOf(false) }
 
     // 三层草稿（三维共用一份；展开哪层就调哪层）
-    var speed by remember(systemTts.id) { mutableStateOf(config.audioParams.speed) }
-    var volume by remember(systemTts.id) { mutableStateOf(config.audioParams.volume) }
-    var pitch by remember(systemTts.id) { mutableStateOf(config.audioParams.pitch) }
-    var pluginSpeed by remember { mutableStateOf(plugin?.audioParams?.speed ?: 1f) }
-    var pluginVolume by remember { mutableStateOf(plugin?.audioParams?.volume ?: 1f) }
-    var pluginPitch by remember { mutableStateOf(plugin?.audioParams?.pitch ?: 1f) }
+    var speed by remember(systemTts.id) { mutableStateOf(config.audioParams.speed.coerceToRateRange()) }
+    var volume by remember(systemTts.id) { mutableStateOf(config.audioParams.volume.coerceToRateRange()) }
+    var pitch by remember(systemTts.id) { mutableStateOf(config.audioParams.pitch.coerceToRateRange()) }
+    var pluginSpeed by remember { mutableStateOf((plugin?.audioParams?.speed ?: 1f).coerceToRateRange()) }
+    var pluginVolume by remember { mutableStateOf((plugin?.audioParams?.volume ?: 1f).coerceToRateRange()) }
+    var pluginPitch by remember { mutableStateOf((plugin?.audioParams?.pitch ?: 1f).coerceToRateRange()) }
     // 12-09：全局层不再另立一套字段，直接接到现行「总调节」上（⋮ 全局音频参数里的同一对滑杆），
     // 避免"两处都能调全局语速/音量、却只有一处生效"的分裂。音高暂时只由这里管（audioParamsPitch）。
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale) }
-    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
+    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale.coerceToRateRange()) }
+    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale.coerceToRateRange()) }
+    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch.coerceToRateRange()) }
 
     // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
     var cfgDirty by remember(systemTts.id) { mutableStateOf(false) }

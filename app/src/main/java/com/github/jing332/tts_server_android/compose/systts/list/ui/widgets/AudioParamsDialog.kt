@@ -36,6 +36,7 @@ import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.PreviewState
 import com.github.jing332.tts.TaggedTtsPreviewPlayer
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.conf.coerceToRateRange
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
@@ -73,15 +74,15 @@ fun AudioParamsDialog(
     val plugin = source?.let { dbm.pluginDao.getByPluginId(it.pluginId) }
 
     // 三层草稿（音高三层齐全，09-10）
-    var speed by remember(systemTts.id) { mutableStateOf(config.audioParams.speed) }
-    var volume by remember(systemTts.id) { mutableStateOf(config.audioParams.volume) }
-    var pitch by remember(systemTts.id) { mutableStateOf(config.audioParams.pitch) }
-    var pluginSpeed by remember { mutableStateOf(plugin?.audioParams?.speed ?: 1f) }
-    var pluginVolume by remember { mutableStateOf(plugin?.audioParams?.volume ?: 1f) }
-    var pluginPitch by remember { mutableStateOf(plugin?.audioParams?.pitch ?: 1f) }
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale) }
-    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
+    var speed by remember(systemTts.id) { mutableStateOf(config.audioParams.speed.coerceToRateRange()) }
+    var volume by remember(systemTts.id) { mutableStateOf(config.audioParams.volume.coerceToRateRange()) }
+    var pitch by remember(systemTts.id) { mutableStateOf(config.audioParams.pitch.coerceToRateRange()) }
+    var pluginSpeed by remember { mutableStateOf((plugin?.audioParams?.speed ?: 1f).coerceToRateRange()) }
+    var pluginVolume by remember { mutableStateOf((plugin?.audioParams?.volume ?: 1f).coerceToRateRange()) }
+    var pluginPitch by remember { mutableStateOf((plugin?.audioParams?.pitch ?: 1f).coerceToRateRange()) }
+    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale.coerceToRateRange()) }
+    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale.coerceToRateRange()) }
+    var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch.coerceToRateRange()) }
 
     // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
     var cfgDirty by remember(systemTts.id) { mutableStateOf(false) }
@@ -298,9 +299,10 @@ internal fun computeFinalParams(
     val pVolume = if (hasPluginLayer) pluginVolume else 1f
     val pPitch = if (hasPluginLayer) pluginPitch else 1f
     return AudioParams(
-        speed = cfgSpeed * pSpeed * globalSpeed,
-        volume = cfgVolume * pVolume * globalVolume,
-        pitch = cfgPitch * pPitch * globalPitch,
+        // 夹到生效区间（与 SpeakerRateComposer 一致）：显示值必须等于实际听到的值
+        speed = (cfgSpeed * pSpeed * globalSpeed).coerceToRateRange(),
+        volume = (cfgVolume * pVolume * globalVolume).coerceToRateRange(),
+        pitch = (cfgPitch * pPitch * globalPitch).coerceToRateRange(),
     )
 }
 // snap() 复用同包 AudioParamsDimensionSection.kt 的顶层定义（勿在本文件重复定义，同包重名会重载歧义）
