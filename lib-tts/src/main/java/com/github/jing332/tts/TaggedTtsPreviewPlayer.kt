@@ -6,6 +6,8 @@ import com.github.jing332.common.audio.AudioPlayer
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
+import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
 import kotlinx.coroutines.CancellationException
