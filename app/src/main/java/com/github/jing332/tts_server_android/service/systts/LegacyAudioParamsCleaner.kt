@@ -4,6 +4,7 @@ import android.content.Context
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
+import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.app
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -41,8 +42,15 @@ object LegacyAudioParamsCleaner {
     /** 标记专用 SharedPreferences 名 */
     private const val MARKER_PREF = "migration_flags"
 
-    /** 执行标记：存在即表示已清理过，避免每次启动都全表扫描 */
-    private const val MARKER_KEY = "legacyAudioParamsCleaned"
+    /**
+     * 执行标记：存在即表示已清理过，避免每次启动都全表扫描。
+     *
+     * 12-09 升到 V2：V1（`legacyAudioParamsCleaned`）只清了 audioParams 三处，
+     * **漏了每份配置 `source` 对象里自带的 speed/volume/pitch**（用户 12-09 贴出的
+     * `"source": { …, "speed": 1.1, "volume": 1.1, "pitch": 1.1 }` 即残留）。
+     * 换新键才能对已升级过的设备重跑一次。
+     */
+    private const val MARKER_KEY = "legacyAudioParamsCleanedV2"
 
     /**
      * 执行清理（已执行过则直接返回）。
@@ -58,19 +66,33 @@ object LegacyAudioParamsCleaner {
         var touchedPlugins = 0
         var touchedGlobal = false
         runCatching {
-            // ── 1. 配置列表：把每条 config 里的 audioParams 重置为默认 ──
+            // ── 1. 配置列表：audioParams + **source 自带的三项** 一起归默认 ──
+            //
+            // ⚠️ V1 只清了 audioParams，漏了 source（PluginTtsSource/LocalTtsSource 的
+            // speed/volume/pitch 字段），用户 12-09 在配置 JSON 里仍能看到 "speed": 1.1。
+            // 这两处都要清：audioParams 属「配置项层」，source 里的三项属「插件/引擎层」。
             runCatching {
                 val all = dbm.systemTtsV2.getAllGroupWithTts().flatMap { it.list }
                 val dirty = all.mapNotNull { item ->
                     val dto = item.config as? TtsConfigurationDTO ?: return@mapNotNull null
-                    if (dto.audioParams == AudioParams()) return@mapNotNull null
-                    item.apply { config = dto.copy(audioParams = AudioParams()) }
+                    // 只有 PluginTtsSource 带这三个字段；LocalTtsSource/其它 source 没有（别乱加分支）
+                    val cleanSource = (dto.source as? PluginTtsSource)?.let { src ->
+                        if (src.speed != 1f || src.volume != 1f || src.pitch != 1f)
+                            src.copy(speed = 1f, volume = 1f, pitch = 1f) else null
+                    }
+                    if (dto.audioParams == AudioParams() && cleanSource == null) return@mapNotNull null
+                    item.apply {
+                        config = dto.copy(
+                            audioParams = AudioParams(),
+                            source = cleanSource ?: dto.source
+                        )
+                    }
                 }
                 if (dirty.isNotEmpty()) {
                     dbm.systemTtsV2.update(*dirty.toTypedArray())
                     touchedConfigs = dirty.size
                 }
-            }.onFailure { logger.warn(it) { "clean config audioParams failed" } }
+            }.onFailure { logger.warn(it) { "clean config audioParams/source failed" } }
 
             // ── 2. 插件表：只改 audioParams 这一列 ──
             //

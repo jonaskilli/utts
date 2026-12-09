@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import com.github.jing332.common.audio.exo.SampleRateResampleProcessor
 import com.github.jing332.common.utils.rootCause
+import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.StreamProcessorError.AudioDecoding
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
@@ -134,6 +135,15 @@ internal class DefaultResultProcessor(
 
     private val sonicAudioProcessor by lazy { com.github.jing332.common.audio.exo.SonicAudioProcessor() }
     private val skipAudioProcessor by lazy { silenceSkippingAudioProcessor() }
+    /**
+     * 最终倍率夹幅（12-09）：三层手调解封后，语速/音量/音高各层相乘可能叠加到极端值，
+     * 超出这个范围 Sonic 会明显失真、音量会削波。夹幅只防手滑，不参与默认值计算。
+     */
+    private companion object {
+        const val MIN_FINAL_RATE = 0.5f
+        const val MAX_FINAL_RATE = 2.0f
+    }
+
     private val loudnessAudioProcessor by lazy { LoudnessAudioProcessor() }
 
     /**
@@ -300,15 +310,28 @@ internal class DefaultResultProcessor(
             //   正确做法：均衡照常施加（它加的是"还差多少"），
             //   而**用户总调节**也同样照加——两者都是乘性倍率，与插件内部怎么处理无关。
             //   唯一保留的语义是：不把配置项里的旧 speed 值传下去（已不存在）。
-            val effectiveSpeed = speedInfo.speed
-            // 诊断行（12-06 二稿）：把「最终施加的语速倍率」与「是否已学到该发音人」打进日志。
-            // 一稿缺这行，出现「统一后反而更慢」时只能靠事后反推缓存音频才定位到门限问题。
+            // ===== 12-09 用户令：三层手调加回来，但改为「乘在拉平之后」=====
+            // 形式与位置照旧（插件层 / 配置项层 / 全局层，各有语速·音量·音高），
+            // 但它们不再是"替代拉平"的手调，而是**拉平之后的个体微调**：
+            //   语速 = 拉平增益 × 全局总调节 × 插件层 × 配置项层
+            //   音量 = 响度增益 × 全局总音量 × 插件层 × 配置项层
+            //   音高 = 插件层 × 配置项层（无拉平，恒 1.0 起步）
+            // 旧模型的问题（"乘同一个数不改变差异"）在这里不成立：拉平先做，微调只管个体。
+            // 旧值已在启动时由 LegacyAudioParamsCleaner V2 清零（含 source 里的三项），
+            // 所以这里读到的默认都是 1.0，用户不动就完全等于改动前。
+            val pluginSource = config.source as? PluginTtsSource
+            val pluginSpeed = pluginSource?.speed ?: 1f
+            val pluginVolume = pluginSource?.volume ?: 1f
+            val pluginPitch = pluginSource?.pitch ?: 1f
+            val cfgParams = config.audioParams
+            val effectiveSpeed = (speedInfo.speed * pluginSpeed * cfgParams.speed).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
+            val effectiveVolume = (pluginVolume * cfgParams.volume).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
+            val effectivePitch = (pluginPitch * cfgParams.pitch).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
+            // 诊断行：最终倍率 + 各层来源，出问题一眼看出是哪一层在动。
             logger.debug {
-                "speed apply: speaker=${speedInfo.speakerKey} speed=%.3f learned=%s"
-                    .format(effectiveSpeed, speedInfo.learned)
+                "speed apply: speaker=${speedInfo.speakerKey} speed=%.3f (balance=%.3f × plugin=%.2f × cfg=%.2f) learned=%s"
+                    .format(effectiveSpeed, speedInfo.speed, pluginSpeed, cfgParams.speed, speedInfo.learned)
             }
-            val effectiveVolume = 1f   // 音量改由「响度均衡 + 总音量」接管
-            val effectivePitch = 1f    // 音高不再暴露
             val needsLoudness = loudnessInfo.gain != 1f
             // 用户总音量（拉平之后）：1.0 = 不处理，避免无谓的处理器开销
             val outputVolume = SpeakerOutputVolumeManager.currentVolume()
