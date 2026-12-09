@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.github.jing332.database.entities.systts.AudioParams
+import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.compose.widgets.AppDialog
 import com.github.jing332.tts_server_android.compose.systts.list.FloatSlider
@@ -43,7 +44,8 @@ fun PluginAudioParamsDialog(
                     label = "语速",
                     value = speed,
                     onValueChange = { speed = it },
-                    valueRange = 0.1f..3f,
+                    // 12-10：范围收到实际生效区间（装配夹幅 0.5~2.0），消掉两端死区
+                    valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
                     step = 0.05f,
                     valueFormatter = { "%.2f".format(it) }
                 )
@@ -52,7 +54,7 @@ fun PluginAudioParamsDialog(
                     label = "音量",
                     value = volume,
                     onValueChange = { volume = it },
-                    valueRange = 0.1f..3f,
+                    valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
                     step = 0.05f,
                     valueFormatter = { "%.2f".format(it) }
                 )
@@ -61,7 +63,7 @@ fun PluginAudioParamsDialog(
                     label = "音高",
                     value = pitch,
                     onValueChange = { pitch = it },
-                    valueRange = 0.1f..3f,
+                    valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
                     step = 0.05f,
                     valueFormatter = { "%.2f".format(it) }
                 )

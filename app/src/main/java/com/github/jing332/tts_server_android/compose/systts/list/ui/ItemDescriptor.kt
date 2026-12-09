@@ -31,4 +31,11 @@ abstract class ItemDescriptor {
     open val type: String = "type"
     open val tagName: String = "tag"
     open val standby: Boolean = false
+
+    /**
+     * 卡片参数行「最终：语速x，音量y，音高z」——三层（配置项×插件×全局）乘积，
+     * 与音频参数弹窗终值行、日志参数段同一口径（12-09 恢复三层时补回）。
+     * 空串 = 这张卡片不显示参数行（BGM 等不参与三层的配置）。
+     */
+    open val audioParamsLine: String = ""
 }

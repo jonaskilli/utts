@@ -3652,6 +3652,7 @@ internal fun ListManagerScreen(
                                         },
                                         desc = descriptor.desc,
                                         params = descriptor.bottom,
+                                        audioParamsLine = descriptor.audioParamsLine,
                                         onClick = { showQuickEdit = item },
                                         onLongClick = { switchSpeechTarget(item) },
                                         onCopy = {
@@ -3898,6 +3899,7 @@ internal fun ListManagerScreen(
                                                     },
                                                     desc = descriptor.desc,
                                                     params = descriptor.bottom,
+                                                    audioParamsLine = descriptor.audioParamsLine,
                                                     onClick = { showQuickEdit = item },
                                                     onLongClick = { switchSpeechTarget(item) },
                                                     onCopy = {

@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.github.jing332.compose.widgets.LabelSlider
+import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.SoftSegmentedTextToggle
 
@@ -140,7 +141,11 @@ internal fun LayerSlider(label: String, value: Float, onValueChange: (Float) -> 
         text = "$label：%.2f".format(value),
         value = value,
         onValueChange = onValueChange,
-        valueRange = 0.1f..3f,
+        // 12-10 用户令「滑杆应用修掉」：范围收到**实际生效区间**。
+        // 装配处 SpeakerRateComposer 把终值夹在 MIN_RATE~MAX_RATE（0.5~2.0），
+        // 旧范围 0.1~3 有两端死区——拖到 2.0 以上、0.5 以下完全没变化，看着像坏了。
+        // 09-10 曾拍板「下限 0.1 不改」，那是在没有夹幅的年代；现在统一到夹幅本身。
+        valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
         step = 0.05f,
     )
 }

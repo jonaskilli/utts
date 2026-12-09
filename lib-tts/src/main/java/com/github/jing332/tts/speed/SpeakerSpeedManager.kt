@@ -604,12 +604,19 @@ object SpeakerSpeedManager {
      *
      * 未学过且拿不到插件基准（冷启动）时，退回同插件均值先验 → 用户总调节。
      */
-    fun speedFor(config: TtsConfiguration?): SpeedInfo {
-        if (config == null || !enabledProvider()) {
+    fun speedFor(config: TtsConfiguration?, userOverride: Float? = null): SpeedInfo {
+        // 用户总调节（全局层）优先取 override —— 试听链要能听见「滑杆草稿」而不必先点应用
+        //（用户 12-10：拖完滑杆点 ▶/🎧 就该听到草稿值）。override=null 时读已应用的配置。
+        val user = (userOverride ?: userSpeedProvider()).takeIf { it > 0f } ?: 1f
+        if (config == null) {
             return SpeedInfo(speakerKey(config), 1f, false)
         }
+        if (!enabledProvider()) {
+            // 12-10 订正：均衡关闭只该停掉「按发音人拉平」，**不该连带把用户的整体语速关掉**。
+            // 旧写法这里返回 1f ⇒ 关掉语速均衡时全局语速滑杆完全无效（拖了没反应）。
+            return SpeedInfo(speakerKey(config), user, false)
+        }
         val key = speakerKey(config)
-        val user = userSpeedProvider().takeIf { it > 0f } ?: 1f
         val stat = stats()[key]
         val pluginCps = coherentPluginCps(key)
         val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }

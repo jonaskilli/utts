@@ -367,7 +367,7 @@
     <string name="speed_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
     <string name="speed_reset_confirm">将清空 %1$d 个发音人的语速学习数据，下次播放会重新开始学习。确定继续吗？</string>
     <string name="global_audio_params">全局音频参数</string>
-    <string name="global_audio_params_entry_summary">音量与语速在统一之后再整体微调</string>
+    <string name="global_audio_params_entry_summary">语速、音高、音量三项整体微调（语速与音量在拉平之后）</string>
     <string name="global_audio_params_caption">在所有发音人对齐之后再整体微调。两处入口（菜单 ⋮ 与设置页）改的是同一份配置。</string>
     <string name="global_volume">整体音量</string>
     <string name="global_volume_hint">音量已统一，这里再整体放大或缩小</string>

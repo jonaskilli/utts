@@ -22,13 +22,12 @@ internal class TtsRepository(
      */
     override fun getTts(id: Long): TtsConfiguration? {
         val systts = dbm.systemTtsV2.get(id) ?: return null
-        // 12-06 重构：全局音频参数不再参与解析（三层手调模型作废），传默认值即可
-        return resolveTtsPlayback(systts, AudioParams())?.configuration
+        // 12-10：resolveTtsPlayback 已无 globalParams 形参（全局层由 provider 施加）
+        return resolveTtsPlayback(systts)?.configuration
     }
 
     override fun getAllTts(): Map<Long, TtsConfiguration> {
-        // 12-06 重构：全局音频参数不再参与解析，见 resolveTtsPlayback 注释
-        val globalParams = AudioParams()
+        // 12-10：全局层由 provider 施加，解析不需要全局 AudioParams（形参已删）
         val groups = dbm.systemTtsV2.getAllGroupWithTts()
         val allItems = groups.flatMap { it.list }
 
@@ -42,7 +41,7 @@ internal class TtsRepository(
         val resolvedById = allItems.asSequence()
             .filter { it.isEnabled }
             .associate { item ->
-                item.id to resolveTtsPlayback(item, globalParams, pluginMeta)
+                item.id to resolveTtsPlayback(item, pluginMeta)
             }
         fun configurationFor(item: SystemTtsV2): TtsConfiguration? = resolvedById[item.id]?.configuration
 

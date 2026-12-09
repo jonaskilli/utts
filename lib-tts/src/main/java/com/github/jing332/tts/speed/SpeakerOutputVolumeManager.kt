@@ -6,7 +6,7 @@ package com.github.jing332.tts.speed
  * ## 为什么要单独一个对象
  *
  * 音量总调节的值存在 app 模块（SharedPreferences），而消费点在 lib-tts 的处理链里。
- * 两者之间用 provider 回调连起来（与 TtsPreviewConfig.globalAudioParamsProvider 同款做法），
+ * 两者之间用 provider 回调连起来（同 SpeakerSpeedManager / SpeakerGlobalPitchTrim 的做法），
  * lib-tts 不反向依赖 app 模块。
  *
  * ## 它与响度均衡的关系（三层必须分清）
@@ -33,5 +33,6 @@ object SpeakerOutputVolumeManager {
      * ≤0 视为无效（用户拖到 0 会完全静音且难以理解），按 1.0 处理；
      * 上限由 OutputVolumeAudioProcessor 内部夹到 2.0。
      */
-    fun currentVolume(): Float = volumeProvider().takeIf { it > 0f } ?: 1f
+    fun currentVolume(override: Float? = null): Float =
+        (override ?: volumeProvider()).takeIf { it > 0f } ?: 1f
 }

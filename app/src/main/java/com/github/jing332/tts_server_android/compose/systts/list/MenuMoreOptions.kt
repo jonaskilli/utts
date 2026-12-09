@@ -72,7 +72,7 @@ internal fun MenuMoreOptions(
     val context = LocalContext.current
     val activity = remember { context.asAppCompatActivity() }
 
-    // 全局音频参数（12-06 重做：只剩「整体音量 / 整体语速」两个滑杆，见弹窗类注释）
+    // 全局音频参数（= 三层模型的全局层，12-09 恢复为语速/音量/音高三滑杆，见弹窗类注释）
     var showAudioParamsDialog by remember { mutableStateOf(false) }
     if (showAudioParamsDialog)
         GlobalAudioParamsDialog {
@@ -113,12 +113,11 @@ internal fun MenuMoreOptions(
         // 「以前一直都没改过，就这两天开始改的」，甲案上移+收敛删除整个撤销）。
         // 替换规则仍是混合体：点行进替换规则页、点勾选框控总开关（唯一落点）
         HorizontalDivider()
-        // 12-06 用户令：「主界面三个点全局音频参数菜单（仿照以前），但是这个键你在设置页也加一个」
-        // ——菜单入口恢复，但**内容与语义全新**：不再是旧三层手调里的"全局层"，
-        // 而是「拉平之后的整体调节」两个滑杆（整体音量 / 整体语速）。
-        // 音高不再暴露；配置项与插件级的音频参数入口仍然保持下线（去根）。
+        // 全局音频参数 = 三层模型的「全局层」（12-06 曾砍成两滑杆，12-09 随三层恢复为原版三滑杆：
+        // 语速/音量/音高，0.1~3，与三层弹窗的「全局」段同一份配置、同一区间）。
+        // 文案键沿用 12-06 前的 audio_params_settings（与弹窗标题一致）。
         DropdownMenuItem(
-            text = { Text(stringResource(id = R.string.global_audio_params)) },
+            text = { Text(stringResource(id = R.string.audio_params_settings)) },
             onClick = { showAudioParamsDialog = true },
             leadingIcon = {
                 Icon(Icons.Default.Speed, null)

@@ -69,10 +69,13 @@ fun localPlaybackParamsFor(configuration: TtsConfiguration): AudioParams {
  */
 fun resolveTtsPlayback(
     entity: SystemTtsV2,
-    globalParams: AudioParams,
     pluginCache: Map<String, Plugin>? = null,
     pluginParamsOverride: AudioParams? = null,
 ): ResolvedTtsPlayback? {
+    // 12-10：原第二个形参 globalParams 在函数体里一次都没用过（全局层的语速/音量/音高
+    // 分别由 SpeakerSpeedManager / SpeakerOutputVolumeManager / SpeakerGlobalPitchTrim
+    // 的 provider 施加），传进来的值纯属摆设——试听草稿也因此一直传不进全局层。
+    // 现已删除形参；全局层的「草稿覆盖」改在试听链的 gain 计算处显式传入（见 TaggedTtsPreviewPlayer）。
     val dto = entity.config as? TtsConfigurationDTO ?: return null
     val plugin = when (val source = dto.source as? PluginTtsSource) {
         null -> null

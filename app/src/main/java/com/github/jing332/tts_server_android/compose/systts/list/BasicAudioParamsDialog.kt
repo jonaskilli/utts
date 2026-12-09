@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.compose.widgets.AppDialog
 import com.github.jing332.compose.widgets.LabelSlider
@@ -24,17 +25,17 @@ fun BasicAudioParamsDialog(
     onReset: () -> Unit,
 
     defaultSpeed: Float = 0f,
-    speedRange: ClosedFloatingPointRange<Float> = 0.1f..3f,
+    speedRange: ClosedFloatingPointRange<Float> = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
     speed: Float,
     onSpeedChange: (Float) -> Unit,
 
     defaultVolume : Float = 0f,
-    volumeRange: ClosedFloatingPointRange<Float> = 0.1f..3f,
+    volumeRange: ClosedFloatingPointRange<Float> = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
     volume: Float,
     onVolumeChange: (Float) -> Unit,
 
     defaultPitch: Float = 0f,
-    pitchRange: ClosedFloatingPointRange<Float> = 0.1f..3f,
+    pitchRange: ClosedFloatingPointRange<Float> = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
     pitch: Float,
     onPitchChange: (Float) -> Unit,
 

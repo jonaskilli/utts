@@ -2,6 +2,8 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
+import com.github.jing332.common.utils.toParamText
+import com.github.jing332.tts_server_android.conf.finalAudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.source.LocalTtsSource
 import com.github.jing332.tts_server_android.R
@@ -16,10 +18,21 @@ class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     // bottom 只放采样率段；两者由 Item 合成一行「采样率 · voice id … 插件名」。
     override val desc: String
         get() {
-            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积。
-            // 12-06 二稿（用户令）：连那句「语速与音量已自动统一」说明也撤除（同 PluginDescriptor），
-            // 只留 voice id。
+            // 12-06 曾把参数行整体撤除（当时三层下线）；12-09 恢复三层后参数行放回
+            // 独立的 [audioParamsLine]，不再塞进 desc 的 <br>（卡片行是单行 HtmlText，会被截掉）。
             return source.voice.limitLength(20, "…")
+        }
+
+    // 卡片参数行：本地 TTS 无插件层，终值 = 配置项层 × 全局层
+    override val audioParamsLine: String
+        get() {
+            val p = finalAudioParams(config.audioParams, null)
+            return context.getString(
+                R.string.audio_params_final,
+                p.speed.toParamText(),
+                p.volume.toParamText(),
+                p.pitch.toParamText(),
+            )
         }
 
 

@@ -1184,8 +1184,20 @@ private fun Item(
                                     }
                                 )
 
-                            // 12-06 用户令「插件音频参数设置也不要了，直接去根」：
-                            // 插件⋮菜单里的「插件音频参数」项已移除，不再有手调入口。
+                            // 插件音频参数（用户 09-12 拍板：紧跟编辑类，有「设置变量」时为第 3、否则第 2）
+                            // ⚠️ 12-09 恢复三层时漏补的就是这条：弹窗（PluginAudioParamsDialog）与
+                            // showAudioParamsDialog 状态都补回来了，但菜单项没补 ⇒ 弹窗成了死入口，
+                            // 用户报「插件三个点没有音频参数」。补回后插件层才真能调。
+                            DropdownMenuItem(
+                                text = { Text(stringResource(id = R.string.plugin_audio_params)) },
+                                onClick = {
+                                    showOptions = false
+                                    onAudioParams()
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.VolumeUp, stringResource(R.string.plugin_audio_params))
+                                }
+                            )
 
                             // 音色分类入库（原「按插件音色分类入库」，10-10 用户令改名）：遍历插件的全部音色分类，将各分类下音色批量导入所选分组
                             if (plugin != null)

@@ -2,12 +2,14 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
+import com.github.jing332.common.utils.toParamText
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.R
+import com.github.jing332.tts_server_android.conf.finalAudioParams
 
 class PluginDescriptor(
     val context: Context,
@@ -44,11 +46,33 @@ class PluginDescriptor(
     // bottom 只负责采样率段（裸 PCM 才有值，带音频头返回空串）。
     override val desc: String
         get() {
-            // 12-06 重构：三层手调模型作废，卡片不再显示「配置×插件×全局」乘积。
-            // 12-06 二稿（用户令）：连「语速与音量已自动统一，见设置 → 全局音频参数」
-            // 这句说明也删掉——每张卡片都重复一遍，把本来就窄的卡片行占满，
-            // 用户已经知道有统一这件事。参数行整体撤除，只留 voice id。
+            // 12-06 曾把参数行整体撤除（当时三层下线）；12-09 恢复三层后参数行放回
+            // 独立的 [audioParamsLine]，不再塞进 desc 的 <br>（卡片行是单行 HtmlText，会被截掉）。
             return source.voice.limitLength(20, "…")
+        }
+
+    /**
+     * 卡片参数行「最终：语速x，音量y，音高z」= 配置项层 × 插件层 × 全局层。
+     *
+     * 与音频参数弹窗的终值行、日志发音人参数段**同一口径**（[finalAudioParams]）。
+     * 全局层读的是现行「总调节」字段（speedUserScale/volumeUserScale/audioParamsPitch），
+     * 不是已无消费方的 audioParamsSpeed/Volume —— 否则卡片会显示不生效的数。
+     */
+    override val audioParamsLine: String
+        get() {
+            val pluginParams = synchronized(pluginParamsCache) {
+                // 轻量元数据查询：列表滚动首次命中逐插件触发，SELECT * 会把 5MB+ JS 读进 CursorWindow
+                pluginParamsCache.getOrPut(source.pluginId) {
+                    dbm.pluginDao.getMetaByPluginId(source.pluginId)?.audioParams ?: AudioParams()
+                }
+            }
+            val p = finalAudioParams(cfg.audioParams, pluginParams)
+            return context.getString(
+                R.string.audio_params_final,
+                p.speed.toParamText(),
+                p.volume.toParamText(),
+                p.pitch.toParamText(),
+            )
         }
 
     override val bottom: String

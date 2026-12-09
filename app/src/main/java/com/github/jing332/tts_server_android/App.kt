@@ -117,11 +117,15 @@ class App : Application() {
         }
 
         SystemTtsV2.Converters.json = AppConst.jsonBuilder
-        // 12-06 重构：三层手调模型作废后，全局音频参数（audioParamsSpeed/Volume/Pitch）
-        // 已无任何消费方——resolveTtsPlayback 恒返回默认 AudioParams()，本 provider 的值
-        // 一路传下去也不会被使用。保留赋值只会让读代码的人以为"全局语速还生效"。
-        // 故不再注入真实值，改用库默认（恒 AudioParams()）。
-        // 旧值本身由 LegacyAudioParamsCleaner 在启动时清零，双保险。
+        // 全局音频参数（12-09 订正，原注释是 12-06 的说法，已不成立）：
+        // 三层模型已恢复，但「全局层」不走 AudioParams 这个类型——
+        //   语速 → SpeakerSpeedManager 的 userSpeedProvider（speedUserScale）
+        //   音量 → SpeakerOutputVolumeManager（volumeUserScale）
+        //   音高 → SpeakerGlobalPitchTrim（audioParamsPitch）
+        // 下面三个 init 就是全局层的真正落点，见 SpeakerRateComposer 的装配公式。
+        // 原 TtsPreviewConfig.globalAudioParamsProvider 已于 12-10 删除（全局层改由上面三个
+        // provider 承担，试听链直接用它们的 override 参数传草稿，不再经过 AudioParams 通道）。
+        // 旧的 audioParamsSpeed/Volume 字段已无消费方，仅由 LegacyAudioParamsCleaner 一次性归 1.0。
         AsyncCircleImageSettings.interceptor = AsyncImageInterceptor
 
         // 初始化响度均衡管理器（12-06 重建：固定目标 + 开环测量 + 稀疏持续学习）

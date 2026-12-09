@@ -10,12 +10,19 @@ import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
 
 /**
- * 一次性清理：把旧的三层音频参数手调数据全部归零（12-06 用户令「清完吧」）。
+ * 一次性清理：把 12-06 之前遗留的三层音频参数手调数据归零（12-06 用户令「清完吧」）。
  *
  * ## 为什么需要它
  *
- * 12-06 音频参数重构后，语速/音量/音高改由「均衡自动拉平 + 总调节」决定，
- * 代码已**完全不读** `AudioParams`（见 DefaultResultProcessor / ResolvedTtsPlayback 注释）。
+ * 12-06 音频参数一度重构为「均衡自动拉平 + 总调节」，当时 `AudioParams` 无人读取，
+ * 用户库里 12-06 之前手调出来的老值（配置项 JSON / 插件表 / 全局 prefs）属纯脏数据，
+ * 若以后恢复三层就会被"看不见的老值"直接生效。故做一次性归零。
+ *
+ * ⚠️ **12-09 订正**：三层已于 12-09 恢复，`AudioParams` 重新有消费方
+ * （配置项层 `config.audioParams`、插件层 `Plugin.audioParams`，见 SpeakerRateComposer）。
+ * 但本清理器靠 [MARKER_KEY] 只跑一次——**已执行过的设备不会再动用户新调的值**；
+ * 它现在的角色只是"把 12-06 前的历史残留归零"，不是"每次都清零"。
+ * 别再按"代码不读 AudioParams"的旧说法理解它。
  * 但用户库里仍然保留着当年手调出来的值，分布在三处：
  *
  * 1. `system_tts_v2.config`（JSON 里的 audioParams）—— 配置列表每条一份

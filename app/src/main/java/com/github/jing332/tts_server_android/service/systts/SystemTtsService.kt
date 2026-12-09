@@ -63,6 +63,7 @@ import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.MainActivity
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
+import com.github.jing332.tts_server_android.conf.finalAudioParams
 import com.github.jing332.tts_server_android.constant.AppConst
 import com.github.jing332.tts_server_android.constant.SystemNotificationConst
 import com.github.jing332.tts_server_android.service.systts.help.TextProcessor
@@ -1306,7 +1307,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 用户 09-14 三次定稿：身份段与参数段一律全角逗号（「身份段直连」口径作废——真机上
         // 【柴叔】男老年01「白老先生-原神」-原神 糊成一串读不出边界；中点亦已否）；
         // 值按实际精度显示（1.00→1.0、0.97→0.97），与音频参数弹窗/试听弹窗/卡片参数行完全一致
-        val p = config.audioParams
+        // 12-09 恢复三层后订正：参数段必须是 配置项×插件×全局 的**乘积**（本段注释一直是这么写的）。
+        // 12-06 之后 config.audioParams 只剩配置项层，直接拿它显示等于只反映一层，
+        // 用户调了插件层/全局层时日志看不到变化（实报「发音人后面的语速音量音高没了」）。
+        // 插件层取 resolveTtsPlayback 回填的 source.plugin.audioParams（无插件/本地 TTS 退化为 1.0）。
+        val p = finalAudioParams(
+            config.audioParams,
+            (config.source as? PluginTtsSource)?.plugin?.audioParams,
+        )
         val paramsInfo = buildList {
             if (kotlin.math.abs(p.speed - 1f) > 0.005f) add("语速${p.speed.toParamText()}")
             if (kotlin.math.abs(p.volume - 1f) > 0.005f) add("音量${p.volume.toParamText()}")

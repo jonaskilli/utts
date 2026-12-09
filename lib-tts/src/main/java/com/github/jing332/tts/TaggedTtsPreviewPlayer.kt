@@ -87,7 +87,6 @@ object TaggedTtsPreviewPlayer {
                 try {
                     val resolved = resolveTtsPlayback(
                         entity,
-                        globalParamsOverride ?: TtsPreviewConfig.globalAudioParamsProvider(),
                         pluginParamsOverride = pluginParamsOverride,
                     )
                     if (resolved == null) {
@@ -138,15 +137,19 @@ object TaggedTtsPreviewPlayer {
                     // 交给 PCM 域处理器（setPcmGain → 与朗读链同一套 Loudness/OutputVolume 处理器），
                     // 放大做在采样本身上，与真朗读真正同源。ExoPlayer volume 仍传 local.volume（恒 1.0）。
                     val loudnessGain = SpeakerLoudnessManager.infoFor(resolved.configuration).gain
-                    val speedInfo = SpeakerSpeedManager.speedFor(resolved.configuration)
+                    // 12-10：全局层草稿覆盖——三层里只有全局层没有自己的 override 通道，
+                    // 拖「全局」滑杆后点 ▶ 之前听到的还是应用前的值（用户实报）。这里把草稿的
+                    // 语速/音量/音高分别喂给三个 provider 的 override 参数。
+                    val g = globalParamsOverride
+                    val speedInfo = SpeakerSpeedManager.speedFor(resolved.configuration, g?.speed)
                     // 12-09：三层手调乘在拉平之后，且与朗读/弹窗试听同一份装配公式。
                     // 同时修一处旧 bug：下面 play() 传的是 local.speed（未乘拉平），
                     // 白算了个 localSpeed 却没用上，导致角色卡试听放的是原始语速。
                     val composedSpeed = SpeakerRateComposer.speed(resolved.configuration, speedInfo.speed)
                     val composedVolume = SpeakerRateComposer.volume(
-                        resolved.configuration, SpeakerOutputVolumeManager.currentVolume()
+                        resolved.configuration, SpeakerOutputVolumeManager.currentVolume(g?.volume)
                     )
-                    val composedPitch = SpeakerRateComposer.pitch(resolved.configuration)
+                    val composedPitch = SpeakerRateComposer.pitch(resolved.configuration, g?.pitch)
                     audioPlayer.setPcmGain(loudnessGain, composedVolume)
 
                     // 11-10 用户令：混响整体下线（试听链不再解码重混，直接播原始音频）

@@ -93,7 +93,6 @@ fun AuditionDialog(
     // 不再读 SysTtsConfig 的旧全局三项，避免让人误以为它们还生效。
     config: TtsConfiguration = resolveTtsPlayback(
         systts,
-        globalParamsOverride ?: AudioParams(),
         pluginParamsOverride = pluginParamsOverride,
     )?.configuration ?: (systts.config as TtsConfigurationDTO).toVO(),
     engine: TextToSpeechProvider<TextToSpeechSource>? = null,
@@ -152,8 +151,6 @@ fun AuditionDialog(
                 if (e.state != EngineState.Initialized) e.onInit()
                 val resolvedProviderParams = resolveTtsPlayback(
                     systts,
-                    // 与 config 默认值同源（12-06：全局三项已无消费方，不再读）
-                    globalParamsOverride ?: AudioParams(),
                     pluginParamsOverride = pluginParamsOverride,
                 )?.providerParams(text, SysTtsConfig.requestTimeout.toLong()) ?: SystemParams(
                     text = text,
@@ -218,15 +215,18 @@ fun AuditionDialog(
                     // 同一套类），音量放大做在采样本身上，从而与真朗读真正同源。
                     // ExoPlayer 的 volume 仍传 localParams.volume（≤1 的局部值，现恒为 1.0）。
                     val loudnessGain = SpeakerLoudnessManager.infoFor(config).gain
-                    val speedInfo = SpeakerSpeedManager.speedFor(config)
+                    // 12-10：全局层草稿覆盖——拖「全局」滑杆后直接点 ▶ 就要听到草稿值，
+                    // 不必先点应用（用户令）。语速/音量/音高分别走三个 provider 的 override。
+                    val g = globalParamsOverride
+                    val speedInfo = SpeakerSpeedManager.speedFor(config, g?.speed)
                     // 12-09：三层手调乘在拉平之后，且与朗读同一份装配公式（SpeakerRateComposer）——
                     // 试听一向要求与朗读严格同源，三层恢复后这里必须跟着走，否则「试听正常、朗读不是」。
                     val outVolume = SpeakerRateComposer.volume(
-                        config, SpeakerOutputVolumeManager.currentVolume()
+                        config, SpeakerOutputVolumeManager.currentVolume(g?.volume)
                     )
                     audioPlayer.setPcmGain(loudnessGain, outVolume)
                     val localSpeed = SpeakerRateComposer.speed(config, speedInfo.speed)
-                    val localPitch = SpeakerRateComposer.pitch(config)
+                    val localPitch = SpeakerRateComposer.pitch(config, g?.pitch)
                     // 音量已全部由 setPcmGain 施加；ExoPlayer 的 volume 只保留 1.0（该参数只能衰减）
                     val localVolume = 1f
 

@@ -80,6 +80,9 @@ internal fun Item(
     type: String,
     desc: String,
     params: String,
+    // 卡片参数行「最终：语速x，音量y，音高z」（配置项×插件×全局乘积，12-09 恢复三层时补回）；
+    // 空串 = 该卡片不显示（BGM 等不参与三层的配置）。与弹窗终值行/日志参数段同一口径。
+    audioParamsLine: String = "",
     reorderState: ReorderableLazyListState,
 
     standby: Boolean,
@@ -427,6 +430,23 @@ internal fun Item(
             }                      // 外层 Box（24dp 布局位）
                 }                  // 第二行 Row（音色ID + 🎧 + ⋮）
 
+                // 参数行（12-09 用户令「配置项卡片的语速音量音高要加回来」）：
+                // 12-06 三层下线时整行删除；恢复三层后按原口径放回——「最终：」前缀、
+                // 全角逗号、不加粗、按实际精度，与音频参数弹窗终值行/日志参数段完全同款。
+                if (audioParamsLine.isNotEmpty()) {
+                    Text(
+                        text = audioParamsLine,
+                        modifier = Modifier.padding(top = 2.dp),
+                        // 13sp 与上面 voice 行同档（改版前参数行也是正文档），不再加一级字号
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 // 第三行（12-07 用户令「采样率改回来」）：采样率 / PCM N Hz + 待机 + 插件名。
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     HtmlText(
@@ -460,7 +480,7 @@ internal fun Item(
                         modifier = Modifier.padding(start = 6.dp, end = 20.dp),
                     )
                 }
-            }                      // 文字 Column（三行）
+            }                      // 文字 Column（名字 / voice / [参数行] / 采样率：参数行可缺）
 
 
         }

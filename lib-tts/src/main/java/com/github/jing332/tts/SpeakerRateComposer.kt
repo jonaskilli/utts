@@ -46,10 +46,17 @@ object SpeakerRateComposer {
         return (outputVolume * p * config.audioParams.volume).coerceIn(MIN_RATE, MAX_RATE)
     }
 
-    /** 最终音高倍率 */
-    fun pitch(config: TtsConfiguration): Float {
+    /**
+     * 最终音高倍率。
+     *
+     * [globalPitchOverride] 传非空 = 用「滑杆草稿」的全局音高代替已应用值（试听链用）；
+     * 语速/音量的同类覆盖分别走 [SpeakerSpeedManager.speedFor] 的 userOverride 与
+     * [SpeakerOutputVolumeManager.currentVolume] 的 override —— 三层里只有全局层需要 override，
+     * 配置项层与插件层本来就有自己的 override 通道（配置项写副本、插件层传 pluginParamsOverride）。
+     */
+    fun pitch(config: TtsConfiguration, globalPitchOverride: Float? = null): Float {
         val p = pluginParams(config)?.pitch ?: 1f
-        return (SpeakerGlobalPitchTrim.current() * p * config.audioParams.pitch)
+        return (SpeakerGlobalPitchTrim.current(globalPitchOverride) * p * config.audioParams.pitch)
             .coerceIn(MIN_RATE, MAX_RATE)
     }
 

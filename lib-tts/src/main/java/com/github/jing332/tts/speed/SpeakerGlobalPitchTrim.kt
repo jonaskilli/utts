@@ -20,5 +20,6 @@ object SpeakerGlobalPitchTrim {
         this.provider = provider
     }
 
-    fun current(): Float = provider().takeIf { it > 0f } ?: 1f
+    fun current(override: Float? = null): Float =
+        (override ?: provider()).takeIf { it > 0f } ?: 1f
 }
