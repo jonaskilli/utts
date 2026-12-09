@@ -394,8 +394,16 @@ class TtsLogViewModel : ViewModel() {
             val byReq = e.reqId.isNotEmpty() && failReqIds.contains(e.reqId)
             val bySeg = e.paraIndex >= 0 && e.bookName.isNotBlank() &&
                 failSegKeys.contains(segKeyOf(e))
-            // 孤儿过程行：同书同章 + 120 秒内有失败行（判据与 LogGroups.attachProcessRow 同源）
-            val byOrphan = !byReq && !bySeg && e.bookName.isNotBlank() &&
+            // 孤儿过程行：**只有真正缺归属的**（落盘时 reqId 与段号都为空：空音频占位 /
+            // 使用兜底发音人）才允许按「同书同章 + 120 秒内有失败行」认领，判据与
+            // LogGroups.attachProcessRow 同源。
+            // ===== 12-10 修（用户实报「筛选错误，正确的也选出来了」）=====
+            // 旧写法只有 !byReq && !bySeg，漏了这个前提：任何**自带 reqId+段号、只是没失败**
+            // 的正常行（成功卡整条）都会因「同章 120 秒内有某条失败」被一并捞进错误视图。
+            // 真机实证：01:20 段里 01:20:02/09/17/22 四张成功卡（各 1~4/111）全被带出，
+            // 只因同章 01:20:38 有一条失败。加 orphanRow 前提后成功卡不再入选。
+            val orphanRow = e.reqId.isEmpty() && e.paraIndex < 0
+            val byOrphan = !byReq && !bySeg && orphanRow && e.bookName.isNotBlank() &&
                 failTimesInChapter[e.bookName + "\u0000" + e.chapterTitle]
                     ?.any { kotlin.math.abs(it - timeMsOf(e.time)) <= 120_000L } == true
             if (levelKeep || byReq || bySeg || byOrphan) out.add(e)

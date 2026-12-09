@@ -3083,6 +3083,11 @@ internal fun LogScreen(
                                             text = "回原位",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.primary,
+                                            // 12-10（用户实拍「回原位竖排成三行」）：永单行、不换行。
+                                            // 空间不够时让「耗时/大小」那枚先切字省略（它吃 weight），
+                                            // 定位键与时间/丸不动。
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
                                                 .padding(start = 8.dp)
                                                 .clip(AppShapes.md)
@@ -3259,6 +3264,11 @@ internal fun LogScreen(
                                     else -> tailTextOfRow(head)
                                 }
                             }
+                            // ===== 12-10（用户令）：搜索/筛选态（显示「回原位」时）**不画耗时、大小** =====
+                            // 用户实拍图 2：搜索结果的卡头只有「时间 + 回原位 + 段号」，没有尾巴数字。
+                            // 之前只做「排不下就省略」，用户明确不要截断/省略号，要**整段去掉**——
+                            // 既给「回原位」腾满宽度、又和搜索结果的既有观感一致。
+                            val showTail = tailText != null && !showLocateKey
                             val railColor = playingRailColor()
                             // 章名分隔标色（11-14）：drawBehind 的 lambda 不是 @Composable，
                             // 不能在里面读 MaterialTheme（CI 会报 @Composable invocations
@@ -3531,7 +3541,7 @@ internal fun LogScreen(
                                         // 与同一行的时间栏（12sp）和胶囊内文字（12sp）统一。
                                         // 失败原因红=旧正宗红 #F44336（10-10 用户令「错误的红色要用
                                         // 以前正宗的红色」——colorScheme.error 在动态取色下偏暗紫红）
-                                        if (tailText != null) {
+                                        if (showTail) {
                                             Text(
                                                 text = tailText,
                                                 style = MaterialTheme.typography.bodySmall,
@@ -3649,13 +3659,16 @@ internal fun LogScreen(
                                     // 「回原位」定位键（筛选/搜索态）：弹簧顶到最右，动作留右手位。
                                     // 10-11 换显示：淡紫底胶囊（与裸行同口径）
                                     if (showLocateKey) {
-                                        // 尾串自己也吃 weight；搜索态里让它让位给定位键，
-                                        // 只在没有尾串时才需要弹簧把键顶到最右。
-                                        if (tailText == null) Spacer(Modifier.weight(1f))
+                                        // 12-10：搜索/筛选态已把耗时大小整段撤掉（showTail=false），
+                                        // 这里弹簧直接顶，把「回原位」推到最右（与图 2 搜索结果一致）。
+                                        if (!showTail) Spacer(Modifier.weight(1f))
                                         Text(
                                             text = "回原位",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.primary,
+                                            // 12-10（用户实拍「回原位竖排成三行」）：永单行、不换行。
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
                                                 .padding(start = 8.dp)
                                                 .clip(AppShapes.md)
