@@ -40,9 +40,9 @@ class PluginDescriptor(
 
     override val name: String = systemTts.displayName
 
-    // 卡片信息行（12-06 五稿）：desc 与 bottom 不再各占一行，由 Item 合成一行
-    // 「采样率 · voice id … 插件名」。desc 只负责 voice id（限 20 字符，用户定稿）；
-    // bottom 只负责采样率段（裸 PCM 才有值，带音频头返回空串）。
+    // 卡片信息（12-10 定版四行）：desc 只负责 voice id（限 20 字符，用户定稿），在第 2 行；
+    // bottom 只负责采样率段（裸 PCM 才有值，带音频头返回空串），在第 4 行。
+    // 12-06 五稿曾把两者合成一行「采样率 · voice id … 插件名」，已废弃。
     override val desc: String
         get() {
             // 12-06 曾把参数行整体撤除（当时三层下线）；12-09 恢复三层后参数行放回

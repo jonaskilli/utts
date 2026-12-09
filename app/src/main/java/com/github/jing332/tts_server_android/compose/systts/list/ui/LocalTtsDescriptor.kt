@@ -13,8 +13,8 @@ class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     override val type: String
         get() = context.getString(R.string.local)
 
-    // 卡片信息行（12-06 五稿）：desc 只放 voice id（限 20 字符，用户定稿），
-    // bottom 只放采样率段；两者由 Item 合成一行「采样率 · voice id … 插件名」。
+    // 卡片信息（12-10 定版四行）：desc 只放 voice id（限 20 字符，用户定稿），在第 2 行；
+    // bottom 只放采样率段，在第 4 行。12-06 五稿曾把两者合成一行，已废弃。
     override val desc: String
         get() {
             // 12-06 曾把参数行整体撤除（当时三层下线）；12-09 恢复三层后参数行放回
