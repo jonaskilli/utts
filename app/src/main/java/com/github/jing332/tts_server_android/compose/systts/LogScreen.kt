@@ -3496,7 +3496,15 @@ internal fun LogScreen(
                                                         Color(if (darkTheme) 0xFFD9A93F else 0xFF8A5B00)
                                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                                 },
-                                                modifier = Modifier.padding(start = 8.dp)
+                                                modifier = Modifier.padding(start = 8.dp),
+                                                // ===== 12-09（用户截图：第一行挤成两行「707.9 / KB」）=====
+                                                // 尾串以前允许换行，屏窄时它会在**自己身上**折断，
+                                                // 把「707.9 KB」劈成两行，第一行看着像坏了。
+                                                // 现在：尾串**永不换行**，放不下就整枚省略（省略号）。
+                                                // 右侧「播放 + 段号」是固定槽，不受影响（用户明确要求钉右）。
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         // ===== 11-30（需求 2）：同段重复合成的次数交代 =====
