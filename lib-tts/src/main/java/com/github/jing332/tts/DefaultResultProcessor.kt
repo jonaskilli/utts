@@ -13,6 +13,7 @@ import com.github.jing332.common.audio.exo.DownmixAudioProcessor
 import com.github.jing332.common.audio.exo.ExoAudioDecoder
 import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
 import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
+import com.github.jing332.common.audio.exo.ProbeTapAudioProcessor
 import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
@@ -405,6 +406,9 @@ internal class DefaultResultProcessor(
 
             // 管线推迟到拿到真实输入采样率后再装配（解码路径在首段 PCM 输出前就会回调真实格式）
             var processor: AudioProcessingPipeline? = null
+
+            // ===== 12-09 晚第二批：管线内逐级探针（定到具体哪一级引入 100ms 重复）=====
+            var probeTaps: List<ProbeTapAudioProcessor> = emptyList()
             fun ensurePipeline(attachSampler: Boolean = false, attachSpeedSampler: Boolean = false) {
                 if (processor != null) return
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
@@ -426,17 +430,32 @@ internal class DefaultResultProcessor(
                 // ⇒ 增益 2 倍 ⇒ 实际播放变 2 倍速，且学到的错值会自我固化。
                 // 降混只改声道数、不改时长，所以放在它之后测得的仍是不含任何变速的原始语速，
                 // 开环性完全不受影响。
+                // 探针：每级之后插一个纯旁路 tap（一个字节不改），笔尾逐级扫 100ms 滞后重复。
+                // tap 恒定插满 ⇒ pipelines 永不为空，原先「无处理器则直通 emit」的 p==null 支路
+                // 本版不会走到（tap 就是直通，输出完全等价）。定位完成后把 tap 整段删掉。
+                val tapEntry = ProbeTapAudioProcessor().also { it.tag = "1-入口(降混/采样后)" }
+                val tapSkip = ProbeTapAudioProcessor().also { it.tag = "2-静音跳过之后" }
+                val tapSonic = ProbeTapAudioProcessor().also { it.tag = "3-Sonic之后" }
+                val tapLoud = ProbeTapAudioProcessor().also { it.tag = "4-响度之后" }
+                val tapVol = ProbeTapAudioProcessor().also { it.tag = "5-总音量之后(重采样前)" }
+                probeTaps = listOf(tapEntry, tapSkip, tapSonic, tapLoud, tapVol)
+
                 val pipelines = listOf(
                     if (inputChannelCount > 1) DownmixAudioProcessor() else null,
                     if (attachSpeedSampler) speedSamplingProcessor else null,
+                    tapEntry,
                     if (context.cfg.silenceSkipEnabled()) skipAudioProcessor else null,
+                    tapSkip,
                     if (needsSonic) sonicAudioProcessor else null,
+                    tapSonic,
                     // ↓ 开环采集点：量「手调之后、增益之前」的真实响度
                     if (attachSampler) loudnessSamplingProcessor else null,
                     if (needsLoudness) loudnessAudioProcessor else null,
+                    tapLoud,
                     // ↓ 用户总音量：**必须在响度增益之后**——放前面会被均衡吸收吃掉。
                     // 位置详见 OutputVolumeAudioProcessor 类注释。
                     if (needsOutputVolume) outputVolumeAudioProcessor else null,
+                    tapVol,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
                 ).filterNotNull()
@@ -655,6 +674,9 @@ internal class DefaultResultProcessor(
                 handle(null)
                 // 笔尾：两级各扫一次（纯内存比对，一笔几毫秒）
                 scanLagDup(probeIn.toByteArray(), inputSampleRate, "dec-in")
+                probeTaps.forEach { tap ->
+                    scanLagDup(tap.snapshot(), if (tap.rate > 0) tap.rate else inputSampleRate, tap.tag)
+                }
                 scanLagDup(probeOut.toByteArray(), targetSampleRate, "emit")
             } catch (e: ExoPlaybackException) {
                 logger.error(e) { "streaming error" }
