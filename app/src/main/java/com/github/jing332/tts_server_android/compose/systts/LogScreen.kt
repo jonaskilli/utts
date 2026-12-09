@@ -3205,8 +3205,16 @@ internal fun LogScreen(
                             // 所以 pill 现在只可能作为**成功结果丸**出场（含预热卡的「预」）。
                             val pillShown = pill?.takeIf { it.kind == LogPillKind.OK }
                             // 老版式失败条无丸后灰字（错误全文在正文区），成功尾段照旧
+                            // 12-09（用户：重试后成功的卡「想加也可以加，不是非要省略」）：
+                            // 最终成功就给耗时/大小——哪怕同一张卡上还挂着失败原因。
+                            // 纯失败卡（无成功行）仍不放数字（10-12 用户令）。
+                            // 屏宽有限：卡头是 FlowRow，放不下时整枚尾串换行，不挤时间与段号。
                             val tailText = remember(item.head, successMember, absorbed) {
-                                if (absorbed != null) null else tailTextOfRow(successMember ?: head)
+                                when {
+                                    successMember != null -> tailTextOfRow(successMember)
+                                    absorbed != null -> null
+                                    else -> tailTextOfRow(head)
+                                }
                             }
                             val railColor = playingRailColor()
                             // 章名分隔标色（11-14）：drawBehind 的 lambda 不是 @Composable，
@@ -3478,7 +3486,10 @@ internal fun LogScreen(
                                                 // （failPill 只可能是 FAIL、pillShown 只可能是 OK）。
                                                 // 11-28 那套「预合成失败走琥珀黄」随预合成丸一起撤掉了，
                                                 // 分支留着只为将来真要分黄色时不必再查历史；别当成活代码读。
-                                                color = when ((failPill ?: pillShown)?.kind) {
+                                                // 12-09：合并卡（失败→重试→成功）的尾串是**成功**的
+                                                // 耗时大小，取色要让成功丸优先，否则整行红字像还没成功。
+                                                // 纯失败卡没有尾串（absorbed!=null 且无成功行 ⇒ null），不受影响。
+                                                color = when ((pillShown ?: failPill)?.kind) {
                                                     LogPillKind.FAIL ->
                                                         Color(if (darkTheme) 0xFFE57373 else 0xFFF44336)
                                                     LogPillKind.WARN ->
@@ -4381,7 +4392,9 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         else -> ""
     }
     // 成功系列才带「耗时，大小」；失败卡/吸收条不放数字（10-12 用户令）
-    val tail = if (absorbed == null) tailTextOfRow(success ?: head) else null
+    // 12-09：与卡头同源——有成功结局就给耗时/大小（合并卡也算），纯失败才不给
+    val tail = if (success != null) tailTextOfRow(success)
+    else if (absorbed == null) tailTextOfRow(head) else null
     // 12-09 复核修：卡上已改成「只留请求音频起始时间」，复制这里忘了跟——
     // 同一张卡出现「卡上单点、复制出去是区间」两种口径。统一为单点。
     val timeText = groupTimeText(head, null, keepRange = false)

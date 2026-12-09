@@ -616,7 +616,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         logger.info { "produceSegments: concurrency=$concurrency, segments=${list.size}" }
         // ===== 12-09：整段一个 deadline（笔与笔共享，见 segmentBudgetMs 注释）=====
         // 字数取**整段总字数**：这样「笔数越多、上限越高」的旧结构问题被抹平，
-        // 无论拆成几笔，UTTS 最长 60s 必回（解码另有 3s 下限，最坏 63s），恒在 U阅 65s 保险丝之内。
+        // 无论拆成几笔，UTTS 最长 60s 必回：段 deadline 用尽后的笔直接跳过、不再各给
+        // 1 秒下限（12-09 复核修），所以不存在「笔数越多越越界」的问题。恒在 U阅 65s 之内。
         val segmentDeadlineMs =
             SystemClock.elapsedRealtime() + segmentBudgetMs(list.sumOf { it.text.length })
         logger.info {
@@ -632,7 +633,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 这里补一段空音频，调用方照常继续下一段。
                 // 12-09：本笔可用 = min(笔公式预算, 段剩余)，不再各吃一份整段预算
                 val budgetMs = penBudgetMs(segment.text.length, segmentDeadlineMs)
-                val finished = withTimeoutOrNull(budgetMs) {
+                // 12-09 复核建议（本人认同并落地）：段 deadline 已经用完的笔**直接跳过**。
+                // 原来 penBudgetMs 留 1 秒下限，段耗尽后每一笔仍能各拖 1 秒 ——
+                // 2~3 笔还行，笔数一多就把「段 ≤60s」顶穿到 U阅 保险丝 65s。
+                // 这里不再发起请求（音频已无从谈起），复用下面同一条空音频出口。
+                val exhausted =
+                    segmentDeadlineMs > 0 && segmentDeadlineMs <= SystemClock.elapsedRealtime()
+                val finished = if (exhausted) null else withTimeoutOrNull(budgetMs) {
                     requestAndProcess(
                         sink, params.copy(text = segment.text), segment.tts,
                         roleName = segment.roleName,
@@ -646,7 +653,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 }
                 if (finished == null) {
                     logger.warn {
-                        "segment budget ${budgetMs}ms exceeded → 空音频跳过" +
+                        (if (exhausted) "segment budget 已用尽（不再给 1s 下限）→ 空音频跳过"
+                        else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
                             "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                     }
                     sink.trySendBlocking(
@@ -709,7 +717,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         // 12-08：单段硬上限（与串行路径同一条公式，见 segmentBudgetMs）
                         // 12-09：同上——笔预算与段 deadline 取 min
                         val budgetMs = penBudgetMs(segment.text.length, segmentDeadlineMs)
-                        val finished = withTimeoutOrNull(budgetMs) {
+                        // 12-09：与串行路径同口径——段 deadline 已用尽的笔直接跳过
+                        val exhausted =
+                            segmentDeadlineMs > 0 &&
+                                segmentDeadlineMs <= SystemClock.elapsedRealtime()
+                        val finished = if (exhausted) null else withTimeoutOrNull(budgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
                                 roleName = segment.roleName,
@@ -725,7 +737,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         }
                         if (finished == null) {
                             logger.warn {
-                                "segment budget ${budgetMs}ms exceeded → 空音频跳过" +
+                                (if (exhausted) "segment budget 已用尽（不再给 1s 下限）→ 空音频跳过"
+                                else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
                                     "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                             }
                             collector.trySendBlocking(
