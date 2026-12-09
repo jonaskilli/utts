@@ -88,8 +88,22 @@ class LoudnessSamplingAudioProcessor : BaseAudioProcessor() {
         // JDK 会抛 IllegalArgumentException: The source buffer is this buffer
         // ⇒ 整笔解码被当成 ExoPlaybackException，短对白段每次重试都必挂。
         // 空输入本来就没有字节要透传，清空输出即可。
+        //
+        // ⚠️ 12-10 根因修（「卡卡的」）：这里原先只写 `replaceOutputBuffer(0); return`，
+        // **漏了 flip()**，于是 limit 停在 capacity ⇒ 整块旧数据被当有效输出外泄。
+        // 机理（media3 1.8.0 字节码已核对）：
+        //   BaseAudioProcessor.replaceOutputBuffer(size) 在 `buffer.capacity() >= size`
+        //   时不重新分配，而是 `buffer.clear()` —— clear() 令 **limit = capacity**
+        //   （不是 size），且 **不擦除旧数据**。空输入时 size=0，所以必定走复用分支。
+        //   没有 flip() 就意味着 limit 仍是 capacity，getOutput() 把整块 capacity
+        //   交给下一级：开头是上一块语音的残留（重复），尾部是 allocateDirect 的精确零
+        //   ⇒ 听感「一段声音被挖掉换成静音」，即用户报的「卡卡的」。
+        // 而 AudioProcessingPipeline.processData 在送入 buffer 为空时会传共享的
+        // AudioProcessor.EMPTY_BUFFER，所以这条分支**每次空输入都会走到**，不是偶发。
+        // 真机指纹完全吻合：零洞长度恒定（1440 样本 @48k = 该块 capacity），起点随机。
+        // flip() 后 limit=0，下游拿到空缓冲；顺带 hasRemaining=false，消掉自锁风险。
         if (!inputBuffer.hasRemaining()) {
-            replaceOutputBuffer(0)
+            replaceOutputBuffer(0).flip()
             return
         }
 

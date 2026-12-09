@@ -116,8 +116,15 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         // 管线会送共享的 AudioProcessor.EMPTY_BUFFER，而自身 `buffer` 若还没分配过
         // 就是同一个实例，`output.put(inputBuffer)` 会抛
         // IllegalArgumentException: The source buffer is this buffer。
+        //
+        // ⚠️ 12-10 根因修（「卡卡的」，详见 LoudnessSamplingAudioProcessor 同处注释）：
+        // 原写法 `replaceOutputBuffer(0); return` **漏了 flip()**。media3 的
+        // replaceOutputBuffer 在 capacity 够用时是 `buffer.clear()`（limit=capacity、
+        // 不擦旧数据），没有 flip() ⇒ limit 停在 capacity ⇒ getOutput() 把整块旧内容
+        // （上一块残留 + allocateDirect 的精确零）当有效数据外泄。
+        // 听感即「声音被挖掉一块」，也是零洞长度恒为该块 capacity、起点随机的原因。
         if (!inputBuffer.hasRemaining()) {
-            replaceOutputBuffer(0)
+            replaceOutputBuffer(0).flip()
             return
         }
 
