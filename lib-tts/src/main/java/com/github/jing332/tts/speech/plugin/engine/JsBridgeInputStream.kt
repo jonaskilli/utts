@@ -34,6 +34,11 @@ class JsBridgeInputStream : InputStream() {
     private var closed = false
     private var errorCause: Exception? = null
 
+    /** 本流累计写出的字节数（首帧看门狗判据；插件一个字节都没写出 = 静默挂住） */
+    @Volatile
+    private var bytesWritten = 0L
+    private var firstByteDog: Thread? = null
+
     private val hasError: Boolean
         get() = errorCause != null
 
@@ -86,6 +91,50 @@ class JsBridgeInputStream : InputStream() {
         }
     }
 
+    /**
+     * 12-09 夜（真机 18:40 段62 全静音）：**宿主侧首帧看门狗**。
+     *
+     * 为什么必须架在宿主：千问插件是「一个模块一份 socket + 一份全局 callback + 零超时」，
+     * 并发时新请求会 close 掉上一笔的 socket 并覆盖 callback；收尾一旦被共享标志
+     * （isFinished/_closingByUs）吞掉，那一笔就**不写音频、不报错、不 close**——
+     * 桥接流既不出字节也不给 EOF，消费端（锁内的 readBytes）就永远等，
+     * 把进程级解码锁一起带走。插件侧全文没有一处 setTimeout，指望不上；
+     * 所以宿主在开始读之后若 [timeoutMs] 内一个字节都没收到，就置错误并关流：
+     * read() 里的 wait 立即被唤醒、checkError 抛 IOException ⇒ 本笔快速失败、锁当场还回去。
+     *
+     * 只检查**首帧**（一次，超时就退出线程），正常出过数据的笔零影响；
+     * 出过数据之后再断流属于「插件中途死」，由笔预算/解码侧超时兜底，不在这里管。
+     */
+    fun armFirstByteWatchdog(timeoutMs: Long) {
+        if (timeoutMs <= 0) return
+        synchronized(lock) {
+            // 已有狗 / 已关 / 已经出过数据 ⇒ 不需要
+            if (firstByteDog != null || closed || bytesWritten > 0) return
+            val dog = Thread({
+                try {
+                    Thread.sleep(timeoutMs)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                synchronized(lock) {
+                    if (bytesWritten > 0 || closed || errorCause != null) return
+                    errorCause = IOException(
+                        "首帧超时：${timeoutMs}ms 内插件未写出任何音频（插件静默挂住，已强制收流）"
+                    )
+                    closed = true
+                    lock.notifyAll()
+                    // 用 warn：这条要出现在日志页的「错误」视图里，否则用户只看到"超时"看不到真因
+                    logger.warn {
+                        "首帧看门狗触发：${timeoutMs}ms 内零字节 → 判定插件静默挂住，强制收流"
+                    }
+                }
+            }, "JsBridgeFirstByteWatchdog")
+            dog.isDaemon = true
+            firstByteDog = dog
+            dog.start()
+        }
+    }
+
     @Synchronized
     override fun close() {
         synchronized(lock) {
@@ -120,6 +169,7 @@ class JsBridgeInputStream : InputStream() {
             private var length = 0
             private fun writeBytes(data: ByteArray) {
                 length += data.size
+                bytesWritten += data.size
                 // 屏蔽音频数据写入的调试日志，避免日志过多
                 // logger.debug { "write(${data.size}) byteWritten: $length" }
 

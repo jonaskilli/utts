@@ -626,10 +626,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // U阅 65s 的「首回调」保险丝会先响（症状：整段跳句，日志是 TTS首回调超时）。
         // 现在拆段耗时也计入同一份预算，于是「一次 synthesize ≤ 60s」才真正成立。
         val preWorkMs = SystemClock.elapsedRealtime() - requestStartMs
-        val segmentDeadlineMs = requestStartMs + segmentBudgetMs(list.sumOf { it.text.length })
+        val totalChars = list.sumOf { it.text.length }
+        val segBudgetMs = segmentBudgetMs(list.size, totalChars, concurrency)
+        val segmentDeadlineMs = requestStartMs + segBudgetMs
         logger.info {
-            "segment deadline: pens=${list.size} totalChars=${list.sumOf { it.text.length }} " +
-                "budget=${segmentBudgetMs(list.sumOf { it.text.length })}ms " +
+            "segment deadline: pens=${list.size} totalChars=$totalChars " +
+                "budget=${segBudgetMs}ms " +
                 "preWork=${preWorkMs}ms left=${segmentDeadlineMs - SystemClock.elapsedRealtime()}ms"
         }
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
@@ -963,10 +965,29 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 代价：3 笔都很慢时，后面的笔会落成空音频占位（这段变静音），
      * 而不是像旧口径那样整段被 U阅 跳过。静音优于跳句——已经出过音频的笔照常播，
      * 被砍的只有「还没开始/没交完」的笔。
+     *
+     * ## 12-09 夜追加：按**轮数**折算（真机事故 18:40 段62）
+     * 旧口径（只按整段字数算）有一个致命副作用：设置值 20s 会被整段预算直接吃掉，
+     * 于是「第一笔挂满 20s」= 剩下的笔只剩 4s/0s。真机日志：
+     *   budget=24250ms → 首笔超时 20000ms → 余笔「预算 4.1s」「0 预算直接跳过」
+     *   → 整段空音频 → U阅 慢重试每 10s 再来一轮（红卡刷屏），一路到重启。
+     * 段预算是**总闸**，不该被一笔独占。笔是并发跑的，最坏耗时的量级是
+     * `ceil(笔数/并发) × 单次尝试上限`，所以段预算至少覆盖到这一层：
+     *   segment = max(公式值, 设置值 × 轮数)，仍封顶 60s（U阅 65s 保险丝之外）。
+     * 例（并发 3）：4 笔→2 轮→40s；5 笔→2 轮→40s；6 笔→2 轮（但公式值更大，取公式值）。
+     * 单笔段轮数恒为 1 ⇒ 与旧口径完全一致（不放大）。
+     * 最深一层还是「笔挂死」而不是「段预算小」，所以同批还修了两处：
+     * 取消能打断锁内阻塞读（DefaultResultProcessor）、插件首帧看门狗（JsBridgeInputStream）。
      */
-    private fun segmentBudgetMs(totalTextLength: Int): Long =
-        maxOf(context.cfg.requestTimeout(), 3_000L + totalTextLength * 250L)
-            .coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
+    private fun segmentBudgetMs(pens: Int, totalTextLength: Int, concurrency: Int): Long {
+        val byFormula = maxOf(context.cfg.requestTimeout(), 3_000L + totalTextLength * 250L)
+        // 并发 <=0 / 无笔的异常输入按 1 处理，绝不除零
+        val workers = concurrency.coerceAtLeast(1)
+        val count = pens.coerceAtLeast(1)
+        val rounds = (count + workers - 1) / workers
+        val byRounds = context.cfg.requestTimeout() * rounds
+        return maxOf(byFormula, byRounds).coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
+    }
 
     /**
      * 本笔可用预算 = min(笔的公式预算, 段剩余)。

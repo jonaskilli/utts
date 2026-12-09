@@ -38,6 +38,8 @@ import com.github.michaelbull.result.onFailure
 import com.google.common.collect.ImmutableList
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlin.coroutines.coroutineContext
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -58,6 +60,23 @@ internal class DefaultResultProcessor(
          * 慢链路（大音频、低端机）也不会误判，而真挂死最多让用户多等这么久就跳出来。
          */
         private const val LOCK_WAIT_TIMEOUT_MS = 20_000L
+
+        /**
+         * 12-09 夜：插件流**首帧看门狗**（毫秒）。
+         *
+         * 千问插件（qianwen.tts.clowq v6）是「一个模块一份 WebSocket + 一份全局回调 + 零超时」，
+         * 并发 3 时会重开对方的 socket（`ws.close(1000,'restart')`）并覆盖对方的 callback；
+         * 一旦收尾被共享标志（isFinished/_closingByUs）吞掉，那一笔就**不写音频、不报错、不 close**，
+         * 桥接流既不出字节也不给 EOF ⇒ 消费者永远等（真机 18:40:52.488 起 5 分钟全静音）。
+         * 插件侧没有任何 setTimeout 可依赖，所以逃生口必须架在宿主侧：
+         * 开始读之后 [FIRST_BYTE_WATCHDOG_MS] 内一个字节都没收到，就判「插件静默挂住」，
+         * 置错误并关流，让 readBytes 立刻返回/抛错，本笔快速失败放锁，后面的笔照常跑。
+         *
+         * 取值 10 秒的依据：正常插件首帧实测 0.3~3 秒（讯飞 ~0.3s、猫箱自带 3s 首帧看门狗、
+         * 千问首次 ~0.3s）；长段（132 字）整笔 17 秒里首帧也只占 0.3s 量级。
+         * 10 秒 ≡ 正常值的 3 倍以上，且严格小于单次尝试默认上限 20 秒 ⇒ 一定跑在预算前面。
+         */
+        private const val FIRST_BYTE_WATCHDOG_MS = 10_000L
 
         // ===== 12-09：两处听感问题的守卫参数（取值都有真机 wav 取证，见 emit() 注释）=====
 
@@ -234,8 +253,22 @@ internal class DefaultResultProcessor(
     ): Result<Unit, StreamProcessorError> {
         // 先抓住"这一次要用的那把锁"：下面若发生自愈换锁，unlock 必须开同一把
         val lock = processMutex
+        // ===== 12-09 夜（真机 18:40 段62 整条链哑掉的正解）=====
+        // 锁内要 readBytes() 读插件流，这是**非挂起阻塞读**：读不到数据就停在
+        // JsBridgeInputStream.read 的 wait(1000) 循环里。此时外层 withTimeout(笔预算) 到点
+        // 只会把协程标记为已取消，**打断不了这次阻塞读**，于是
+        //   ① 下面 finally 的 lock.unlock() 永远轮不到 ⇒ 进程级全局解码锁被永久占用；
+        //   ② 调用方 catch 里那句 stream.close() 也执行不到（同一个协程仍在体内阻塞）。
+        // 结果：千问那笔 socket 连上却一个字节没写出 ⇒ 之后每一笔都停在等锁，
+        // 每笔等满 20s 被预算杀掉、段段空音频，直到重启 App（18:40:52→18:45 全程无 req=）。
+        // 接上「取消 → 立刻关闭底层流」：invokeOnCancellation 由取消方线程当场回调，
+        // 不依赖被取消协程的挂起点；close() 唤醒 wait 并让 readBytes 返回，
+        // 协程随后在下一个挂起点抛 CancellationException，finally 正常放锁。
+        val cancelCloseHandle =
+            coroutineContext[Job]?.invokeOnCancellation { runCatching { ins.close() } }
         val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
         if (!acquired) {
+            cancelCloseHandle?.dispose()
             logger.error {
                 "解码锁等待超时 ${LOCK_WAIT_TIMEOUT_MS}ms —— 判定持锁方挂死，执行自愈：" +
                     "换新锁 + 丢弃解码器引用。本段放弃（req=${request.text.take(40)}）"
@@ -261,6 +294,7 @@ internal class DefaultResultProcessor(
         } finally {
             // 解的一定是上面锁住的那把：自愈换锁后 processMutex 已不是它，不能解新的
             lock.unlock()
+            cancelCloseHandle?.dispose()
         }
     }
 
@@ -282,6 +316,9 @@ internal class DefaultResultProcessor(
         logger.debug {
             "req=${request.text}, sampleRate=${config.audioFormat.sampleRate}, targetSampleRate=${targetSampleRate}"
         }
+
+        // 12-09 夜：插件桥接流的首帧看门狗（只在 JsBridgeInputStream 上架；HTTP 流有自己的读超时）
+        (ins as? JsBridgeInputStream)?.armFirstByteWatchdog(FIRST_BYTE_WATCHDOG_MS)
 
         try {
             // 桥接流的 PCM 格式声明必须在 getAudioStream 包装/读尽前取出(非流式模式会重建流)
