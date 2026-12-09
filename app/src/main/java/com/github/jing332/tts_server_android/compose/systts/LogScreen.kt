@@ -3325,14 +3325,19 @@ internal fun LogScreen(
                                 // 丸与文字垂直同轴另由丸内衬对齐（labelSmall 自身高度小）
                                 // 11-14 用户令（①「34/306 放那里无法区分也不好看」）：
                                 // 段号**靠右单独站**，不再贴在耗时体积后面。
-                                // 做法：Row 把这一行切成「左侧内容槽 + 右侧段号」，
-                                // 左侧 FlowRow 用 weight(1f) 吃掉剩余宽度（链长时它自己折行），
-                                // 右侧段号固定最右、不参与折行——所以永远不会被拆成
+                                // ⚠️ 12-09 起版式已变（下面 Column 那段）：段号不再是 Row 的
+                                // 最右兄弟，而是整块下移到第二行。11-14 这里原来写的是「Row 把这一行
+                                // 切成左侧内容槽 + 右侧段号、FlowRow 用 weight(1f)」，那套 Row+weight
+                                // 已随下移一起撤掉，别按它读代码。
+                                // 仍然成立的一条：段号不参与 FlowRow 折行 ⇒ 永远不会被拆成
                                 // 「21/10」+「4」两截。
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                // 12-09（用户令）：外层 Row 改为 Column ＝ 第一行 + 第二行。
+                                //   第一行：波形 时间 丸 尾串 —— 与之前完全一样，位置和顺序都不动
+                                //   第二行：喇叭 + 段号，整行右对齐
+                                Column {
                                 FlowRow(
                                     verticalArrangement = Arrangement.Center,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     // 行内元素套 Row(CenterVertically)（10-11 用户令「药丸内的文字
                                     // 和时间不在一个水平线上」）：FlowRow 的 verticalArrangement
@@ -3612,6 +3617,14 @@ internal fun LogScreen(
                                 // 段号自然宽度右对齐）。用户拍板口径见下方「右侧操作角」块。
                                 val segText = segLabelOf(head)
                                 if (segText.isNotEmpty()) {
+                                    // 12-09（用户令）：喇叭＋段号整体下移一行，仍靠右；尾串位置一律不动。
+                                    // 下移它俩而不是尾串：尾串只有成功后才出现，让它换行卡高会在
+                                    // 结果落地那一刻变化；段号从请求行就有，卡高从头到尾恒定。
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                     // 11-19 用户令「右上方的字号统一，都改为那个粗粗的样式」：
                                     // 整个 N/M 全部半粗（含分母）。上一版（11-18 候选2）只粗
                                     // 分子、分母常规，但吸顶进度行「当前：55/103」的 boldSeg 包的是
@@ -3697,8 +3710,9 @@ internal fun LogScreen(
                                         // 与喇叭固定 10dp 间距（间距恒定，位置跟着段号宽度走）
                                         modifier = Modifier.padding(start = 10.dp),
                                     )
+                                    }
                                 }
-                                }   // ← 关闭「左侧链 + 右侧段号」的 Row
+                                }   // ← 关闭「第一行 + 第二行」的 Column
                                 // ⚠️ 12-09 改：10-11 那套「把源错误条目当渲染主体、正文由它捎带」
                                 // 已停止使用（多次失败时正文会夹在两条错误之间）。现在错误条
                                 // 只贡献**错误串那一行**，正文与发音人一律走下面的请求主行。
