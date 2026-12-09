@@ -568,9 +568,12 @@ internal class DefaultResultProcessor(
                 while (p + lagBytes + minRun <= buf.size) {
                     var run = 0
                     var peak = 0
-                    // 逐样本（2 字节）比对，保持 16bit 对齐
-                    while (p + lagBytes + run < buf.size &&
-                        buf[p + run] == buf[p + lagBytes + run]
+                    // 逐样本（2 字节）比对，保持 16bit 对齐。
+                    // ⚠️ 高低两个字节都要比：只比低字节会大量假阳性
+                    //（语音低字节相同的概率远高于整样本相同，实测 16bit 低字节相关性强）。
+                    while (p + lagBytes + run + 1 < buf.size &&
+                        buf[p + run] == buf[p + lagBytes + run] &&
+                        buf[p + run + 1] == buf[p + lagBytes + run + 1]
                     ) {
                         val lo = buf[p + run].toInt() and 0xFF
                         val hi = buf[p + run + 1].toInt()
