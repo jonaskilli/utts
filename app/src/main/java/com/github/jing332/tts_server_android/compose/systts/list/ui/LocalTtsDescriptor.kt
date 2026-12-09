@@ -2,7 +2,6 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
-import com.github.jing332.common.utils.toParamText
 import com.github.jing332.tts_server_android.conf.finalAudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.source.LocalTtsSource
@@ -27,12 +26,7 @@ class LocalTtsDescriptor(val context: Context, val systemTts: SystemTtsV2) :
     override val audioParamsLine: String
         get() {
             val p = finalAudioParams(config.audioParams, null)
-            return context.getString(
-                R.string.audio_params_final,
-                p.speed.toParamText(),
-                p.volume.toParamText(),
-                p.pitch.toParamText(),
-            )
+            return audioParamsLine(context, p)
         }
 
 

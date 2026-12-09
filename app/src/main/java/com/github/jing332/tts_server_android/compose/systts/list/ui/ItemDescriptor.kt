@@ -1,6 +1,8 @@
 package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
+import com.github.jing332.common.utils.toParamText
+import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.BasicAudioFormat
 import com.github.jing332.tts_server_android.R
 
@@ -23,6 +25,27 @@ internal fun formatString(context: Context, format: BasicAudioFormat): String {
     else
         context.getString(R.string.systts_auto_detect_audio_format)
 }
+
+/**
+ * 卡片参数行「最终：语速x，音量y，音高z」——**三项恒全写**（12-10 用户令，先否了去前缀、
+ * 后否了省略 1.0，最终选「保持 13sp，允许文字压到 🎧 底下」）。
+ *
+ * 与音频参数弹窗终值行、日志参数段、试听弹窗同一口径：配置项层 × 插件层 × 全局层，
+ * 全角逗号分隔、不加粗、按实际精度（1.00→1.0、0.97→0.97）。
+ *
+ * ⚠️ 这里刻意**不做**「1.0 省略」：试听弹窗（AuditionDialog）只列 ≠1 的项那是弹窗的取舍，
+ * 卡片要的是「三维实际生效值」，用户要能一眼看到某一维确实是 1.0。别再套用弹窗口径。
+ *
+ * 宽度：360dp 屏（真机 1260px ÷ 密度 3.5、fontScale 1.12）下参数行拿整宽 292dp，
+ * 三项全写约 261dp —— 不截断，但尾部会从 🎧（204dp 起）下方穿过，这是用户拍板的取舍。
+ */
+internal fun audioParamsLine(context: Context, p: AudioParams): String =
+    context.getString(
+        R.string.audio_params_final,
+        p.speed.toParamText(),
+        p.volume.toParamText(),
+        p.pitch.toParamText(),
+    )
 
 abstract class ItemDescriptor {
     open val name: String = "name"

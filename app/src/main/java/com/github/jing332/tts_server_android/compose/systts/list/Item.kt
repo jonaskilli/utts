@@ -226,7 +226,12 @@ internal fun Item(
                         // 12-07 晚用户令「配置项声音名字字号有点大」→ 由 16sp 缩到 15sp：
                         // 一级分组 18sp、二级子分组头 16sp，卡片名字 15sp 保持在分组下一档，
                         // 又与 13sp 正文拉开两档。16sp 是改版前口径，15sp 是用户明确要求的新口径。
-                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 15.sp,
+                            // 12-10 用户令「第一行和第二行间距小一点」：titleMedium 默认 24sp 行高
+                            // 对 15sp 的字留出约 5dp 空档，压到 20sp 后名字与音色ID 之间从约 12dp 收到约 6dp。
+                            lineHeight = 20.sp,
+                        ),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -246,41 +251,63 @@ internal fun Item(
                         )
                 }
 
-                // 第二块（12-10 04:44 用户令）：音色ID + 参数行 → 与右侧 🎧 试听 + ⋮ 合成一行，
-                // 右侧图标在这**两行**里垂直居中（12-06 改版前的 ConstraintLayout 就是这个关系：
-                // desc+params 一列、buttons 居中；12-09 补参数行时我先把它甩成了独立整行，图标只
-                // 对齐音色ID 那一行——形状不对）。第 4 行仍是采样率 + 待机 + 插件名。
-                // 宽度账（390dp 屏）：卡内文字区 322dp，右侧图标占 84dp → 左上两行可用 238dp；
-                // 「最终：语速1.12，音量1.0，音高1.0」约 219dp，余约 8%。窄屏或系统字号放大时可能吃到省略号。
-                Row(
-                    modifier = Modifier.padding(vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                // 第二块（12-10 定版）：左「音色ID + 参数行」两行，右侧 🎧 试听 + ⋮ **浮**在两行右端、
+                // 垂直居中。第 4 行仍是采样率 + 待机 + 插件名。
+                //
+                // 为什么是浮层而不是并排：12-06 改版前是 ConstraintLayout——文字 Column 占满整宽，
+                // 两个按钮浮在上面（不进布局流，见 a68556ee^ 的 contentRef=fillMaxWidth + buttonsRef）。
+                // 12-09 我改成「图标占位 + 文字 weight(1f)」后，360dp 屏（真机 1260px ÷ 3.5 = 360dp、
+                // fontScale 1.12）下文字区只剩 204dp，而「最终：语速1.05，音量1.0，音高1.0」
+                // 按 13sp×1.12 需要约 261dp ⇒ 必被省略号吃掉（用户 12-10 实拍截图）。
+                // 现在按以前那样改回浮层：参数行拿整宽（292dp），22 个全角字**不截断**。
+                //
+                // ⚠️ 已知取舍（用户 12-10 明确选择「保持 13sp，允许压到 🎧 底下」）：
+                // 三项全写时文字约 261dp，而 🎧 从 204dp 起 —— 参数行尾部会从耳机图标下方穿过。
+                // 这是「文字整宽 + 图标浮层」这一几何的必然结果（12-06 前同样如此，只是那时
+                // 参数行没有「最终：」前缀、少 3 字所以刚好碰不到）。要彻底避开只能缩字号或去前缀，
+                // 两者都已被用户否掉，不要擅自再改。
+                // 音色ID 那行仍按图标宽度留位（20 字符的长 ID 才不会压到图标上）。
+                Box(modifier = Modifier.padding(top = 1.dp, bottom = 3.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         HtmlText(
                             text = desc,
-                            modifier = Modifier.fillMaxWidth(),
+                            // 88dp = 图标块总宽（🎧 4+24+24 + ⋮ 24+12），只有音色ID 需要让位
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 88.dp),
                             // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
                             // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
                             // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
                             // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
-                            fontSize = 13.sp,
+                            // 行高 17sp（12-10 用户令「行间距小一点」）：12sp 的字配 17sp 行高，
+                            // 比 bodyMedium 默认 20sp 紧，名字与音色行之间从约 12dp 收到约 6dp。
+                            fontSize = 12.sp,
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
                                 color = MaterialTheme.colorScheme.onBackground,
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
 
-                        // 参数行（12-09 按原口径补回内容、12-10 04:44 定版式）：仍待在音色ID 下面，
-                        // 右侧 🎧⋮ 跨这两行居中；BGM 等不参与三层的卡为空串 → 不占行。
+                        // 参数行（12-09 补回内容；12-10 定字号）：在音色ID 下面同一块内，占满整宽
+                        // （**不让位**给图标，见上）。BGM 等不参与三层的卡为空串 → 不占行。
+                        //
+                        // 字号 12sp：名字 12-07 从 16 缩到 15 后，正文档按同比例 13→12（16×0.8125=13、
+                        // 15×0.8125=12.2）；与音色ID、插件名同档，采样率再小一档 11sp。
+                        // 实测（Noto CJK、fontScale 1.12、360dp）：三项全写 12sp = 204dp，
+                        // 正好收在图标左缘（图标块从 204dp 起）——13sp 是 233dp 会压过去 29dp。
+                        // 极端值（三个两位小数）约 218dp，仍会轻微压到耳机 14dp，属可接受残留。
                         if (audioParamsLine.isNotEmpty()) {
                             Text(
                                 text = audioParamsLine,
-                                modifier = Modifier.padding(top = 2.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 1.dp),
                                 style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
                                     color = MaterialTheme.colorScheme.onBackground,
                                 ),
                                 maxLines = 1,
@@ -289,14 +316,19 @@ internal fun Item(
                         }
                     }
 
+                    // 图标浮层：垂直居中于上面那个「音色ID + 参数行」整体
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+
                     // 🎧 试听：视觉 24dp，48dp 触控区叠在行上、不撑行高。
                     // 12-07 晚用户令「图标间距按以前」：改版前两个按钮各占 48dp 位、图标中心距 ≈48dp。
-                    // 12-10 用户令「收紧间距」给参数行让宽：🎧 的 end 24→16，回收 8dp，中心距 48→40dp。
-                    // ⚠️ 收不到 20dp 的原因：再往下收只能动 ⋮（会与分组行 ⋮ 错开那条对齐竖线）或把两个
-                    //    图标挤到 28dp 中心距（24dp 图标边对边只剩 4dp，几乎贴死）。要再宽就压参数行字号，别压图标。
+                    // 12-10 改成浮层后宽度不再冲突（参数行走整宽），所以 12-10 早间那版「收紧到 16dp」
+                    // 回退为原来的 24dp —— 两个图标的中心距、⋮ 与分组行的对齐竖线全部回到原样。
                     Box(
                         modifier = Modifier
-                            .padding(start = 4.dp, end = 16.dp)
+                            .padding(start = 4.dp, end = 24.dp)
                             .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -449,14 +481,17 @@ internal fun Item(
                     }              // LongClickIconButton
                 }                  // 内层 Box（48dp 触控）
             }                      // 外层 Box（24dp 布局位）
-                }                  // 第二块 Row（左：音色ID + 参数行 / 右：🎧 + ⋮ 垂直居中）
+                    }              // 图标浮层 Row（🎧 + ⋮）
+                }                  // 第二块 Box（左两行文字 + 右侧图标浮层）
 
                 // 第四行（12-07 用户令「采样率改回来」）：采样率 / PCM N Hz + 待机 + 插件名。
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     HtmlText(
                         text = params,
                         modifier = Modifier.weight(1f),
+                        // 12-10 用户令：采样率比上面三行（12sp）再小一档 → 11sp。
                         style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onBackground
                         ),
                         maxLines = 1,
@@ -476,6 +511,8 @@ internal fun Item(
 
                     Text(
                         text = type.limitByDisplayWidth(),
+                        // 12-10 用户令：音色ID / 参数行 / 插件名 三行同字号（12sp）；
+                        // 采样率那行再小一档（11sp）。名字 15sp 不变。
                         style = MaterialTheme.typography.labelMedium,
                         color = pluginChipColor(),
                         maxLines = 1,

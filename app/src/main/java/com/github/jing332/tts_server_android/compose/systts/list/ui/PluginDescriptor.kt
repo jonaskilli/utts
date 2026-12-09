@@ -2,7 +2,6 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 import android.content.Context
 import com.github.jing332.common.utils.StringUtils.limitLength
-import com.github.jing332.common.utils.toParamText
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
@@ -67,12 +66,7 @@ class PluginDescriptor(
                 }
             }
             val p = finalAudioParams(cfg.audioParams, pluginParams)
-            return context.getString(
-                R.string.audio_params_final,
-                p.speed.toParamText(),
-                p.volume.toParamText(),
-                p.pitch.toParamText(),
-            )
+            return audioParamsLine(context, p)
         }
 
     override val bottom: String
