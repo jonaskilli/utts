@@ -4510,6 +4510,8 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         if (!tail.isNullOrBlank()) add(tail)
         // 在途过程丸：请求中 / 重试，与卡头互斥规则相同
         if (item.pending) add(if (item.retryCount > 0) "重试" else "请求中")
+        // 段号（卡面右侧「N/M」小字）：卡片每张都标，复制以前漏了（12-10 用户令「卡上什么样、复制就什么样」）
+        segLabelOf(head).takeIf { it.isNotBlank() }?.let { add(it) }
     }.joinToString(" ").ifBlank { head.getLevelChar() }
     // ===== 12-09 晚修（用户实报「以前的卡片能复制全部信息，现在只显示一点」）=====
     // 症状实拍：一张成功卡复制出去只剩
@@ -4520,24 +4522,35 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
     // 但成功卡的 failIdxList **恒为空**（它只收 absorbError + 成员区 ERROR），
     // 于是成功卡 body="" ⇒ 正文与发音人行一起消失。失败卡因为清单非空才碰巧正常。
     //
-    // 现在：**始终先拼卡头正文**（= 卡上那条「请求音频：…⏎发音人…」），
-    // 再把卡里列出的失败原因按「第 N 次」接在后面（失败卡才有多条）。
-    // 顺序与卡面一致：错误在上、正文在下——但文本里正文先行更好读（先知道说的是哪句、
-    // 再看它失败了几次），故这里正文在前。编号口径仍按条目下标先后。
+    // ===== 12-10（用户令「卡片上看什么样子，复制出来什么样子就行」）=====
+    // 复制正文改为**完全复用卡面同一套数据**，不再各写一份：
+    //   ① 失败原因行：与卡面同源——只留原因（failReasonOnly，剥掉服务端塞在后面的
+    //      正文/发音人），按失败清单下标编号（== 卡面 failNoOf），卡上几条复制就几条；
+    //      **不再 filter 掉 head**：卡头若本身是失败行（超时当卡头），卡上会把它
+    //      当一条「第 N 次」红行画出来，复制也必须带上，否则就是「复制少一条」。
+    //   ② 卡头正文：= 卡上那条「请求音频：…⏎发音人…」。
+    //   ③ 其它过程成员（非 成功/ERROR，卡上会画）：照抄。
+    // 顺序与卡面一致：错误在上、正文在下（12-09 曾为「好读」把正文提前，现按用户令改回）。
     val body = buildString {
-        val ordered = failIdxList
-            .filter { it != item.head }              // 卡头若正好也在失败清单里，只打印一次
-            .mapNotNull { g.entries.getOrNull(it) }
-        // ① 卡头正文（成功卡只有这一条，就是用户说的"全部信息"）
-        append(head.message.toPlainText())
-        // ② 失败原因逐条（0 条⇒不追加；1 条不编号；2 条起「第 N 次」）
-        val numbered = ordered.size >= 2
-        ordered.forEachIndexed { k, e ->
+        val numbered = failIdxList.size >= 2
+        // ① 失败原因逐条（0 条⇒不追加；1 条不编号；2 条起「第 N 次」）
+        failIdxList.forEachIndexed { k, fIdx ->
+            val fe = g.entries.getOrNull(fIdx) ?: return@forEachIndexed
             append("\n")
             if (numbered) append("第 ${k + 1} 次 ")
-            append(e.message.toPlainText())
+            append(failReasonOnly(fe.message).toPlainText())
         }
-    }
+        // ② 卡头正文（成功卡只有这一条，就是用户说的"全部信息"）
+        append("\n")
+        append(head.message.toPlainText())
+        // ③ 其它过程成员（非 成功/ERROR；卡面同样会画）
+        item.members.forEach { mIdx ->
+            val m = g.entries.getOrNull(mIdx) ?: return@forEach
+            if (m.level == LogLevel.SUCCESS || m.level == LogLevel.ERROR) return@forEach
+            append("\n")
+            append(m.message.toPlainText())
+        }
+    }.trimStart('\n')
     return "$timeText | $meta | $body"
 }
 
