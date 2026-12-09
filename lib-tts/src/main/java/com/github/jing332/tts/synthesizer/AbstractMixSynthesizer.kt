@@ -698,8 +698,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // U阅 65s 的「首回调」保险丝会先响（症状：整段跳句，日志是 TTS首回调超时）。
         // 现在拆段耗时也计入同一份预算，于是「一次 synthesize ≤ 60s」才真正成立。
         val preWorkMs = SystemClock.elapsedRealtime() - requestStartMs
-        // 12-10：多笔段要为其余笔预留预算（见 reserveForOtherPensMs 注释）。
-        // 单笔段不预留；值取「其余笔数 × 各笔单次尝试预算」。
+        // 12-10：多笔段计算「给其余笔的预留」（单笔段不预留）。⚠️ 该预留只被 penBudgetMs
+        // 从本笔预算里扣掉，但外层超时用的是「段剩余」，实际并未生效——详见
+        // reserveForOtherPensMs 字段注释（如实标注，勿当生效机制读）。
         reserveForOtherPensMs = if (list.size > 1) {
             (list.size - 1) * attemptBudgetMs(list.maxOf { it.text.length })
         } else null
@@ -1115,9 +1116,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * @param segmentDeadlineMs 段级绝对 deadline（SystemClock.elapsedRealtime 基准）；
      *   <=0 表示调用方没给段上下文（旧调用方/单笔场景）→ 退回旧的按笔口径。
      *
-     * 为什么还要 min 一次：段内第一笔若正常只花 1 秒，剩下的笔就不该被迫挤在
-     * 「整段 60s」里互相饿死——min 让每笔仍享有自己的公式预算，
-     * 段 deadline 只作**总闸**，只有累计超时才把后面的笔砍成占位音频。
+     * 设计意图：段内第一笔若正常只花 1 秒，剩下的笔不该被迫挤在「整段 60s」里互相饿死——
+     * 想用 min 让每笔仍享有自己的公式预算，段 deadline 只作总闸。
+     * ⚠️ 12-10 核对（如实标注）：本函数返回值**只在 segmentDeadlineMs<=0 时**被两条调用路径
+     * 当外层超时用；一旦有段上下文（>0），调用方 `outerBudgetMs` 用的是「段剩余」
+     * （segmentDeadlineMs − now），既不用这里的 min，也不用 reserveForOtherPensMs 的预留。
+     * 即：有段时真正约束一笔的是段 deadline，本函数的 min/预留并未生效。
      */
     private fun penBudgetMs(penTextLength: Int, segmentDeadlineMs: Long): Long {
         // ===== 12-10（用户令「改 UTTS 让它真正会重试」）=====
@@ -1140,7 +1144,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 但直接删掉下限又会把「缓存命中/极快引擎 <1s 能交」的段尾笔硬砍成静音。
         // 取折中：**200ms 救援窗**——足够缓存命中和极快引擎交音频，超时段尾最多 60.2s。
         val capped = minOf(byFormula, left.coerceAtLeast(200L))
-        // 多笔段：给其余笔留出各自的单次尝试预算（不预留则单笔能吃光整段）
+        // 多笔段：从本笔预算里扣掉「其余笔预留」。⚠️ 仅影响本函数返回值（无段上下文时
+        // 才用作外层超时）；有段上下文时外层用「段剩余」，此预留并未生效——见字段注释。
         val reserved = reserveForOtherPensMs ?: 0L
         return if (reserved > 0 && left > reserved)
             capped.coerceAtMost(left - reserved).coerceAtLeast(200L)
@@ -1148,13 +1153,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     }
 
     /**
-     * 12-10：为「段内其余笔」预留的毫秒数（0/未设 = 不预留）。
+     * 12-10：为「段内其余笔」预留下的毫秒数（0/未设 = 不预留）。
      *
-     * 只在 [produceSegments] 处理**多笔段**时设一次，值为
-     * `(笔数 - 1) × 单次尝试预算`——保证即便前一笔把整条重试链跑满，
-     * 后面的笔仍各有一次像样的尝试机会，而不是被饿成「0 预算直接跳过」。
-     * 用字段而不是形参：penBudgetMs 在两个调用点（串行/并发）都要用，
-     * 传参要一路穿过 fetcher worker，改面更大；本类本来就是单段单实例串行使用。
+     * ⚠️ 12-10 核对（如实修正注释，勿再当生效机制读）：本字段的值确实在 [produceSegments]
+     * 里算出、并被 [penBudgetMs] 从「本笔预算」里扣掉；但**真正设超时的地方没用那个
+     * 扣过预留的值**——有段上下文（segmentDeadlineMs > 0）时，串行/并发两条路径的外层
+     * `withTimeoutOrNull(outerBudgetMs)` 用的是**整段剩余**（segmentDeadlineMs − now），
+     * 不是 penBudgetMs 的返回值。所以本「预留」在 deadline>0 的实际路径里**并未生效**，
+     * 只影响 segmentDeadlineMs<=0（无段上下文的单笔/旧调用方）那条回落分支。
+     * 实际后果可忽略：要「一笔吃光整段」得该笔把整条重试链跑满（上游全挂才会），
+     * 那时整段本就是静音；正常一笔 1~2s 碰不到边界。（知情的代码卫生遗留，未接上。）
+     *
+     * 值＝`(笔数 - 1) × 单次尝试预算`；用字段而非形参：penBudgetMs 在两个调用点都要用，
+     * 传参要穿 fetcher worker，改面更大；本类本来就是单段单实例串行使用。
      */
     private var reserveForOtherPensMs: Long? = null
 
