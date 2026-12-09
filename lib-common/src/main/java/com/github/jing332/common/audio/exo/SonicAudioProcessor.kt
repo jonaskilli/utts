@@ -69,9 +69,33 @@ class SonicAudioProcessor() : BaseAudioProcessor() {
 
         sonic.writeBytesToStream(buffer, size)
 
-        val outSize = sonic.samplesAvailable()
-        val outputBuffer = replaceOutputBuffer(outSize)
-        sonic.readBytesFromStream(outputBuffer, outSize)
+        // ===== 12-10 根因修：样本数与字节数混用（段首重复 + 段尾砍断的双因）=====
+        //
+        // `samplesAvailable()` 返回的是**样本数**（Sonic.numOutputSamples），
+        // 而 `replaceOutputBuffer(int)` 与 `readBytesFromStream(ByteBuffer, int)` 的第二参
+        // 收的都是**字节数**（media3 反编译确认：replaceOutputBuffer 直接
+        // `ByteBuffer.allocateDirect(n)`；readBytesFromStream 内部 `maxSamples = maxBytes/(2*ch)`）。
+        //
+        // 旧写法把样本数当字节数传 ⇒ 缓冲只分到应有的一半、每次只取走一半样本，
+        // 剩下的在 Sonic 里越积越多。后果恰好是用户报的两头症状：
+        //  · 段首：上一笔残留的旧样本被下一笔最先吐出来 ⇒ 听起来「第一个字读两遍」，
+        //    且重复段长度不固定、起点不对齐 100ms 边界（拼接残留，不是整块重发）；
+        //  · 段尾：EOS 时 isEnded() 依赖「Sonic 里还有残余」，残余量算错 ⇒ 尾巴没吐完就结束。
+        // 乘以声道数×2（16bit）换算成字节。管线此处恒为单声道，仍按 numChannels 通用写。
+        val channels = if (::sonic.isInitialized) sonic.getNumChannels().coerceAtLeast(1) else 1
+        val bytesPerSample = 2 * channels
+        val outSamples = sonic.samplesAvailable()
+        val outBytes = outSamples * bytesPerSample
+        val outputBuffer = replaceOutputBuffer(outBytes)
+        val written = sonic.readBytesFromStream(outputBuffer, outBytes)
+        if (written != outBytes) {
+            // 取少了说明还有残余（正常不该发生，除非 Sonic 内部状态异常）。留一行日志便于取证，
+            // 不抛异常：宁可少一次吐数据，也不能因此让整笔朗读失败。
+            android.util.Log.w(
+                "SonicProc",
+                "readBytesFromStream short: want=$outBytes got=$written samples=$outSamples ch=$channels"
+            )
+        }
 
         // Update the positions and limits of the input and output buffers.
         inputBuffer.position(inputBuffer.limit())
@@ -114,10 +138,16 @@ class SonicAudioProcessor() : BaseAudioProcessor() {
         // ⚠️ 这条分支只在「管线还愿意调本 processor」时才有机会执行；
         // 配合上面的 isEnded() 覆写才能真正被走到（见其注释）。
         if (inputEnded) {
-            val outSize = sonic.samplesAvailable()
-            if (outSize > 0) {
-                val outputBuffer = replaceOutputBuffer(outSize)
-                sonic.readBytesFromStream(outputBuffer, outSize)
+            // 同一处单位错（见 queueInput 的注释）：这里也是**样本数**被当**字节数**用。
+            // 后果正是段尾砍断：EOS 时只吐出应有残余的一半，另一半永远留在 Sonic 里，
+            // 而 isEnded() 又因为 `samplesAvailable() != 0` 一直不肯返回 true，
+            // 管线于是「以为还没结束→再问一次→又只吐一半」或直接收尾，用户听到的就是尾巴不全。
+            val channels = if (::sonic.isInitialized) sonic.getNumChannels().coerceAtLeast(1) else 1
+            val outSamples = sonic.samplesAvailable()
+            if (outSamples > 0) {
+                val outBytes = outSamples * 2 * channels
+                val outputBuffer = replaceOutputBuffer(outBytes)
+                sonic.readBytesFromStream(outputBuffer, outBytes)
                 outputBuffer.flip()
                 return outputBuffer
             }
@@ -138,8 +168,14 @@ class SonicAudioProcessor() : BaseAudioProcessor() {
         // 缓冲区，而 flush() 刚刚才把 outputBuffer 置为 EMPTY_BUFFER，
         // 被替换掉会让 isEnded() 的 `outputBuffer === EMPTY_BUFFER` 判据失效。
         sonic.flushStream()
-        val stale = sonic.samplesAvailable()
-        if (stale > 0) sonic.readBytesFromStream(stale)
+        // 同一处单位错的第三处：`samplesAvailable()` 是样本数，`readBytesFromStream(int)`
+        // 收字节数。传样本数当字节数 ⇒ 只丢弃一半残留，剩下的又被下一笔最先吐出来
+        // ⇒ 这就是「段首重复」最直接的一条成因（残留跨笔串音）。
+        val staleSamples = sonic.samplesAvailable()
+        if (staleSamples > 0) {
+            val channels = if (::sonic.isInitialized) sonic.getNumChannels().coerceAtLeast(1) else 1
+            sonic.readBytesFromStream(staleSamples * 2 * channels)
+        }
         inputEnded = false
     }
 

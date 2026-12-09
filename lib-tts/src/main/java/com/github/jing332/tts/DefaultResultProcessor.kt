@@ -13,7 +13,6 @@ import com.github.jing332.common.audio.exo.DownmixAudioProcessor
 import com.github.jing332.common.audio.exo.ExoAudioDecoder
 import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
 import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
-import com.github.jing332.common.audio.exo.ProbeTapAudioProcessor
 import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
@@ -64,26 +63,6 @@ internal class DefaultResultProcessor(
          * 慢链路（大音频、低端机）也不会误判，而真挂死最多让用户多等这么久就跳出来。
          */
         private const val LOCK_WAIT_TIMEOUT_MS = 20_000L
-
-        // ===== 12-09 晚：出口守卫整段删除，改为两级探针（证据见 emit() 上方注释）=====
-        //
-        // 为什么删：v1849 装到真机上重读同一章，**两道守卫一次都没拦住**——
-        // debug.log 里「首块重复已丢弃」0 条、「起音咔哒已淡入」3 条，结巴原样还在。
-        // 复核本轮 17 个 wav（共 30 笔，含旁白 12 笔）后确认：
-        //  · 逐样本重复 5 个文件 11 处，**全部落在对话笔**（讯飞/火山 插件流），
-        //    旁白 30 笔 0 处；重复间隔恒为 4800 样本 = 100.0ms；最响 -3.0dB（听得见）。
-        //  · 上一版守卫有三个必然漏的错：窗口是「整个文件前 600ms」（9/11 命中在窗口外）、
-        //    判据是「相邻两块」（真实重复在 100ms 之前）、观测 CRC 按可变块长（对不上 100ms 周期）。
-        // ⇒ 出口打补丁是错的层。这里只留探针，把「哪一层」先钉死。
-
-        /** 判「有声音」的最小峰值：排除数字静音区段（静音在任何滞后下都「相同」）。 */
-        private const val PROBE_MIN_PEAK = 1024
-
-        /** 至少连续多久逐字节相同才记账：10ms。自然语音做不到（基音周期只有 4~8ms）。 */
-        private const val PROBE_MIN_RUN_MS = 10
-
-        /** 探针只记这么多字节（10 秒 @48k），防止异常长笔吃内存。 */
-        private const val PROBE_MAX_BYTES = 10 * 48000 * 2
     }
 
     private var _decoder: ExoAudioDecoder? = null
@@ -406,9 +385,6 @@ internal class DefaultResultProcessor(
 
             // 管线推迟到拿到真实输入采样率后再装配（解码路径在首段 PCM 输出前就会回调真实格式）
             var processor: AudioProcessingPipeline? = null
-
-            // ===== 12-09 晚第二批：管线内逐级探针（定到具体哪一级引入 100ms 重复）=====
-            var probeTaps: List<ProbeTapAudioProcessor> = emptyList()
             fun ensurePipeline(attachSampler: Boolean = false, attachSpeedSampler: Boolean = false) {
                 if (processor != null) return
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
@@ -430,32 +406,17 @@ internal class DefaultResultProcessor(
                 // ⇒ 增益 2 倍 ⇒ 实际播放变 2 倍速，且学到的错值会自我固化。
                 // 降混只改声道数、不改时长，所以放在它之后测得的仍是不含任何变速的原始语速，
                 // 开环性完全不受影响。
-                // 探针：每级之后插一个纯旁路 tap（一个字节不改），笔尾逐级扫 100ms 滞后重复。
-                // tap 恒定插满 ⇒ pipelines 永不为空，原先「无处理器则直通 emit」的 p==null 支路
-                // 本版不会走到（tap 就是直通，输出完全等价）。定位完成后把 tap 整段删掉。
-                val tapEntry = ProbeTapAudioProcessor().also { it.tag = "1-入口(降混/采样后)" }
-                val tapSkip = ProbeTapAudioProcessor().also { it.tag = "2-静音跳过之后" }
-                val tapSonic = ProbeTapAudioProcessor().also { it.tag = "3-Sonic之后" }
-                val tapLoud = ProbeTapAudioProcessor().also { it.tag = "4-响度之后" }
-                val tapVol = ProbeTapAudioProcessor().also { it.tag = "5-总音量之后(重采样前)" }
-                probeTaps = listOf(tapEntry, tapSkip, tapSonic, tapLoud, tapVol)
-
                 val pipelines = listOf(
                     if (inputChannelCount > 1) DownmixAudioProcessor() else null,
                     if (attachSpeedSampler) speedSamplingProcessor else null,
-                    tapEntry,
                     if (context.cfg.silenceSkipEnabled()) skipAudioProcessor else null,
-                    tapSkip,
                     if (needsSonic) sonicAudioProcessor else null,
-                    tapSonic,
                     // ↓ 开环采集点：量「手调之后、增益之前」的真实响度
                     if (attachSampler) loudnessSamplingProcessor else null,
                     if (needsLoudness) loudnessAudioProcessor else null,
-                    tapLoud,
                     // ↓ 用户总音量：**必须在响度增益之后**——放前面会被均衡吸收吃掉。
                     // 位置详见 OutputVolumeAudioProcessor 类注释。
                     if (needsOutputVolume) outputVolumeAudioProcessor else null,
-                    tapVol,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
                 ).filterNotNull()
@@ -517,91 +478,9 @@ internal class DefaultResultProcessor(
             val needsSpeedAnalysis = SpeakerSpeedManager.needsAnalysis(config, request.reqId)
             if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
 
-            // ===== 12-09 晚：出口守卫已废，此处只留两级探针 =====
-            //
-            // 12-09 白天那版曾在 emit() 上加过「相邻块去重 + 起音 6ms 余弦淡入」两道守卫，
-            // 取值都有真机 wav 取证（重复周期恰好 4800 样本 = 100.0ms、起音 <1ms 从 0 跳到 0.98）。
-            // 但当晚装上 v1849 重读同一章，**两道守卫一次都没拦住**（日志 0 / 3 次），
-            // 复核 30 笔新 wav 后确认三处设计错：
-            //  ① 窗口是「整个文件前 600ms」，而一笔文件里有多笔，11 处命中里 9 处落在窗口外；
-            //  ② 判据是「相邻两块逐字节相同」，而真实重复是「100ms 之前那块又来一次」，块边界对不上；
-            //  ③ 观测 CRC 按可变块长取，天生不可能显示 100ms 周期的重复。
-            // 结论：这是**症状层**，删掉。先用下面这把同一口径的尺子在两级各量一次，把层钉死：
-            //   dec-in（解码回调进来、管线之前，输入采样率）  ← 重复⇒取流/解码那层
-            //   emit  （管线出去、交给调用方，目标采样率）    ← 只在 emit 重复⇒管线那层
-            // 判据与取证脚本 `音频样本/首块重复检测.py` 完全同口径：滞后 100ms、连续 ≥10ms
-            // 逐字节相同、且这段有声音（峰值 ≥ PROBE_MIN_PEAK）。
-            val guardRate = targetSampleRate.coerceAtLeast(1)
-            var gEmittedSamples = 0L       // 已放行样本数（输出时间轴游标，只用于日志时间戳）
-            var gEmitCount = 0             // 本笔已 emit 的块数（只用于前几块的观测日志）
-
-            // ===== 12-09 晚：两级探针的攒样缓冲 =====
-            // dec-in = 解码回调进来、管线之前（输入采样率）；emit = 管线出去（目标采样率）。
-            // 同一段在 dec-in 就重复 ⇒ 取流/解码那层；只在 emit 重复 ⇒ 管线那层。
-            val probeIn = java.io.ByteArrayOutputStream()
-            val probeOut = java.io.ByteArrayOutputStream()
-
-            /** 把一块 PCM 的**副本**攒进探针（不动原 buffer 的 position）。 */
-            fun probeAppend(dst: java.io.ByteArrayOutputStream, src: ByteBuffer) {
-                if (dst.size() >= PROBE_MAX_BYTES) return
-                val d = src.duplicate()
-                val tmp = ByteArray(d.remaining())
-                d.get(tmp)
-                dst.write(tmp, 0, tmp.size)
-            }
 
             /**
-             * 全笔扫一遍「与 100ms 前逐字节相同」的区段并落日志。
-             *
-             * 判据与取证脚本 `音频样本/首块重复检测.py` 同一口径：滞后恒取 100ms，
-             * 连续 ≥10ms 逐字节相同且这段有声音（峰值 ≥ PROBE_MIN_PEAK）。
-             * 自然语音不可能在 10ms 以上跨度里位位相同，所以没有假阳性；
-             * 反过来只要有重复块，必然命中。
-             */
-            fun scanLagDup(buf: ByteArray, rate: Int, level: String) {
-                if (rate <= 0 || buf.size < 4096) return
-                val lagBytes = (rate / 10) * 2                       // 100ms，16bit 单声道
-                val minRun = ((rate / 1000) * PROBE_MIN_RUN_MS) * 2  // 10ms
-                if (lagBytes <= 0 || minRun <= 0) return
-                var p = 0
-                var hits = 0
-                while (p + lagBytes + minRun <= buf.size) {
-                    var run = 0
-                    var peak = 0
-                    // 逐样本（2 字节）比对，保持 16bit 对齐。
-                    // ⚠️ 高低两个字节都要比：只比低字节会大量假阳性
-                    //（语音低字节相同的概率远高于整样本相同，实测 16bit 低字节相关性强）。
-                    while (p + lagBytes + run + 1 < buf.size &&
-                        buf[p + run] == buf[p + lagBytes + run] &&
-                        buf[p + run + 1] == buf[p + lagBytes + run + 1]
-                    ) {
-                        val lo = buf[p + run].toInt() and 0xFF
-                        val hi = buf[p + run + 1].toInt()
-                        val v = kotlin.math.abs(((hi shl 8) or lo).toShort().toInt())
-                        if (v > peak) peak = v
-                        run += 2
-                    }
-                    if (run >= minRun && peak >= PROBE_MIN_PEAK) {
-                        hits++
-                        logger.debug {
-                            "探针重复[$level] 起 ${p * 1000L / (rate * 2)}ms" +
-                                " 与100ms前逐字节相同 ${run * 1000L / (rate * 2)}ms" +
-                                " 峰值=$peak/32767 text=${request.text.take(20)}"
-                        }
-                        p += run
-                    } else {
-                        p += 2
-                    }
-                }
-                if (hits > 0) {
-                    logger.debug {
-                        "探针重复[$level] 共 $hits 段 rate=$rate text=${request.text.take(20)}"
-                    }
-                }
-            }
-
-            /**
-             * 把一块成品音频交给调用方；顺带把这份成品攒进 emit 级探针。
+             * 把一块成品音频交给调用方。
              * ⚠️ [out] 会被读空（`toByteArray()` 推进 position），与改动前 `callback.receive(p.output)`
              * 的消费语义一致。
              */
@@ -611,22 +490,6 @@ internal class DefaultResultProcessor(
                     callback.receive(ByteBuffer.wrap(bytes))
                     return
                 }
-                val sampleStart = gEmittedSamples
-                probeAppend(probeOut, ByteBuffer.wrap(bytes))
-
-                // 观测点（12-09 保留）：每笔前 3 块的「块长 + CRC32」。
-                // ⚠️ 已知局限：这三行的块长是可变的，**对不上** 100ms 周期的重复块，
-                // 所以它只能证明「前 3 块互不相同」，不能用来否定重复。定层靠 scanLagDup。
-                if (gEmitCount < 3) {
-                    gEmitCount++
-                    val crc = java.util.zip.CRC32().apply { update(bytes) }.value
-                    logger.debug {
-                        "emit#$gEmitCount ${bytes.size}B crc=${java.lang.Long.toHexString(crc)}" +
-                            " @${sampleStart * 1000 / guardRate}ms text=${request.text.take(20)}"
-                    }
-                }
-
-                gEmittedSamples += bytes.size / 2
                 callback.receive(ByteBuffer.wrap(bytes))
             }
 
@@ -647,7 +510,6 @@ internal class DefaultResultProcessor(
                     return
                 }
 
-                if (pcm != null) probeAppend(probeIn, pcm)
                 if (pcm == null) {
                     p.queueEndOfStream()
                     emit(p.output)
@@ -675,12 +537,6 @@ internal class DefaultResultProcessor(
                     },
                     onRead = { pcm -> handle(pcm = pcm) })
                 handle(null)
-                // 笔尾：两级各扫一次（纯内存比对，一笔几毫秒）
-                scanLagDup(probeIn.toByteArray(), inputSampleRate, "dec-in")
-                probeTaps.forEach { tap ->
-                    scanLagDup(tap.snapshot(), if (tap.rate > 0) tap.rate else inputSampleRate, tap.tag)
-                }
-                scanLagDup(probeOut.toByteArray(), targetSampleRate, "emit")
             } catch (e: ExoPlaybackException) {
                 logger.error(e) { "streaming error" }
                 return if (e.type == ExoPlaybackException.TYPE_SOURCE)
