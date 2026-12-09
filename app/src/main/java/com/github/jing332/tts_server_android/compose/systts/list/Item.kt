@@ -246,36 +246,57 @@ internal fun Item(
                         )
                 }
 
-                // 第二行（12-07 用户令「试听和三个点放第二行」）：音色ID + 🎧 试听 + ⋮。
-                // 12-07 05:0x 「耳机和三个点离上下都有点近」：给本行加 vertical=3dp，
-                // 图标在行内垂直居中，上下各多出 3dp 呼吸（上 ~13dp / 下 ~9dp），不额外撑高整卡太多。
+                // 第二块（12-10 04:44 用户令）：音色ID + 参数行 → 与右侧 🎧 试听 + ⋮ 合成一行，
+                // 右侧图标在这**两行**里垂直居中（12-06 改版前的 ConstraintLayout 就是这个关系：
+                // desc+params 一列、buttons 居中；12-09 补参数行时我先把它甩成了独立整行，图标只
+                // 对齐音色ID 那一行——形状不对）。第 4 行仍是采样率 + 待机 + 插件名。
+                // 宽度账（390dp 屏）：卡内文字区 322dp，右侧图标占 84dp → 左上两行可用 238dp；
+                // 「最终：语速1.12，音量1.0，音高1.0」约 219dp，余约 8%。窄屏或系统字号放大时可能吃到省略号。
                 Row(
                     modifier = Modifier.padding(vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    HtmlText(
-                        text = desc,
-                        modifier = Modifier.weight(1f),
-                        // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
-                        // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
-                        // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
-                        // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
-                        fontSize = 13.sp,
-                        style = MaterialTheme.typography.bodyMedium.copy(
+                    Column(modifier = Modifier.weight(1f)) {
+                        HtmlText(
+                            text = desc,
+                            modifier = Modifier.fillMaxWidth(),
+                            // <small> 层标靠 RelativeSizeSpan 缩放，基准是 fontSize 参数，必须显式传
+                            // 12-07 用户实机反馈「voice 那一串字号过大」：回改版前口径 13sp。
+                            // MD3 支持文字 14sp 是通用列表项规范，但本 App 是密集面板，
+                            // 全站正文 13sp（AppTypeScale.denseSmall 同档）——不该为「完全 MD3」改它。
                             fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        // 参数行（12-09 按原口径补回内容、12-10 04:44 定版式）：仍待在音色ID 下面，
+                        // 右侧 🎧⋮ 跨这两行居中；BGM 等不参与三层的卡为空串 → 不占行。
+                        if (audioParamsLine.isNotEmpty()) {
+                            Text(
+                                text = audioParamsLine,
+                                modifier = Modifier.padding(top = 2.dp),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
 
                     // 🎧 试听：视觉 24dp，48dp 触控区叠在行上、不撑行高。
-                    // 12-07 晚用户令「图标间距按以前」：改版前两个按钮各占 48dp 位、
-                    // 图标中心距 ≈48dp；这里给 🎧 补 end=24dp，使两图标中心距回到 48dp
-                    // （🎧 中心 = 卡右 - 36(⋮盒) - 24(补) - 12 = 右-72；⋮ 中心 = 右-24）。
+                    // 12-07 晚用户令「图标间距按以前」：改版前两个按钮各占 48dp 位、图标中心距 ≈48dp。
+                    // 12-10 用户令「收紧间距」给参数行让宽：🎧 的 end 24→16，回收 8dp，中心距 48→40dp。
+                    // ⚠️ 收不到 20dp 的原因：再往下收只能动 ⋮（会与分组行 ⋮ 错开那条对齐竖线）或把两个
+                    //    图标挤到 28dp 中心距（24dp 图标边对边只剩 4dp，几乎贴死）。要再宽就压参数行字号，别压图标。
                     Box(
                         modifier = Modifier
-                            .padding(start = 4.dp, end = 24.dp)
+                            .padding(start = 4.dp, end = 16.dp)
                             .size(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -428,26 +449,9 @@ internal fun Item(
                     }              // LongClickIconButton
                 }                  // 内层 Box（48dp 触控）
             }                      // 外层 Box（24dp 布局位）
-                }                  // 第二行 Row（音色ID + 🎧 + ⋮）
+                }                  // 第二块 Row（左：音色ID + 参数行 / 右：🎧 + ⋮ 垂直居中）
 
-                // 参数行（12-09 用户令「配置项卡片的语速音量音高要加回来」）：
-                // 12-06 三层下线时整行删除；恢复三层后按原口径放回——「最终：」前缀、
-                // 全角逗号、不加粗、按实际精度，与音频参数弹窗终值行/日志参数段完全同款。
-                if (audioParamsLine.isNotEmpty()) {
-                    Text(
-                        text = audioParamsLine,
-                        modifier = Modifier.padding(top = 2.dp),
-                        // 13sp 与上面 voice 行同档（改版前参数行也是正文档），不再加一级字号
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                // 第三行（12-07 用户令「采样率改回来」）：采样率 / PCM N Hz + 待机 + 插件名。
+                // 第四行（12-07 用户令「采样率改回来」）：采样率 / PCM N Hz + 待机 + 插件名。
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     HtmlText(
                         text = params,
@@ -480,7 +484,7 @@ internal fun Item(
                         modifier = Modifier.padding(start = 6.dp, end = 20.dp),
                     )
                 }
-            }                      // 文字 Column（名字 / voice / [参数行] / 采样率：参数行可缺）
+            }                      // 文字 Column（名字 / [音色ID+参数行]块 / 采样率：参数行可缺）
 
 
         }
