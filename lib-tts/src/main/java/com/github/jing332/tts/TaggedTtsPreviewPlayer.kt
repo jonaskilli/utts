@@ -6,8 +6,6 @@ import com.github.jing332.common.audio.AudioPlayer
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
-import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
-import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
 import kotlinx.coroutines.CancellationException
@@ -139,16 +137,21 @@ object TaggedTtsPreviewPlayer {
                     // 放大做在采样本身上，与真朗读真正同源。ExoPlayer volume 仍传 local.volume（恒 1.0）。
                     val loudnessGain = SpeakerLoudnessManager.infoFor(resolved.configuration).gain
                     val speedInfo = SpeakerSpeedManager.speedFor(resolved.configuration)
-                    val outputVolume = SpeakerOutputVolumeManager.currentVolume()
-                    audioPlayer.setPcmGain(loudnessGain, outputVolume)
-                    val localVolume = local.volume.coerceIn(0f, 1f)
-                    val localSpeed = local.speed * speedInfo.speed
+                    // 12-09：三层手调乘在拉平之后，且与朗读/弹窗试听同一份装配公式。
+                    // 同时修一处旧 bug：下面 play() 传的是 local.speed（未乘拉平），
+                    // 白算了个 localSpeed 却没用上，导致角色卡试听放的是原始语速。
+                    val composedSpeed = SpeakerRateComposer.speed(resolved.configuration, speedInfo.speed)
+                    val composedVolume = SpeakerRateComposer.volume(
+                        resolved.configuration, SpeakerOutputVolumeManager.currentVolume()
+                    )
+                    val composedPitch = SpeakerRateComposer.pitch(resolved.configuration)
+                    audioPlayer.setPcmGain(loudnessGain, composedVolume)
 
                     // 11-10 用户令：混响整体下线（试听链不再解码重混，直接播原始音频）
                     if (resolved.configuration.shouldDecode() && !declaredPcm) {
                         audible = true
                         _state.value = PreviewState.PLAYING
-                        audioPlayer.play(bytes, localSpeed, localVolume, local.pitch)
+                        audioPlayer.play(bytes, composedSpeed, 1f, composedPitch)
                     } else {
                         val sampleRate = if (declaredPcm) {
                             bridgeFormat!!.sampleRate
@@ -159,7 +162,7 @@ object TaggedTtsPreviewPlayer {
                         }
                         audible = true
                         _state.value = PreviewState.PLAYING
-                        audioPlayer.play(bytes, sampleRate, localSpeed, localVolume, local.pitch)
+                        audioPlayer.play(bytes, sampleRate, composedSpeed, 1f, composedPitch)
                     }
                 } catch (e: TimeoutCancellationException) {
                     // 合成真超时（10-05 修：它属于 CancellationException 子类，原先被

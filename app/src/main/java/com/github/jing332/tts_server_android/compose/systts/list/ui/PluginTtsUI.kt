@@ -15,12 +15,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Info
 import com.github.jing332.tts_server_android.compose.systts.plugin.PluginImage
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import com.github.jing332.tts_server_android.compose.theme.neutralSwitchUncheckedTrackColor
@@ -279,8 +281,8 @@ class PluginTtsUI : IConfigUI() {
             )
         }
 
-        // 12-06（用户令「全部都要删」）：编辑页的三层音频参数区（原 AudioParamsDimRows 值行 +
-        // 就地展开滑杆）已整体删除，本弹窗也不再开 AudioParamsDialog——三层手调已无消费方。
+        // 编辑页音频参数入口（09-10 晚改版）：试听文本下方改为「值行 + 就地展开」（AudioParamsDimRows），
+        // 不再从这里开 AudioParamsDialog——本弹窗只服务卡片⋮入口与日志快捷面板
 
         Column(modifier) {
             // 仅界面模式开关仅对角色管理类插件显示：兼容插件换 pluginId 后按名称回退识别

@@ -117,22 +117,23 @@ fun AudioParamsDialog(
                 ) else config
                 dbm.systemTtsV2.update(systemTts.copy(config = nc))
                 if (layer == 1 && plugin != null) {
-                    dbm.pluginDao.update(
-                        plugin.copy(
-                            audioParams = plugin.audioParams.copy(
-                                speed = snap(pluginSpeed),
-                                volume = snap(pluginVolume),
-                                pitch = snap(pluginPitch),
-                            )
-                        )
+                    // 12-09：单列 UPDATE。整行写回会把插件 JS（code）一起搬，code 为空时即静默清空（11-15）。
+                    dbm.pluginDao.updateAudioParams(
+                        pluginId = plugin.pluginId,
+                        params = plugin.audioParams.copy(
+                            speed = snap(pluginSpeed),
+                            volume = snap(pluginVolume),
+                            pitch = snap(pluginPitch),
+                        ),
                     )
                     // 卡片"插件语速/音量"显示缓存失效，应用后重查
                     com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescriptor
                         .invalidatePluginParamsCache(plugin.pluginId)
                 }
                 if (layer == 2) {
-                    SysTtsConfig.audioParamsSpeed = snap(globalSpeed)
-                    SysTtsConfig.audioParamsVolume = snap(globalVolume)
+                    // 12-09：接现行总调节字段（与 ⋮ 全局音频参数同一份配置）
+                    SysTtsConfig.speedUserScale.value = snap(globalSpeed)
+                    SysTtsConfig.volumeUserScale.value = snap(globalVolume)
                     SysTtsConfig.audioParamsPitch = snap(globalPitch)
                 }
                 SystemTtsService.notifyUpdateConfig()

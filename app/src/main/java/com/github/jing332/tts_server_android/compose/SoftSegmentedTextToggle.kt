@@ -23,8 +23,8 @@ import androidx.compose.ui.text.style.TextOverflow
  * 用户 09-11 晚终裁撤收缩模式，equalWidth 参数随之删除，勿再加回）。
  *
  * 三处调用点自动同步换装：
- * - 卡片⋮弹窗与日志快捷面板共用的维度分段（AudioParamsDimensionSection 已于 12-06 随三层
- *   音频参数界面一并删除，此处保留说明仅作沿革）
+ * - 卡片⋮弹窗与日志快捷面板共用的 [com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDimensionSection]
+ * - 编辑页 [com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDimRows]
  * - 备份弹窗 BackupDialog（模式切换）
  * - 日志快捷面板顶部父级「更换发音人/音频参数」（09-11 晚起同款均分）
  */

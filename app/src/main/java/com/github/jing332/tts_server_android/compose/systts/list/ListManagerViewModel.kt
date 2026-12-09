@@ -624,7 +624,8 @@ class ListManagerViewModel : ViewModel() {
                     pitch = pluginPitch ?: p.pitch,
                 )
                 if (newParams != p) {
-                    dbm.pluginDao.update(plugin.copy(audioParams = newParams))
+                    // 12-09：单列 UPDATE，避免把 5MB 插件 JS 整行写回（也防 code 为空时被清空）
+                    dbm.pluginDao.updateAudioParams(pid, newParams)
                     PluginDescriptor.invalidatePluginParamsCache(pid)
                     pluginChanged++
                 }

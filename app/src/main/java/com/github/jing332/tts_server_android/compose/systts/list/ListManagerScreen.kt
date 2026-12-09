@@ -2608,8 +2608,24 @@ internal fun ListManagerScreen(
             targetPluginOptions = targetPluginOptions,
             entries = batchEntries,
             onDismissRequest = { showBatchConfig = false },
-            // 12-06（用户令「全部都要删」）：批量配置的「音频参数」页已撤除，
-            // 对应的 onApplyParams 回调一并删除（三层手调已无消费方）。
+            // 音频参数页：配置项层（写各选中项自身）+ 插件层（写来源插件）两层，
+            // 各层各维 null = 未拖动、保持原值
+            onApplyParams = { pluginId, speed, volume, pitch, pSpeed, pVolume, pPitch ->
+                showBatchConfig = false
+                vm.updateAudioParamsBatch(
+                    scopeItems.filterByPluginId(pluginId), speed, volume, pitch,
+                    pSpeed, pVolume, pPitch,
+                ) { n, p ->
+                    context.toast(
+                        when {
+                            n > 0 && p > 0 -> "已更新 $n 项音频参数（含 $p 个插件层）"
+                            n > 0 -> "已更新 $n 项音频参数"
+                            p > 0 -> "已更新 $p 个插件的音频参数"
+                            else -> "没有需要修改的项"
+                        }
+                    )
+                }
+            },
             // 采样率页：走音频格式链（rate=-1「自动识别」由 applySourceFieldsRate 解释）
             onApplySampleRate = { pluginId, sampleRate ->
                 showBatchConfig = false

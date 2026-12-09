@@ -2,6 +2,7 @@ package com.github.jing332.tts_server_android.compose.systts.list.ui
 
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,8 +38,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.drake.net.utils.withIO
 import com.github.jing332.common.utils.toCountryFlagEmoji
+import com.github.jing332.common.utils.toScale
 import com.github.jing332.compose.widgets.AppSpinner
 import com.github.jing332.compose.widgets.DenseOutlinedField
+import com.github.jing332.compose.widgets.LabelSlider
 import com.github.jing332.compose.widgets.LoadingContent
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
@@ -258,8 +261,8 @@ class LocalTtsUI() : IConfigUI() {
             }
         }
 
-        // 12-06（用户令「全部都要删」）：编辑页的三层音频参数区（原 AudioParamsDimRows 值行 +
-        // 就地展开滑杆）已整体删除，本弹窗也不再开 AudioParamsDialog——三层手调已无消费方。
+        // 编辑页音频参数入口（09-10 晚改版）：试听文本下方改为「值行 + 就地展开」（AudioParamsDimRows），
+        // 不再从这里开 AudioParamsDialog——本弹窗只服务卡片⋮入口与日志快捷面板
 
         Column(modifier) {
             // 基本信息标题恢复显示（用户 09-10：与标签态正文卡的「ℹ️基本信息」标题对称）
