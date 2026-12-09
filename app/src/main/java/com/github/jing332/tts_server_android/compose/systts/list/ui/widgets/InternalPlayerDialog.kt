@@ -18,6 +18,12 @@ import com.github.jing332.tts_server_android.conf.SysTtsConfig
 import com.github.jing332.database.entities.systts.v1.tts.PlayerParams
 import com.github.jing332.common.utils.longToast
 
+/**
+ * ⚠️ **死代码（12-09 复核 r3 实测）**：全仓 `InternalPlayerDialog` 有 2 个定义、
+ * **0 个调用点**；它写的 `inAppPlaySpeed/Volume/Pitch` 也没有任何读侧。
+ * ⇒ 别再把它算进「音频参数入口」清点（那会让「6 处入口全找回」变成假的）。
+ * 真要做「App 内播放的语速/音量/音高」，先补播放器读侧再接入口。
+ */
 @Composable
 fun InternalPlayerDialog(
     onDismissRequest: () -> Unit, params: PlayerParams,

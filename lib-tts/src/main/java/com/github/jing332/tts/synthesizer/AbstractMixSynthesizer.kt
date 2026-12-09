@@ -609,6 +609,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         channel: SendChannel<ChannelPayload>,
         params: SystemParams,
         list: List<TextSegment>,
+        // 12-09 复核 r6：段预算从**请求入口**起算，而不是拆段完成后（见下方 deadline）
+        requestStartMs: Long,
     ) {
         val concurrency = context.cfg.prefetchConcurrency().coerceIn(1, 8)
         // 11-13：并发数落日志——用户报障时从 system_tts.log 直接确认本次配置，
@@ -618,11 +620,17 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 字数取**整段总字数**：这样「笔数越多、上限越高」的旧结构问题被抹平，
         // 无论拆成几笔，UTTS 最长 60s 必回：段 deadline 用尽后的笔直接跳过、不再各给
         // 1 秒下限（12-09 复核修），所以不存在「笔数越多越越界」的问题。恒在 U阅 65s 之内。
-        val segmentDeadlineMs =
-            SystemClock.elapsedRealtime() + segmentBudgetMs(list.sumOf { it.text.length })
+        // ⚠️ 12-09 复核 r6：deadline 的起点是 **synthesize 请求入口**（requestStartMs），
+        // 不是「拆段完成之后」。旧写法把 textProcess（朗读规则脚本 / AI 拆段 / BlockingIO）
+        // 的全部耗时排除在预算之外 ⇒ 「规则或 AI 花了 30s + 首笔慢」时，UTTS 整段实际远超 60s，
+        // U阅 65s 的「首回调」保险丝会先响（症状：整段跳句，日志是 TTS首回调超时）。
+        // 现在拆段耗时也计入同一份预算，于是「一次 synthesize ≤ 60s」才真正成立。
+        val preWorkMs = SystemClock.elapsedRealtime() - requestStartMs
+        val segmentDeadlineMs = requestStartMs + segmentBudgetMs(list.sumOf { it.text.length })
         logger.info {
             "segment deadline: pens=${list.size} totalChars=${list.sumOf { it.text.length }} " +
-                "budget=${segmentBudgetMs(list.sumOf { it.text.length })}ms"
+                "budget=${segmentBudgetMs(list.sumOf { it.text.length })}ms " +
+                "preWork=${preWorkMs}ms left=${segmentDeadlineMs - SystemClock.elapsedRealtime()}ms"
         }
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
         if (concurrency <= 1 || list.size <= 1) {
@@ -633,10 +641,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 这里补一段空音频，调用方照常继续下一段。
                 // 12-09：本笔可用 = min(笔公式预算, 段剩余)，不再各吃一份整段预算
                 val budgetMs = penBudgetMs(segment.text.length, segmentDeadlineMs)
-                // 12-09 复核建议（本人认同并落地）：段 deadline 已经用完的笔**直接跳过**。
-                // 原来 penBudgetMs 留 1 秒下限，段耗尽后每一笔仍能各拖 1 秒 ——
-                // 2~3 笔还行，笔数一多就把「段 ≤60s」顶穿到 U阅 保险丝 65s。
-                // 这里不再发起请求（音频已无从谈起），复用下面同一条空音频出口。
+                // 12-09 复核：段 deadline 已经用完的笔**直接跳过**（不再发起请求，音频无从谈起），
+                // 复用下面同一条空音频出口。penBudgetMs 只剩 200ms 救援窗，
+                // 所以「段 ≤60s + 最多一笔 200ms」仍然远在 U阅 65s 之内。
                 val exhausted =
                     segmentDeadlineMs > 0 && segmentDeadlineMs <= SystemClock.elapsedRealtime()
                 val finished = if (exhausted) null else withTimeoutOrNull(budgetMs) {
@@ -653,7 +660,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 }
                 if (finished == null) {
                     logger.warn {
-                        (if (exhausted) "segment budget 已用尽（不再给 1s 下限）→ 空音频跳过"
+                        (if (exhausted) "segment budget 已用尽（0 预算，直接跳过）→ 空音频跳过"
                         else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
                             "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                     }
@@ -737,7 +744,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         }
                         if (finished == null) {
                             logger.warn {
-                                (if (exhausted) "segment budget 已用尽（不再给 1s 下限）→ 空音频跳过"
+                                (if (exhausted) "segment budget 已用尽（0 预算，直接跳过）→ 空音频跳过"
                                 else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
                                     "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                             }
@@ -837,6 +844,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         batchSegments: List<BatchSegment>? = null,
     ): Result<Unit, SynthesisError> = coroutineScope {
         if (mConfigs.isEmpty()) return@coroutineScope Err(SynthesisError.ConfigEmpty)
+        // 12-09 复核 r6：段预算的计时起点——包含拆段（规则/AI）耗时，见 produceSegments
+        val requestStartMs = SystemClock.elapsedRealtime()
 
         logger.debug { "onSynthesizeStart: sampleRate=${maxSampleRate}" }
 
@@ -858,7 +867,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                             return@onSuccess
                         }
                         try {
-                            produceSegments(channel, params, list)
+                            produceSegments(channel, params, list, requestStartMs)
                         } catch (e: PayloadErrorException) {
                             // 分句阶段致命错误（如文本处理器报错）：作为合成错误交给消费端
                             channel.send(ChannelPayload.Error(e.err))
@@ -974,8 +983,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val byFormula = attemptBudgetMs(penTextLength)
         if (segmentDeadlineMs <= 0) return byFormula
         val left = segmentDeadlineMs - SystemClock.elapsedRealtime()
-        // 留 1 秒下限：剩余已耗尽时给错误一个正常抛出的机会（与下方 attemptLeftMs 同理）
-        return minOf(byFormula, left.coerceAtLeast(1_000L))
+        // ⚠️ 12-09 复核 r4：这里原来留 1 秒下限，等于「跨过段 deadline 的那一笔」仍能再跑 1s，
+        // 把段上限顶到 60s+笔数×1s（4 笔就到 64s，逼近 U阅 65s）。
+        // 但直接删掉下限又会把「缓存命中/极快引擎 <1s 能交」的段尾笔硬砍成静音。
+        // 取折中：**200ms 救援窗**——足够缓存命中和极快引擎交音频，超时段尾最多 60.2s。
+        return minOf(byFormula, left.coerceAtLeast(200L))
     }
 
     private var initError: SynthesisError? = null
