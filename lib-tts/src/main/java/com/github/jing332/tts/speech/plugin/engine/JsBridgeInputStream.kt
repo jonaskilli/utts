@@ -111,21 +111,27 @@ class JsBridgeInputStream : InputStream() {
             // 已有狗 / 已关 / 已经出过数据 ⇒ 不需要
             if (firstByteDog != null || closed || bytesWritten > 0) return
             val dog = Thread({
+                // 注意：Thread 的 lambda 不是 inline，这里一律不用裸 return（编译不过）
+                var interrupted = false
                 try {
                     Thread.sleep(timeoutMs)
                 } catch (e: InterruptedException) {
-                    return@Thread
+                    interrupted = true
                 }
-                synchronized(lock) {
-                    if (bytesWritten > 0 || closed || errorCause != null) return
-                    errorCause = IOException(
-                        "首帧超时：${timeoutMs}ms 内插件未写出任何音频（插件静默挂住，已强制收流）"
-                    )
-                    closed = true
-                    lock.notifyAll()
-                    // 用 warn：这条要出现在日志页的「错误」视图里，否则用户只看到"超时"看不到真因
-                    logger.warn {
-                        "首帧看门狗触发：${timeoutMs}ms 内零字节 → 判定插件静默挂住，强制收流"
+                if (!interrupted) {
+                    synchronized(lock) {
+                        if (bytesWritten <= 0 && !closed && errorCause == null) {
+                            errorCause = IOException(
+                                "首帧超时：${timeoutMs}ms 内插件未写出任何音频（插件静默挂住，已强制收流）"
+                            )
+                            closed = true
+                            lock.notifyAll()
+                            // 用 warn：这条要出现在日志页的「错误」视图里，
+                            // 否则用户只看到"超时"，看不到真因在插件侧
+                            logger.warn {
+                                "首帧看门狗触发：${timeoutMs}ms 内零字节 → 判定插件静默挂住，强制收流"
+                            }
+                        }
                     }
                 }
             }, "JsBridgeFirstByteWatchdog")

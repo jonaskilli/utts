@@ -264,8 +264,12 @@ internal class DefaultResultProcessor(
         // 接上「取消 → 立刻关闭底层流」：invokeOnCancellation 由取消方线程当场回调，
         // 不依赖被取消协程的挂起点；close() 唤醒 wait 并让 readBytes 返回，
         // 协程随后在下一个挂起点抛 CancellationException，finally 正常放锁。
+        // 注意：Job 上没有 invokeOnCancellation（那是 CancellableContinuation 的）；Job 的
+        // 「取消时回调」是 invokeOnCompletion(onCancelling = true)，由取消方线程当场执行。
         val cancelCloseHandle =
-            coroutineContext[Job]?.invokeOnCancellation { runCatching { ins.close() } }
+            coroutineContext[Job]?.invokeOnCompletion(onCancelling = true) {
+                runCatching { ins.close() }
+            }
         val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
         if (!acquired) {
             cancelCloseHandle?.dispose()
