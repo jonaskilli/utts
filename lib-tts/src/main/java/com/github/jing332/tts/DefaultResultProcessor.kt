@@ -64,26 +64,25 @@ internal class DefaultResultProcessor(
          */
         private const val LOCK_WAIT_TIMEOUT_MS = 20_000L
 
-        // ===== 12-09：两处听感问题的守卫参数（取值都有真机 wav 取证，见 emit() 注释）=====
+        // ===== 12-09 晚：出口守卫整段删除，改为两级探针（证据见 emit() 上方注释）=====
+        //
+        // 为什么删：v1849 装到真机上重读同一章，**两道守卫一次都没拦住**——
+        // debug.log 里「首块重复已丢弃」0 条、「起音咔哒已淡入」3 条，结巴原样还在。
+        // 复核本轮 17 个 wav（共 30 笔，含旁白 12 笔）后确认：
+        //  · 逐样本重复 5 个文件 11 处，**全部落在对话笔**（讯飞/火山 插件流），
+        //    旁白 30 笔 0 处；重复间隔恒为 4800 样本 = 100.0ms；最响 -3.0dB（听得见）。
+        //  · 上一版守卫有三个必然漏的错：窗口是「整个文件前 600ms」（9/11 命中在窗口外）、
+        //    判据是「相邻两块」（真实重复在 100ms 之前）、观测 CRC 按可变块长（对不上 100ms 周期）。
+        // ⇒ 出口打补丁是错的层。这里只留探针，把「哪一层」先钉死。
 
-        /** 守卫只管每一笔的前这么多毫秒；之后零开销、一个样本不碰。 */
-        private const val GUARD_WINDOW_MS = 600
+        /** 判「有声音」的最小峰值：排除数字静音区段（静音在任何滞后下都「相同」）。 */
+        private const val PROBE_MIN_PEAK = 1024
 
-        /** 起音淡入长度：6ms 余弦。实测起音瞬态只有 0.2~0.6ms，6ms 足够压掉；
-         *  正常缓起音不会被触发（判据见 ONSET_SUSPECT_PEAK）。 */
-        private const val ONSET_FADE_MS = 6
+        /** 至少连续多久逐字节相同才记账：10ms。自然语音做不到（基音周期只有 4~8ms）。 */
+        private const val PROBE_MIN_RUN_MS = 10
 
-        /** 判「有声」的门限：0.05 × 32767。与取证脚本同一口径。 */
-        private const val ONSET_LEVEL = 1638
-
-        /**
-         * 起音可疑门限：**第一个有声样本本身**就 ≥ 0.25 × 32767。
-         *
-         * 为什么不用「前 1ms 内出现过峰值」：真正的爆破音（大/爸/哥）是从 0.05 慢慢爬到
-         * 0.3 的，首个有声样本到不了 0.25；而解码起音瞬态是一步从 0 跳到 0.98/0.57。
-         * 只认后者，才不会把字头当噪声削掉。
-         */
-        private const val ONSET_SUSPECT_PEAK = 8192
+        /** 探针只记这么多字节（10 秒 @48k），防止异常长笔吃内存。 */
+        private const val PROBE_MAX_BYTES = 10 * 48000 * 2
     }
 
     private var _decoder: ExoAudioDecoder? = null
@@ -499,72 +498,88 @@ internal class DefaultResultProcessor(
             val needsSpeedAnalysis = SpeakerSpeedManager.needsAnalysis(config, request.reqId)
             if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
 
-            // ===== 12-09：首块去重 + 起音除咔哒（两处听感问题，真机 wav 波形取证）=====
+            // ===== 12-09 晚：出口守卫已废，此处只留两级探针 =====
             //
-            // ## 取证口径（不是推测，是逐样本比对缓存 wav；157 个样本，2026-12-09）
-            // ① 「第一个字读两遍」：同一块 PCM 被连续写入 2~3 次。
-            //    实例 8e87ee…_0f5db9ed 的笔2（对话「“大嫂，我们要温柔啊！温柔！”」）起点
-            //    4.219s 处 x[t]==x[t+4800]（4800 样本 = 100.0ms @48kHz）连续成立 200ms；
-            //    全部命中笔的重复周期都**恰好 100.0ms** 且逐字节相同。
-            //    ⇒ 真语音不可能让相邻两块位位相同，这个判据不需要猜。
-            // ② 「句首刺啦」：个别笔的第一个有声样本直接从 0 跳到 0.98 / 0.57（<1ms 满幅
-            //    突发，前后都是数字静音）——典型的解码起音瞬态。167 笔里命中 3 笔，
-            //    与用户说的「有时候、某些句子开头」吻合。
-            //
-            // ## 为什么放在这里的「出口」而不是往上游改
-            // 重复块与起音瞬态都出现在**一笔音频的开头**，而一笔的音频到 callback 为止只有
-            // 这一个 choke point（p==null 与正常两路都要经过 emit）。改成出口守卫后：
-            //  · 不动解码器/处理器/管线，不影响语速·响度学习与旁挂表字节计数；
-            //  · 只在每笔前 GUARD_WINDOW_MS 内工作，之后零开销；
-            //  · 每次触发都落 debug 日志 ⇒ 这就是「先说清触发率」的观测点：
-            //    日后若日志里几乎不出现，说明根因在更上游（取流/解码），要往那边查。
+            // 12-09 白天那版曾在 emit() 上加过「相邻块去重 + 起音 6ms 余弦淡入」两道守卫，
+            // 取值都有真机 wav 取证（重复周期恰好 4800 样本 = 100.0ms、起音 <1ms 从 0 跳到 0.98）。
+            // 但当晚装上 v1849 重读同一章，**两道守卫一次都没拦住**（日志 0 / 3 次），
+            // 复核 30 笔新 wav 后确认三处设计错：
+            //  ① 窗口是「整个文件前 600ms」，而一笔文件里有多笔，11 处命中里 9 处落在窗口外；
+            //  ② 判据是「相邻两块逐字节相同」，而真实重复是「100ms 之前那块又来一次」，块边界对不上；
+            //  ③ 观测 CRC 按可变块长取，天生不可能显示 100ms 周期的重复。
+            // 结论：这是**症状层**，删掉。先用下面这把同一口径的尺子在两级各量一次，把层钉死：
+            //   dec-in（解码回调进来、管线之前，输入采样率）  ← 重复⇒取流/解码那层
+            //   emit  （管线出去、交给调用方，目标采样率）    ← 只在 emit 重复⇒管线那层
+            // 判据与取证脚本 `音频样本/首块重复检测.py` 完全同口径：滞后 100ms、连续 ≥10ms
+            // 逐字节相同、且这段有声音（峰值 ≥ PROBE_MIN_PEAK）。
             val guardRate = targetSampleRate.coerceAtLeast(1)
-            val guardWindowSamples = guardRate * GUARD_WINDOW_MS / 1000L
-            val guardWindowBytes = guardWindowSamples * 2
-            val fadeLenSamples = (guardRate * ONSET_FADE_MS / 1000).coerceAtLeast(1)
-            var gEmittedSamples = 0L       // 已放行样本数（输出时间轴游标）
-            var gGuardBudget = -1L         // 守卫窗口剩余预算（字节）；-1 = 本笔还没开始
-            var gPrev: ByteArray? = null   // 相邻块去重的上一块（只留窗口内的一块）
-            var gDrops = 0
-            var gOnsetResolved = false     // 起音已判定（找到起音样本或判定无需处理）
-            var gFadeFrom = -1L            // 淡入起点（样本），-1 = 不淡入
+            var gEmittedSamples = 0L       // 已放行样本数（输出时间轴游标，只用于日志时间戳）
             var gEmitCount = 0             // 本笔已 emit 的块数（只用于前几块的观测日志）
 
-            fun pcm16At(buf: ByteArray, i: Int): Int =
-                ((buf[2 * i + 1].toInt() shl 8) or (buf[2 * i].toInt() and 0xFF)).toShort().toInt()
+            // ===== 12-09 晚：两级探针的攒样缓冲 =====
+            // dec-in = 解码回调进来、管线之前（输入采样率）；emit = 管线出去（目标采样率）。
+            // 同一段在 dec-in 就重复 ⇒ 取流/解码那层；只在 emit 重复 ⇒ 管线那层。
+            val probeIn = java.io.ByteArrayOutputStream()
+            val probeOut = java.io.ByteArrayOutputStream()
 
-            fun pcm16Write(buf: ByteArray, i: Int, v: Int) {
-                val c = v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                buf[2 * i] = (c and 0xFF).toByte()
-                buf[2 * i + 1] = ((c shr 8) and 0xFF).toByte()
-            }
-
-            /** 块内峰值（|sample| 最大），用于判「这块到底有没有声音」 */
-            fun peakOf(buf: ByteArray): Int {
-                var peak = 0
-                for (i in 0 until buf.size / 2) {
-                    val v = Math.abs(pcm16At(buf, i))
-                    if (v > peak) peak = v
-                }
-                return peak
-            }
-
-            /** 起音余弦淡入（可能跨块；越界部分原样返回） */
-            fun applyOnsetFade(bytes: ByteArray, sampleStart: Long): ByteArray {
-                val end = gFadeFrom + fadeLenSamples
-                if (sampleStart >= end || sampleStart + bytes.size / 2 <= gFadeFrom) return bytes
-                val out = bytes.copyOf()
-                for (i in 0 until out.size / 2) {
-                    val abs = sampleStart + i
-                    if (abs < gFadeFrom || abs >= end) continue
-                    val gain = 0.5 - 0.5 * Math.cos(Math.PI * (abs - gFadeFrom).toDouble() / fadeLenSamples)
-                    pcm16Write(out, i, (pcm16At(out, i) * gain).toInt())
-                }
-                return out
+            /** 把一块 PCM 的**副本**攒进探针（不动原 buffer 的 position）。 */
+            fun probeAppend(dst: java.io.ByteArrayOutputStream, src: ByteBuffer) {
+                if (dst.size() >= PROBE_MAX_BYTES) return
+                val d = src.duplicate()
+                val tmp = ByteArray(d.remaining())
+                d.get(tmp)
+                dst.write(tmp, 0, tmp.size)
             }
 
             /**
-             * 把一块成品音频交给调用方，路上做两道「每笔开头」守卫。
+             * 全笔扫一遍「与 100ms 前逐字节相同」的区段并落日志。
+             *
+             * 判据与取证脚本 `音频样本/首块重复检测.py` 同一口径：滞后恒取 100ms，
+             * 连续 ≥10ms 逐字节相同且这段有声音（峰值 ≥ PROBE_MIN_PEAK）。
+             * 自然语音不可能在 10ms 以上跨度里位位相同，所以没有假阳性；
+             * 反过来只要有重复块，必然命中。
+             */
+            fun scanLagDup(buf: ByteArray, rate: Int, level: String) {
+                if (rate <= 0 || buf.size < 4096) return
+                val lagBytes = (rate / 10) * 2                       // 100ms，16bit 单声道
+                val minRun = ((rate / 1000) * PROBE_MIN_RUN_MS) * 2  // 10ms
+                if (lagBytes <= 0 || minRun <= 0) return
+                var p = 0
+                var hits = 0
+                while (p + lagBytes + minRun <= buf.size) {
+                    var run = 0
+                    var peak = 0
+                    // 逐样本（2 字节）比对，保持 16bit 对齐
+                    while (p + lagBytes + run < buf.size &&
+                        buf[p + run] == buf[p + lagBytes + run]
+                    ) {
+                        val lo = buf[p + run].toInt() and 0xFF
+                        val hi = buf[p + run + 1].toInt()
+                        val v = kotlin.math.abs(((hi shl 8) or lo).toShort().toInt())
+                        if (v > peak) peak = v
+                        run += 2
+                    }
+                    if (run >= minRun && peak >= PROBE_MIN_PEAK) {
+                        hits++
+                        logger.debug {
+                            "探针重复[$level] 起 ${p * 1000L / (rate * 2)}ms" +
+                                " 与100ms前逐字节相同 ${run * 1000L / (rate * 2)}ms" +
+                                " 峰值=$peak/32767 text=${request.text.take(20)}"
+                        }
+                        p += run
+                    } else {
+                        p += 2
+                    }
+                }
+                if (hits > 0) {
+                    logger.debug {
+                        "探针重复[$level] 共 $hits 段 rate=$rate text=${request.text.take(20)}"
+                    }
+                }
+            }
+
+            /**
+             * 把一块成品音频交给调用方；顺带把这份成品攒进 emit 级探针。
              * ⚠️ [out] 会被读空（`toByteArray()` 推进 position），与改动前 `callback.receive(p.output)`
              * 的消费语义一致。
              */
@@ -574,15 +589,12 @@ internal class DefaultResultProcessor(
                     callback.receive(ByteBuffer.wrap(bytes))
                     return
                 }
-                gGuardBudget -= bytes.size
-                val inWindow = gGuardBudget > 0
                 val sampleStart = gEmittedSamples
+                probeAppend(probeOut, ByteBuffer.wrap(bytes))
 
-                // 观测点（12-09）：每笔前 3 块的「块长 + CRC32」落 debug 日志。
-                // 日后一旦再出现首块重复，看日志就能定死是哪一层：
-                //  · 日志里同一 CRC 出现两次 ⇒ 重复发生在 UTTS 的 emit 之前（取流/解码/管线）
-                //  · 日志里每块只出现一次、wav 里却有两份 ⇒ 重复发生在 emit 之后（写盘一侧）
-                // 正常一笔只会多出 3 行 debug，不影响主日志体积。
+                // 观测点（12-09 保留）：每笔前 3 块的「块长 + CRC32」。
+                // ⚠️ 已知局限：这三行的块长是可变的，**对不上** 100ms 周期的重复块，
+                // 所以它只能证明「前 3 块互不相同」，不能用来否定重复。定层靠 scanLagDup。
                 if (gEmitCount < 3) {
                     gEmitCount++
                     val crc = java.util.zip.CRC32().apply { update(bytes) }.value
@@ -592,51 +604,8 @@ internal class DefaultResultProcessor(
                     }
                 }
 
-                // ① 相邻两块逐字节相同 ⇒ 丢掉后一块
-                //    额外要求「有声音」：连续两块静态静音也会逐字节相同，那种丢了只是把气口缩短，
-                //    但没必要动它——所以要求峰值 ≥ 0.125 才认定为重复的语音块。
-                if (inWindow) {
-                    val prev = gPrev
-                    if (prev != null && prev.size == bytes.size && prev.contentEquals(bytes) &&
-                        peakOf(bytes) >= 4096
-                    ) {
-                        gDrops++
-                        logger.debug {
-                            "首块重复已丢弃 ${bytes.size}B @${sampleStart * 1000 / guardRate}ms" +
-                                "（本笔第 $gDrops 次）text=${request.text.take(20)}"
-                        }
-                        return
-                    }
-                    gPrev = bytes
-                }
-
-                // ② 可疑起音 ⇒ 从起音样本起 ONSET_FADE_MS 余弦淡入（普通缓起音一个样本不动）
-                if (inWindow && !gOnsetResolved) {
-                    val n = bytes.size / 2
-                    var onset = -1
-                    for (i in 0 until n) {
-                        if (Math.abs(pcm16At(bytes, i)) >= ONSET_LEVEL) {
-                            onset = i
-                            break
-                        }
-                        if (sampleStart + i >= guardWindowSamples / 2) break
-                    }
-                    if (onset >= 0) {
-                        val first = Math.abs(pcm16At(bytes, onset))
-                        if (first >= ONSET_SUSPECT_PEAK) {
-                            gFadeFrom = sampleStart + onset
-                            logger.debug {
-                                "起音咔哒已淡入 ${ONSET_FADE_MS}ms：起音@${gFadeFrom * 1000 / guardRate}ms" +
-                                    " 首个有声样本=$first/32767 text=${request.text.take(20)}"
-                            }
-                        }
-                        gOnsetResolved = true
-                    }
-                }
-
-                val payload = if (gFadeFrom >= 0) applyOnsetFade(bytes, sampleStart) else bytes
                 gEmittedSamples += bytes.size / 2
-                callback.receive(ByteBuffer.wrap(payload))
+                callback.receive(ByteBuffer.wrap(bytes))
             }
 
             fun handle(pcm: ByteBuffer?) {
@@ -650,13 +619,13 @@ internal class DefaultResultProcessor(
                 } else {
                     ensurePipeline()
                 }
-                if (gGuardBudget < 0) gGuardBudget = guardWindowBytes.toLong()
                 val p = processor
                 if (p == null) {
                     if (pcm != null) emit(pcm)
                     return
                 }
 
+                if (pcm != null) probeAppend(probeIn, pcm)
                 if (pcm == null) {
                     p.queueEndOfStream()
                     emit(p.output)
@@ -684,6 +653,9 @@ internal class DefaultResultProcessor(
                     },
                     onRead = { pcm -> handle(pcm = pcm) })
                 handle(null)
+                // 笔尾：两级各扫一次（纯内存比对，一笔几毫秒）
+                scanLagDup(probeIn.toByteArray(), inputSampleRate, "dec-in")
+                scanLagDup(probeOut.toByteArray(), targetSampleRate, "emit")
             } catch (e: ExoPlaybackException) {
                 logger.error(e) { "streaming error" }
                 return if (e.type == ExoPlaybackException.TYPE_SOURCE)
