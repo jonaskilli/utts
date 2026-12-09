@@ -26,6 +26,13 @@ class TtsLogViewModel : ViewModel() {
     companion object {
         const val TAG = "TtsLogViewModel"
 
+        /**
+         * 12-09 夜：错误视图「整卡筛出」的孤儿行时间窗判据专用格式化器。
+         * SimpleDateFormat 非线程安全 —— 只在 filteredLogs（UI 线程）用，别拿到 pull() 线程。
+         */
+        private val ERROR_FILTER_FMT =
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+
         /** 完整时间戳（logback 主日志 / console 文本日志）：`2026-11-19 00:38:56.648` */
         private val TS_FULL = Regex("^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.?\\d*")
 
@@ -309,8 +316,20 @@ class TtsLogViewModel : ViewModel() {
                 else speechRuleLogs.filter { it.level == LogLevel.ERROR }
 
             // 都不勾（或勾了但缓冲为空）：纯主列表直通，不建列表不排序
-            if (pluginPart.isEmpty() && rulePart.isEmpty())
+            if (pluginPart.isEmpty() && rulePart.isEmpty()) {
+                // ===== 12-09 夜（用户令「筛选错误的时候，把这个卡筛选出来」）=====
+                // 「错误」视图不再只留 ERROR/WARN **行**，而是留**含失败的整张卡**
+                //（请求音频卡头 + 过程行 + 失败行 + 重试行）。
+                // 旧口径（11-18「错误=收窄全部行」）会让卡头「请求音频」这条 INFO 行被滤掉，
+                // 卡就组不起来、每行落成孤立裸行——用户实拍 18:44:46 的两张卡正是这样：
+                // 只剩「超时：4.0s（预算 4s）」+ 正文，看不出这是哪一段、第几笔、为什么。
+                // 判据与卡模型同源：同 reqId（一次请求的全部行）、或同段号键
+                //（书+章+段，兜住并发下换发音人的另一笔）、或同行无归属的过程行
+                //（空音频占位/使用兜底发音人，落盘时 MDC 为空）。
+                if (isErrorsOnlyView(levels))
+                    return inheritMissingBookChapter(keepWholeFailedCards(logs, showDebug))
                 return inheritMissingBookChapter(logs.filter { keep(it) })
+            }
 
             val source = ArrayList<LogEntry>(logs.size + pluginPart.size + rulePart.size)
             source.addAll(logs)
@@ -318,10 +337,79 @@ class TtsLogViewModel : ViewModel() {
             source.addAll(rulePart)
             // 稳定排序：同毫秒内保持各缓冲内的到达顺序
             val merged = source.sortedBy { it.time }
+            if (isErrorsOnlyView(levels))
+                return inheritMissingBookChapter(keepWholeFailedCards(merged, showDebug))
             return inheritMissingBookChapter(merged.filter { keep(it) })
             // 注：搜索词不做过滤——搜索是定位(跳转+高亮)，由 TtsLogScreen/LogScreen 处理，
             // 保留完整列表便于查看匹配项的前后文
         }
+
+    /** 是否处于「只看错误」态（ERROR+WARN 两档同选，与 isErrorsOnly() 同源） */
+    private fun isErrorsOnlyView(levels: List<Int>): Boolean =
+        levels.size == 2 && levels.contains(LogLevel.ERROR) && levels.contains(LogLevel.WARN)
+
+    /**
+     * 12-09 夜：**错误视图 = 含失败的整张卡**（用户令「把这个卡筛选出来」）。
+     *
+     * ## 为什么不能只筛行
+     * 卡头「请求音频」是 INFO 行（`SystemTtsService.kt:1549` 唯一出口），
+     * 「获取成功」是 SUCCESS 子行。只留 ERROR/WARN 就等于只留卡里的失败那一行，
+     * 卡头/过程行全被滤掉 ⇒ `LogGroups.build` 组不起来 ⇒ 每行落成裸行。
+     * 用户看到的「一段散成好几张卡、每张只有一行超时」就是这么来的。
+     *
+     * ## 保留判据（三个并集，宁宽勿窄——错误视图里多看几行没损失）
+     *   ① 失败行本身（ERROR/WARN，且 DEBUG 开关放行）；
+     *   ② 与失败行**同 reqId** 的全部行 —— 一次请求从卡头到收尾是同一个 reqId，
+     *      这是最精确的「整张卡」边界（并发交错也不会拉错卡）；
+     *   ③ 与失败行**同段号键**（书+章+段号）的全部行 —— 兜住「同段换了发音人的另一笔」
+     *      以及落盘时 reqId 为空的老格式行。
+     * 孤儿过程行（空音频占位 / 使用兜底发音人：落盘时 MDC 为空，既无 reqId 也无段号）
+     * 只能按「同书同章 + 与某条失败行相距 120 秒内」认领——**不能只按同书同章**，
+     * 那会把整章几十条无关行全拉进错误视图。
+     */
+    private fun keepWholeFailedCards(input: List<LogEntry>, showDebug: Boolean): List<LogEntry> {
+        if (input.isEmpty()) return input
+        val failReqIds = HashSet<String>()
+        val failSegKeys = HashSet<String>()
+        // 失败行的 (书,章) → 该章内失败行的时间戳（毫秒），给孤儿过程行判 120 秒窗
+        val failTimesInChapter = HashMap<String, MutableList<Long>>()
+        var anyFail = false
+        input.forEach { e ->
+            if (e.level != LogLevel.ERROR && e.level != LogLevel.WARN) return@forEach
+            anyFail = true
+            if (e.reqId.isNotEmpty()) failReqIds.add(e.reqId)
+            if (e.paraIndex >= 0 && e.bookName.isNotBlank()) failSegKeys.add(segKeyOf(e))
+            if (e.bookName.isNotBlank()) {
+                val k = e.bookName + "\u0000" + e.chapterTitle
+                failTimesInChapter.getOrPut(k) { ArrayList() }.add(timeMsOf(e.time))
+            }
+        }
+        // 一条失败都没有 ⇒ 与旧行为一致（只留 ERROR/WARN，通常是空列表）
+        if (!anyFail) return input.filter { (showDebug || it.level != LogLevel.DEBUG) }
+
+        val out = ArrayList<LogEntry>(input.size)
+        input.forEach { e ->
+            val levelKeep = (e.level == LogLevel.ERROR || e.level == LogLevel.WARN) &&
+                (showDebug || e.level != LogLevel.DEBUG)
+            val byReq = e.reqId.isNotEmpty() && failReqIds.contains(e.reqId)
+            val bySeg = e.paraIndex >= 0 && e.bookName.isNotBlank() &&
+                failSegKeys.contains(segKeyOf(e))
+            // 孤儿过程行：同书同章 + 120 秒内有失败行（判据与 LogGroups.attachProcessRow 同源）
+            val byOrphan = !byReq && !bySeg && e.bookName.isNotBlank() &&
+                failTimesInChapter[e.bookName + "\u0000" + e.chapterTitle]
+                    ?.any { kotlin.math.abs(it - timeMsOf(e.time)) <= 120_000L } == true
+            if (levelKeep || byReq || bySeg || byOrphan) out.add(e)
+        }
+        return out
+    }
+
+    private fun segKeyOf(e: LogEntry): String =
+        e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex
+
+    /** 时间串 → 毫秒（`yyyy-MM-dd HH:mm:ss.SSS`；解析失败返回 Long.MIN_VALUE，永不匹配） */
+    private fun timeMsOf(t: String): Long =
+        runCatching { ERROR_FILTER_FMT.parse(t)?.time ?: Long.MIN_VALUE }
+            .getOrDefault(Long.MIN_VALUE)
 
     /**
      * 11-28 晚（用户实报「又是没放对位置的日志」）：给**缺书章的行**按时间就近继承书章。

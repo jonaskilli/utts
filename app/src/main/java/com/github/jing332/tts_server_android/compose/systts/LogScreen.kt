@@ -1039,13 +1039,35 @@ internal class LogGroups(
              */
             fun reopenSameSegmentCard(requestIdx: Int): Boolean {
                 val e = list[requestIdx]
-                val last = raw.lastOrNull() as? Item.Group ?: return false
-                val h = list.getOrNull(last.head) ?: return false
-                if (!failedHeads.contains(last.head)) return false
-                val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
-                val samePara = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
-                    h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                if (!sameReq && !samePara) return false
+                // ===== 12-09 夜（用户实报：一段散成好几张卡）=====
+                // 旧判据是 `raw.lastOrNull() as? Item.Group`——**只认「raw 末项就是那张失败组」**。
+                // 这在串行（并发1）时成立，可并发 3 时，上一笔失败收卡之后、这一笔重试请求落盘
+                // 之前，中间会插进**别的笔**的行（请求行 / 空音频占位 / 别段的超时行），
+                // 于是 raw 末项永远不是我们那张失败组 ⇒ 续卡恒失败 ⇒ 每次重试都新开一张卡。
+                // 真机 12-09 段62 就是这样散成 4 张（同一句话、同一发音人、同一现象）。
+                //
+                // 现在改为**从后往前找最近一张同键失败组**，键仍是原来那三条
+                // （reqId 或 同段号+书章、同 configId/roleName、同正文），时间窗 120 秒兜底。
+                // 仍然「宁可多一张卡也不错并」：任一判据不成立就返回 false，照旧开新卡。
+                var candIdx = -1
+                var last: Item.Group? = null
+                var h: LogEntry? = null
+                for (k in raw.indices.reversed()) {
+                    val g = raw[k] as? Item.Group ?: continue
+                    if (!failedHeads.contains(g.head)) continue
+                    val gh = list.getOrNull(g.head) ?: continue
+                    // 时间窗先挡一刀：更早的项只会更早，超过 120 秒就没必要再往回翻了
+                    if (!withinSeconds(gh.time, e.time, 120)) break
+                    val sReq = e.reqId.isNotEmpty() && gh.reqId == e.reqId
+                    val sPara = e.paraIndex >= 0 && gh.paraIndex == e.paraIndex &&
+                        gh.bookName == e.bookName && gh.chapterTitle == e.chapterTitle
+                    if (!sReq && !sPara) continue
+                    candIdx = k
+                    last = g
+                    h = gh
+                    break
+                }
+                if (last == null || h == null || candIdx < 0) return false
                 // 12-08（用户令）：**一张卡 = 一段 × 一个发音人**。
                 // 同段换了音色（兜底用另一个配置项 / 换了角色标签）不许并卡——
                 // 兜底请求沿用同一 reqId，只看 reqId+段号会把「兜底A 的请求」塞进
@@ -1071,8 +1093,8 @@ internal class LogGroups(
                 val hText = boldBodyOf(h)
                 val eText = boldBodyOf(e)
                 if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) return false
-                if (!withinSeconds(h.time, e.time, 120)) return false
-                raw.removeAt(raw.size - 1)
+                // （时间窗在翻找时已挡过一遍，这里无需再判）
+                raw.removeAt(candIdx)
                 failedHeads.remove(last.head)
                 head = last.head
                 // absorbError 那条（失败全文）原本不進 members，续卡后要把它挪进成员区，
