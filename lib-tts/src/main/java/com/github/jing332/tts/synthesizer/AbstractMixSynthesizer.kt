@@ -18,6 +18,7 @@ import com.github.jing332.tts.synthesizer.event.NormalEvent
 import com.github.michaelbull.result.Err
 import com.github.michaelbull.result.Ok
 import com.github.michaelbull.result.Result
+import com.github.michaelbull.result.isOk
 import com.github.michaelbull.result.onFailure
 import com.github.michaelbull.result.onSuccess
 import io.github.oshai.kotlinlogging.KLogger
@@ -603,7 +604,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 迟到的取消正是「块内活儿干完了、还没退出块」这一瞬投递的，
                     // withTimeout 会在退出块时检查并抛 TimeoutCancellationException。
                     // 放到块外赋值，catch 里读到的永远是 false，守卫等于没写。
-                    succeeded = true
+                    //
+                    // 12-10 独立复核（Q2）：必须用 isOk，不能一律 true。
+
+                    // processStream 返回的是 Result<Unit, StreamProcessorError>，`.also` 对
+                    // **Err 结果也会执行**；若一律置 true，则「失败 Result 恰好撞上 withTimeout
+                    // 到点」时会把真失败当成功吞掉（无错误行、不重试，整笔成哑段）。
+                    // 只有 Ok 才算真成功，Err 仍走下面的 onFailure → retry()。
+                    succeeded = it.isOk
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -636,17 +644,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             )
             return retry()
         } catch (e: CancellationException) {
-            // 12-10：同上——音频已经完整交出去了，这条取消是迟到的（不是真要中止本笔）。
-            // 若原样抛出，上层会把一笔**已经成功**的合成当作取消/失败，白白丢掉这段音频，
-            // 与「同步抛出超时事件」是同一种误伤。成功过就吞掉，只清流。
-            if (succeeded) {
-                runCatching { stream.close() }
-                logger.warn {
-                    "丢弃迟到的取消信号（本笔已成功，${SystemClock.elapsedRealtime() - decodeStartMs}ms）: " +
-                        request.text.take(30)
-                }
-                return
-            }
+            // ===== 12-10 独立复核（Q1）：这里**绝不能**吞取消 =====
+            // 本 catch 只能收到「父作用域取消」（= 用户点停止 → SystemTtsService 的
+            // synthesizerJob?.cancel()）；真正的超时是 TimeoutCancellationException，
+            // 已被上一个 catch 截走。若在这里对 succeeded 放行、return 当成功，
+            // 会把**用户主动停止**伪装成「正常结束」（日志出现假的「丢弃迟到取消」，
+            // 停止在日志里查不出来），还可能在已交付音频后再多播一段停顿。
+            // 所以一律原样上抛，让取消照常传播。
             throw e
         }
 

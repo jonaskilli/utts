@@ -1221,7 +1221,18 @@ internal class LogGroups(
                     val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
                     val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
                         h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                    if (!sameReq && !sameSeg) return@run false
+                    // ===== 12-10（用户实报「重新朗读后，原音色的卡也标了兜底」）=====
+                    // 兜底请求是由 retry() 在**原 reqId 链内**发出的 ⇒ reqId 必然与上一张相同；
+                    // 而「空音频跳过 / 重启阅读后重新朗读」是**全新一次 synthesize**，reqId 是新的
+                    // ——它用的是原音色，绝不是兜底。旧判据只比「同段同文 + 120 秒」，
+                    // 于是 56 秒后重读同段时，把上一张的兜底丸错误地继承了过来。
+                    // 现在：本笔带 reqId 时，必须同 reqId 才允许继承；
+                    // 只有旧日志（reqId 为空）才退回「同段」判据。
+                    if (e.reqId.isNotEmpty()) {
+                        if (!sameReq) return@run false
+                    } else {
+                        if (!sameSeg) return@run false
+                    }
                     // 同一句话的兜底链才迁卡；同段另一笔（旁白/对话）不许蹭这枚丸
                     val hText = boldBodyOf(h)
                     val eText = boldBodyOf(e)
@@ -1637,7 +1648,17 @@ internal class LogGroups(
                         it.startsWith("使用兜底发音人") || it.startsWith("使用备用发音人") ||
                             it.startsWith("使用备用TTS") || it.contains("空音频占位")
                     } && attachProcessRow(i) -> Unit
-                    (e.configId != 0L) -> openCard(i)
+                    (e.configId != 0L) -> {
+                        openCard(i)
+                        // ===== 12-10（用户实报「超时那张卡显示请求中，难道是我取消了吗」）=====
+                        // 全失败 ERROR 行（超时/源错误）到达时，若上一张卡已因成功收口，
+                        // 它进不了上面那条「同 reqId 吸收」分支（那里要求 head>=0），
+                        // 于是落到这里单独成卡。旧代码没给它标失败终点 ⇒ markPending
+                        // 把一条**终态失败**画成「请求中」，读起来像用户自己取消的。
+                        // 这里补标 groupFailed：openCard 内部已 closeCard() 复位旧标记，
+                        // 所以此赋值只作用于这张新卡，收卡时按失败丸渲染（不再 请求中）。
+                        if (e.level == LogLevel.ERROR) groupFailed = true
+                    }
                     // 其他主行（重试/备用TTS/兜底发音人/系统消息）：有卡归卡，ERROR=失败
                     // 终点收卡（标记 groupFailed）；无卡落裸行——失败链不再悬置并组（10-10 终案）
                     else -> {

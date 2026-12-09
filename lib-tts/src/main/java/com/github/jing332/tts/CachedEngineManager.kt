@@ -335,10 +335,21 @@ object CachedEngineManager :
                 // / PluginTtsProvider / TtsEngineContext / AbstractMixSynthesizer）只能靠猜。
                 // 这里补调用方堆栈（截前几帧，够定位即可）。纯日志，不改任何行为。
                 logger.atDebug {
+                    // 12-10 独立复核（Q6）订正：
+                    // ① 第 0 帧不是 removeEngine，而是 Thread.getStackTrace；且 kotlin-logging
+                    //    的 atDebug lambda 本身占几层内部帧（io.github.microutils.* / slf4j / logback）。
+                    // ② 只有把这些内部帧滤掉，剩下的第一帧才是 removeEngine 自己、第二帧起才是
+                    //    真正的调用方——这样才真能定位到 6 个 removeEngine 调用方里的哪一个。
+                    // 纯日志，不改行为；DEBUG 关闭时 kotlin-logging 惰性求值，零开销。
                     val stack = Thread.currentThread().stackTrace
-                        .drop(1) // 第 0 帧是 removeEngine 自己，跳过它从调用方看起
-                        .filterNot { it.className.startsWith("java.lang.Thread") }
-                        .take(6)
+                        .filterNot {
+                            it.className.startsWith("java.lang.Thread") ||
+                                it.className.startsWith("io.github.microutils") ||
+                                it.className.startsWith("mu.") ||
+                                it.className.startsWith("org.slf4j") ||
+                                it.className.startsWith("ch.qos.logback")
+                        }
+                        .take(4)
                         .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}" }
                     message = "Engine remove deferred, marked stale (in-flight>0): $key | caller: $stack"
                 }
