@@ -626,6 +626,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // U阅 65s 的「首回调」保险丝会先响（症状：整段跳句，日志是 TTS首回调超时）。
         // 现在拆段耗时也计入同一份预算，于是「一次 synthesize ≤ 60s」才真正成立。
         val preWorkMs = SystemClock.elapsedRealtime() - requestStartMs
+        // 12-10：多笔段要为其余笔预留预算（见 reserveForOtherPensMs 注释）。
+        // 单笔段不预留；值取「其余笔数 × 各笔单次尝试预算」。
+        reserveForOtherPensMs = if (list.size > 1) {
+            (list.size - 1) * attemptBudgetMs(list.maxOf { it.text.length })
+        } else null
         val totalChars = list.sumOf { it.text.length }
         val segBudgetMs = segmentBudgetMs(list.size, totalChars, concurrency)
         val segmentDeadlineMs = requestStartMs + segBudgetMs
@@ -648,7 +653,22 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 所以「段 ≤60s + 最多一笔 200ms」仍然远在 U阅 65s 之内。
                 val exhausted =
                     segmentDeadlineMs > 0 && segmentDeadlineMs <= SystemClock.elapsedRealtime()
-                val finished = if (exhausted) null else withTimeoutOrNull(budgetMs) {
+                // ===== 12-10（用户令「改 UTTS 让它真正会重试」）=====
+                // 这里原来用 withTimeoutOrNull(budgetMs)，而 budgetMs = 本笔**单次尝试**预算。
+                // 于是外层超时与内部单次尝试几乎同时到点 ⇒ **总是外层先赢**，
+                // requestAndProcess 里的 retry()/兜底分支一次都执行不到就被整笔取消。
+                // 真机实锤：全份日志 `standby triggered` 0 次、`retry: retries=` 0 次，
+                // 设置页那套「最大重试 / 备用配置 / 超重试后处理」全是摆设。
+                //
+                // 外层该管的是**这一段的总时限**，不是单次尝试：
+                //   · 有段上下文 ⇒ 用「段剩余」当外层上限（笔与笔、重试、兜底共享同一份）；
+                //   · 无段上下文（单笔/旧调用方）⇒ 退回单笔预算，行为与改前一致。
+                // 这样内部重试/兜底才有地方跑，而「一段最长 60s」仍由段 deadline 保证。
+                val outerBudgetMs =
+                    if (segmentDeadlineMs > 0)
+                        (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                    else budgetMs
+                val finished = if (exhausted) null else withTimeoutOrNull(outerBudgetMs) {
                     requestAndProcess(
                         sink, params.copy(text = segment.text), segment.tts,
                         roleName = segment.roleName,
@@ -662,8 +682,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 }
                 if (finished == null) {
                     logger.warn {
+                        // 12-10：这里报**外层真实生效的上限**（段剩余/笔预算），
+                        // 改前一直报 budgetMs，而改后外层用的是 outerBudgetMs，
+                        // 报错数字与实际不符会把人带偏（用户报障时就看这一行）。
                         (if (exhausted) "segment budget 已用尽（0 预算，直接跳过）→ 空音频跳过"
-                        else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
+                        else "笔总时限 ${outerBudgetMs}ms 用尽（含重试/兜底）→ 空音频跳过") +
                             "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                     }
                     sink.trySendBlocking(
@@ -730,7 +753,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         val exhausted =
                             segmentDeadlineMs > 0 &&
                                 segmentDeadlineMs <= SystemClock.elapsedRealtime()
-                        val finished = if (exhausted) null else withTimeoutOrNull(budgetMs) {
+                        // 12-10：同串行路径——外层用「段剩余」，让内部重试/兜底跑得起来
+                        val outerBudgetMs =
+                            if (segmentDeadlineMs > 0)
+                                (segmentDeadlineMs - SystemClock.elapsedRealtime())
+                                    .coerceAtLeast(1L)
+                            else budgetMs
+                        val finished = if (exhausted) null else withTimeoutOrNull(outerBudgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
                                 roleName = segment.roleName,
@@ -747,7 +776,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         if (finished == null) {
                             logger.warn {
                                 (if (exhausted) "segment budget 已用尽（0 预算，直接跳过）→ 空音频跳过"
-                                else "segment budget ${budgetMs}ms exceeded → 空音频跳过") +
+                                else "笔总时限 ${outerBudgetMs}ms 用尽（含重试/兜底）→ 空音频跳过") +
                                     "（para=${segment.paraIndex}, text=${segment.text.take(20)}）"
                             }
                             collector.trySendBlocking(
@@ -873,6 +902,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         } catch (e: PayloadErrorException) {
                             // 分句阶段致命错误（如文本处理器报错）：作为合成错误交给消费端
                             channel.send(ChannelPayload.Error(e.err))
+                        } finally {
+                            // 12-10：段级预留只在本次 produceSegments 内有效，收尾必须清掉，
+                            // 否则会漏到下一次 synthesize（单笔段被误留预算，白砍时间）
+                            reserveForOtherPensMs = null
                         }
                         // 其它异常照常向外抛：produce 协程失败会被消费循环重抛
                     }
@@ -986,7 +1019,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val count = pens.coerceAtLeast(1)
         val rounds = (count + workers - 1) / workers
         val byRounds = context.cfg.requestTimeout() * rounds
-        return maxOf(byFormula, byRounds).coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
+        // ===== 12-10（用户令「改 UTTS 让它真正会重试」）=====
+        // 光按轮数还不够：一轮里最坏要跑**整条重试链**——
+        //   原音色 1 次 + 重试 maxRetryTimes 次 + 兜底 1 次
+        //（兜底只试 1 次，见 12-08 定案；重试次数见设置页「最大重试次数」）。
+        // 若段预算只够「一笔一次」，链还没走完段就断了 —— 真机 12-09 段62
+        // 全份日志里 `standby triggered` **0 次**，兜底一次都没轮到，设置页那些项是摆设。
+        // 所以每轮的预算按「整条链的最坏次数」算：
+        //   chainPerRound = 1 + maxRetryTimes + 1（兜底）
+        // 再乘轮数；仍封顶 60s（U阅 65s 保险丝之外，两者必须同步，见常量注释）。
+        // 代价：单笔段（pens=1）的预算会从 20s 抬到 min(60s, 20s×chain)，
+        // 也就是「一段失败最多让用户等 60s」——这正是设置页请求超时文案
+        // 「同段所有笔与重试、兜底合计封顶 60 秒」承诺的口径，现在才真正兑现。
+        val chainPerRound = 1 + context.cfg.maxRetryTimes().coerceAtLeast(0) + 1
+        val byChain = context.cfg.requestTimeout() * rounds * chainPerRound
+        return maxOf(byFormula, byRounds, byChain).coerceAtMost(SEGMENT_BUDGET_CEIL_MS)
     }
 
     /**
@@ -1001,15 +1048,43 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 段 deadline 只作**总闸**，只有累计超时才把后面的笔砍成占位音频。
      */
     private fun penBudgetMs(penTextLength: Int, segmentDeadlineMs: Long): Long {
-        val byFormula = attemptBudgetMs(penTextLength)
+        // ===== 12-10（用户令「改 UTTS 让它真正会重试」）=====
+        // 本笔预算必须容得下**整条重试链**：原音色 1 次 + 重试 maxRetryTimes 次 + 兜底 1 次。
+        // 否则「最大重试次数 / 备用配置使用条件」这些设置永远是摆设：
+        // 单次尝试 20s 就把笔预算吃光，retry() 还没轮到就被外层判死。
+        // 链内每次尝试仍各受 attemptBudgetMs（设置页「请求超时」）约束，不吃亏；
+        // 这里只是把**笔的总时限**从「一次」放宽到「一条链」，总体仍被段上限 60s 兜住。
+        val chainAttempts = 1 + context.cfg.maxRetryTimes().coerceAtLeast(0) + 1
+        val byFormula = attemptBudgetMs(penTextLength) * chainAttempts
         if (segmentDeadlineMs <= 0) return byFormula
         val left = segmentDeadlineMs - SystemClock.elapsedRealtime()
+        // ⚠️ 12-10 自查（乘链之后才出现的风险）：放宽到整条链后，段内**第一笔**理论上
+        // 能一直重试到把整段 60s 吃光，后面几笔就没预算了（改前每笔封顶 20s，
+        // 所以从没出现过这种饿死）。段内所有笔是并发的（concurrency 路）或串行的，
+        // 无论哪种，单笔都不该独占整段：给它留出「后面的笔至少各有一份单次尝试预算」。
+        // 只对**多笔段**生效；单笔段（pens=1）不预留，否则白白砍掉自己能用的时间。
         // ⚠️ 12-09 复核 r4：这里原来留 1 秒下限，等于「跨过段 deadline 的那一笔」仍能再跑 1s，
         // 把段上限顶到 60s+笔数×1s（4 笔就到 64s，逼近 U阅 65s）。
         // 但直接删掉下限又会把「缓存命中/极快引擎 <1s 能交」的段尾笔硬砍成静音。
         // 取折中：**200ms 救援窗**——足够缓存命中和极快引擎交音频，超时段尾最多 60.2s。
-        return minOf(byFormula, left.coerceAtLeast(200L))
+        val capped = minOf(byFormula, left.coerceAtLeast(200L))
+        // 多笔段：给其余笔留出各自的单次尝试预算（不预留则单笔能吃光整段）
+        val reserved = reserveForOtherPensMs ?: 0L
+        return if (reserved > 0 && left > reserved)
+            capped.coerceAtMost(left - reserved).coerceAtLeast(200L)
+        else capped
     }
+
+    /**
+     * 12-10：为「段内其余笔」预留的毫秒数（0/未设 = 不预留）。
+     *
+     * 只在 [produceSegments] 处理**多笔段**时设一次，值为
+     * `(笔数 - 1) × 单次尝试预算`——保证即便前一笔把整条重试链跑满，
+     * 后面的笔仍各有一次像样的尝试机会，而不是被饿成「0 预算直接跳过」。
+     * 用字段而不是形参：penBudgetMs 在两个调用点（串行/并发）都要用，
+     * 传参要一路穿过 fetcher worker，改面更大；本类本来就是单段单实例串行使用。
+     */
+    private var reserveForOtherPensMs: Long? = null
 
     private var initError: SynthesisError? = null
 
