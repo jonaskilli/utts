@@ -323,8 +323,24 @@ object CachedEngineManager :
             // 让它们在释放时被清掉（见 releaseEngine 的 staleAfterUse）。
             if (hasInFlight(key)) {
                 staleAfterUse.add(key)
+                // ===== 12-10（用户令「先补取证日志，不涉行为」）=====
+                // 真机 01:20:58 「第一次超时」的因果就卡在这行上：
+                //   .930 Engine remove deferred, marked stale (in-flight>0)
+                //   .934 TTS失败原文 [cancelled]
+                //   .935 Engine timeout destroy
+                //   .939 超时：20.1s（预算 59s）
+                // 说明**有代码在请求在飞时主动作废了引擎**，deferred 保护只挡住了立即销毁，
+                // 没挡住「这一笔随后被取消」。但旧日志到这里就断了——它不写**谁**调的
+                // removeEngine，6 个调用方（VoicePickerDialog / RoleListScreen / DefaultTtsRequester
+                // / PluginTtsProvider / TtsEngineContext / AbstractMixSynthesizer）只能靠猜。
+                // 这里补调用方堆栈（截前几帧，够定位即可）。纯日志，不改任何行为。
                 logger.atDebug {
-                    message = "Engine remove deferred, marked stale (in-flight>0): $key"
+                    val stack = Thread.currentThread().stackTrace
+                        .drop(1) // 第 0 帧是 removeEngine 自己，跳过它从调用方看起
+                        .filterNot { it.className.startsWith("java.lang.Thread") }
+                        .take(6)
+                        .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}" }
+                    message = "Engine remove deferred, marked stale (in-flight>0): $key | caller: $stack"
                 }
                 continue
             }

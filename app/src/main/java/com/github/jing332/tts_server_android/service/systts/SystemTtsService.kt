@@ -1711,10 +1711,23 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // elapsed/budget 均为 0 的老事件（旧调用方/无上下文）退回旧写法，行为不变。
                 val timeoutHead =
                     if (e.elapsedMs > 0 && e.budgetMs > 0) {
-                        "超时：" +
+                        // ===== 12-10（用户实问「20.1s 超时了，但预算说是 58 秒」）=====
+                        // 旧写法只印 budgetMs。可「预算」有两个口径，只印一个必被误读：
+                        //   · 本笔上限（单次 deadline，默认 20s）——这次就是被它卡死的；
+                        //   · 整段总闸只剩多少（段预算 60s）——用户截图里那个 59s 是它。
+                        // 真机上「超时：20.1s（预算 59s）」读起来像「说好 59s、20s 就砍了」，
+                        // 其实是两码事。现在两个都印：本笔上限在前（它是判死依据），
+                        // 整段剩余在后（0 表示无段上下文，不印）。
+                        val head = "超时：" +
                             String.format(java.util.Locale.US, "%.1fs", e.elapsedMs / 1000.0) +
-                            "（预算 " +
-                            String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0) + "）"
+                            "（本笔上限 " +
+                            String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0)
+                        if (e.segmentLeftMs > 0) {
+                            head + " / 整段剩 " +
+                                String.format(java.util.Locale.US, "%.0fs", e.segmentLeftMs / 1000.0) + "）"
+                        } else {
+                            head + "）"
+                        }
                     } else {
                         "超时：${SysTtsConfig.requestTimeout / 1000}秒"
                     }

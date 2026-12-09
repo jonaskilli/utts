@@ -4741,9 +4741,9 @@ private fun LogEntryBody(
     suppressBody: Boolean = false,
 ) {
     if (suppressBody) return
-    // 失败条里「正文段」的颜色（= 普通正文色），在 Composable 作用域取好再进 remember
-    val failBodyNormal = MaterialTheme.colorScheme.onSurface
-    val spanned = remember(entry.message, darkTheme, metaColor, voiceColor, roleChipColor, pluginChipColor, isRequestHead, emphasizeError, oldStyleFail, failBodyNormal) {
+    // 12-10：失败条正文段已改回红色（见 oldStyleFail 分支），不再需要「普通正文色」，
+    // 原先的 failBodyNormal 变量随之删除（它曾是 remember 的 key，现已无消费方）。
+    val spanned = remember(entry.message, darkTheme, metaColor, voiceColor, roleChipColor, pluginChipColor, isRequestHead, emphasizeError, oldStyleFail) {
         val base = HtmlCompat.fromHtml(entry.message, HtmlCompat.FROM_HTML_MODE_COMPACT)
             .toAnnotatedString()
             .remapMetaColor(metaColor, voiceColor, roleChipColor, pluginChipColor)
@@ -4828,11 +4828,12 @@ private fun LogEntryBody(
                     // 正文段终点：有两个换行时取 nl2，只有一个换行时取整条末尾
                     //（单 <br> = 源错误+请求全文，全文都该按正文红粗处理）。
                     val bodyEnd = if (nl2 > nl1) nl2 else s.text.length
-                    // ===== 12-09（用户令「只有错误提示才用红字」）=====
-                    // 正文段原先整段染老红（10-11 定案），于是失败卡上的正文红粗、
-                    // 和别的卡的黑粗对不上。现在：**只有错误串红**，正文回 onSurface 粗体
-                    // （与普通卡正文同款），发音人信息仍是哨兵色不红。
-                    addStyle(SpanStyle(color = failBodyNormal, fontWeight = FontWeight.Bold, fontSize = LOG_HEAD_SIZE), nl1 + 1, bodyEnd)
+                    // ===== 12-10（用户令「文字的颜色，一个是黑色，一个是红色，我现在感觉还是红色的好」）=====
+                    // 12-09 曾定过「只有错误提示才用红字」⇒ 正文段回 onSurface 黑色粗体。
+                    // 12-10 用户实看后改为**恢复老版红色**：失败卡上「超时：19.2s」是红的、
+                    // 紧跟的正文却是黑的，同一条失败链两种颜色不统一，读起来分裂。
+                    // 现在正文段与错误串同一抹红（老正宗红），发音人信息段仍不红。
+                    addStyle(SpanStyle(color = failRed, fontWeight = FontWeight.Bold, fontSize = LOG_HEAD_SIZE), nl1 + 1, bodyEnd)
                     // 错误串段（0..nl1）显式钉成「旧正宗红」：级别色在动态取色下会偏紫红，
                     // 10-10 用户令「错误的红色要用以前正宗的红色」。正文段不染红，靠这条区分。
                     addStyle(SpanStyle(color = failRed), 0, nl1)

@@ -261,6 +261,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     request,
                     elapsedMs = SystemClock.elapsedRealtime() - fetchStartMs,
                     budgetMs = fetchBudgetMs,
+                    // 12-10：整段总闸还剩多少（与上面「本笔上限」是两个口径，见 ErrorEvent 注释）
+                    segmentLeftMs =
+                        if (segmentDeadlineMs > 0)
+                            (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                        else 0,
                 ),
                 request,
             )
@@ -568,6 +573,23 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             if (segmentDeadlineMs > 0 && leftBySegment <= 0) 200L else DECODE_FLOOR_MS
         val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(tailWindowMs)
         val decodeStartMs = SystemClock.elapsedRealtime()
+        // ===== 12-10（用户实报第二起「假超时」：成功与超时相差 5ms，还白烧一次重试）=====
+        // 真机指纹（01:38:57，段 81/94，12 字）：
+        //   57.632 请求音频 → 57.650 获取成功 89.1 KB · 0.9s
+        //   → 57.655 ERROR 超时：19.2s（预算 19s） ← 音频已经到手了
+        //   → 57.657 开始第 1 次重试 → 57.658 又「获取成功」（1ms，纯属白烧）
+        // 与 12-09 修过的第一起成因不同：那次是 leftByFormula 把取流耗时**扣了两遍**，
+        // 走的是「取流」那条 withTimeout；这次音频已经完整解出、`processStream` 也已返回，
+        // 却在返回之后才收到 TimeoutCancellationException —— 说明这个超时不是本段
+        // 的计时器自然到期（12 字 / 19s 预算，实测 0.9s 就完事了），而是**迟到的取消信号**
+        // 在成功之后才被投递给协程（协程已被取消时才走到 catch）。
+        //
+        // 修法：成功过就不再认这笔超时。加 succeeded 守卫：
+        //   · 正常返回 ⇒ succeeded=true，后面任何迟到的 TimeoutCancellationException 一律丢弃，
+        //     既不刷「超时」红行，也不进 retry()（否则同一句被重合成一次，且又刷新一条 SUCCESS）；
+        //   · 真正超时（processStream 还没返回）⇒ succeeded 仍是 false，行为与原来完全一致。
+        // 丢弃迟到取消时仍要关流：那块音频已经交给 sink，底层流不关会漏 fd。
+        var succeeded = false
         val processResult = try {
             withTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
@@ -576,9 +598,24 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     targetSampleRate = maxSampleRate,
                     callback = { pcm -> sink.trySendBlocking(ChannelPayload.Bytes(pcm.toByteArray())) },
                     requestCostMs = requestCostMs,
-                )
+                ).also {
+                    // ⚠️ 必须在 processStream **返回的瞬间**置位，不能放在 withTimeout 块外：
+                    // 迟到的取消正是「块内活儿干完了、还没退出块」这一瞬投递的，
+                    // withTimeout 会在退出块时检查并抛 TimeoutCancellationException。
+                    // 放到块外赋值，catch 里读到的永远是 false，守卫等于没写。
+                    succeeded = true
+                }
             }
         } catch (e: TimeoutCancellationException) {
+            if (succeeded) {
+                // 音频已经交完，这条取消是迟到的：只清流，不记超时、不重试。
+                runCatching { stream.close() }
+                logger.warn {
+                    "丢弃迟到的超时信号（本笔已成功，${SystemClock.elapsedRealtime() - decodeStartMs}ms）: " +
+                        request.text.take(30)
+                }
+                return
+            }
             runCatching { stream.close() }
             event(
                 ErrorEvent.RequestTimeout(
@@ -589,11 +626,27 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 段 deadline 将尽时会印出「用时 15.1s（预算 20s）」而实际只给了 1s。
                     elapsedMs = SystemClock.elapsedRealtime() - decodeStartMs,
                     budgetMs = attemptLeftMs,
+                    // 12-10：整段总闸还剩多少（与上面「本笔上限」是两个口径，见 ErrorEvent 注释）
+                    segmentLeftMs =
+                        if (segmentDeadlineMs > 0)
+                            (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                        else 0,
                 ),
                 request,
             )
             return retry()
         } catch (e: CancellationException) {
+            // 12-10：同上——音频已经完整交出去了，这条取消是迟到的（不是真要中止本笔）。
+            // 若原样抛出，上层会把一笔**已经成功**的合成当作取消/失败，白白丢掉这段音频，
+            // 与「同步抛出超时事件」是同一种误伤。成功过就吞掉，只清流。
+            if (succeeded) {
+                runCatching { stream.close() }
+                logger.warn {
+                    "丢弃迟到的取消信号（本笔已成功，${SystemClock.elapsedRealtime() - decodeStartMs}ms）: " +
+                        request.text.take(30)
+                }
+                return
+            }
             throw e
         }
 

@@ -37,6 +37,15 @@ sealed class ErrorEvent(open val cause: Throwable? = null) : Event {
          *  ⚠️ 别填公式预算：段 deadline 将尽时公式预算远大于实际生效值，
          *  日志会印出「预算 20s」而实际只给 3s，对不上。 */
         val budgetMs: Long = 0,
+        /** ===== 12-10（用户实问「20.1 秒超时了，但预算说是 58 秒，这是怎么回事」）=====
+         *  超时那一刻**整段预算还剩多少**（毫秒），0 表示调用方没给段上下文。
+         *  它和 [budgetMs] 是两个不同口径，必须分开印，否则日志自相矛盾：
+         *    · [budgetMs]   = 这次尝试自己的上限（单次 deadline，本笔 20s 就到点）；
+         *    · [segmentLeftMs] = 整段总闸还剩多少（段预算 60s，此刻还剩 59s）。
+         *  真机指纹（01:20:58，段 5/111，67 字）：卡片上写着「预算 59s」，
+         *  实际卡死在 20s —— 那 59s 是**整段**剩余，不是这次尝试的预算。
+         *  两个数并排印出来，用户一眼就能分清「单次到点了」还是「整段要没时间了」。 */
+        val segmentLeftMs: Long = 0,
     ) : ErrorEvent()
 
     data class TextProcessor(
