@@ -18,7 +18,6 @@ import com.github.jing332.tts.synthesizer.event.NormalEvent
 import com.github.michaelbull.result.Err
 import com.github.michaelbull.result.Ok
 import com.github.michaelbull.result.Result
-import com.github.michaelbull.result.isOk
 import com.github.michaelbull.result.onFailure
 import com.github.michaelbull.result.onSuccess
 import io.github.oshai.kotlinlogging.KLogger
@@ -611,6 +610,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // **Err 结果也会执行**；若一律置 true，则「失败 Result 恰好撞上 withTimeout
                     // 到点」时会把真失败当成功吞掉（无错误行、不重试，整笔成哑段）。
                     // 只有 Ok 才算真成功，Err 仍走下面的 onFailure → retry()。
+                    // ⚠️ 12-10 CI 红实锤：kotlin-result 2.0.1 里 `Result` 是 **value class**，
+                    // `isOk` 是它的**成员属性**（字节码 `isOk-impl`），**不存在同名顶层扩展**——
+                    // 写 `import ...result.isOk` 会 Unresolved reference 直接编译失败。
+                    // 所以这里只用 `it.isOk`，不要补 import。
                     succeeded = it.isOk
                 }
             }
