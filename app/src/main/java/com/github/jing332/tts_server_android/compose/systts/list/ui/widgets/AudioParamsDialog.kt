@@ -79,8 +79,8 @@ fun AudioParamsDialog(
     var pluginSpeed by remember { mutableStateOf(plugin?.audioParams?.speed ?: 1f) }
     var pluginVolume by remember { mutableStateOf(plugin?.audioParams?.volume ?: 1f) }
     var pluginPitch by remember { mutableStateOf(plugin?.audioParams?.pitch ?: 1f) }
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.audioParamsSpeed) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.audioParamsVolume) }
+    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale) }
+    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale) }
     var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
 
     // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
@@ -132,8 +132,8 @@ fun AudioParamsDialog(
                 }
                 if (layer == 2) {
                     // 12-09：接现行总调节字段（与 ⋮ 全局音频参数同一份配置）
-                    SysTtsConfig.speedUserScale.value = snap(globalSpeed)
-                    SysTtsConfig.volumeUserScale.value = snap(globalVolume)
+                    SysTtsConfig.speedUserScale = snap(globalSpeed)
+                    SysTtsConfig.volumeUserScale = snap(globalVolume)
                     SysTtsConfig.audioParamsPitch = snap(globalPitch)
                 }
                 SystemTtsService.notifyUpdateConfig()

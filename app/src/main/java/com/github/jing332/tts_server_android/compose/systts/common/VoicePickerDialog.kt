@@ -615,8 +615,8 @@ fun VoicePickerDialog(
                 if (layer == 2) {
                     // 12-09：全局层直接接现行「总调节」字段（⋮ 全局音频参数同一对滑杆），
                     // 不另立 audioParamsSpeed/Volume，避免两处入口只有一处生效。音高仍用 audioParamsPitch。
-                    SysTtsConfig.speedUserScale.value = snapParam(globalSpeed)
-                    SysTtsConfig.volumeUserScale.value = snapParam(globalVolume)
+                    SysTtsConfig.speedUserScale = snapParam(globalSpeed)
+                    SysTtsConfig.volumeUserScale = snapParam(globalVolume)
                     SysTtsConfig.audioParamsPitch = snapParam(globalPitch)
                 }
                 SystemTtsService.notifyUpdateConfig()

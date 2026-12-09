@@ -105,8 +105,8 @@ fun AudioParamsDimRows(
     var pluginPitch by remember { mutableStateOf(plugin?.audioParams?.pitch ?: 1f) }
     // 12-09：全局层不再另立一套字段，直接接到现行「总调节」上（⋮ 全局音频参数里的同一对滑杆），
     // 避免"两处都能调全局语速/音量、却只有一处生效"的分裂。音高暂时只由这里管（audioParamsPitch）。
-    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale.value) }
-    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale.value) }
+    var globalSpeed by remember { mutableStateOf(SysTtsConfig.speedUserScale) }
+    var globalVolume by remember { mutableStateOf(SysTtsConfig.volumeUserScale) }
     var globalPitch by remember { mutableStateOf(SysTtsConfig.audioParamsPitch) }
 
     // 按层脏标记（0919 按作用域版）：该层任一滑杆改动置 true，应用成功清除
@@ -159,8 +159,8 @@ fun AudioParamsDimRows(
                 }
                 if (layer == 2) {
                     // 同上：接入现行总调节字段，两处入口写同一份配置
-                    SysTtsConfig.speedUserScale.value = snap(globalSpeed)
-                    SysTtsConfig.volumeUserScale.value = snap(globalVolume)
+                    SysTtsConfig.speedUserScale = snap(globalSpeed)
+                    SysTtsConfig.volumeUserScale = snap(globalVolume)
                     SysTtsConfig.audioParamsPitch = snap(globalPitch)
                 }
                 SystemTtsService.notifyUpdateConfig()

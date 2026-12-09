@@ -65,6 +65,8 @@ object LegacyAudioParamsCleaner {
         var touchedConfigs = 0
         var touchedPlugins = 0
         var touchedGlobal = false
+        // 任一步失败 = 本次不算清理完成，别打「已完成」标记（复核 r2 ④）
+        var anyFailure = false
         runCatching {
             // ── 1. 配置列表：audioParams + **source 自带的三项** 一起归默认 ──
             //
@@ -92,7 +94,10 @@ object LegacyAudioParamsCleaner {
                     dbm.systemTtsV2.update(*dirty.toTypedArray())
                     touchedConfigs = dirty.size
                 }
-            }.onFailure { logger.warn(it) { "clean config audioParams/source failed" } }
+            }.onFailure {
+                anyFailure = true
+                logger.warn(it) { "clean config audioParams/source failed" }
+            }
 
             // ── 2. 插件表：只改 audioParams 这一列 ──
             //
@@ -104,7 +109,10 @@ object LegacyAudioParamsCleaner {
             runCatching {
                 dbm.pluginDao.clearAllAudioParams()
                 touchedPlugins = -1   // -1 = 走的是整表单列更新，无逐条计数
-            }.onFailure { logger.warn(it) { "clean plugin audioParams failed" } }
+            }.onFailure {
+                anyFailure = true
+                logger.warn(it) { "clean plugin audioParams failed" }
+            }
 
             // ── 3. 全局：SharedPreferences 三项归 1.0 ──
             runCatching {
@@ -117,10 +125,15 @@ object LegacyAudioParamsCleaner {
                     SysTtsConfig.audioParamsPitch = 1f
                     touchedGlobal = true
                 }
-            }.onFailure { logger.warn(it) { "clean global audioParams failed" } }
+            }.onFailure {
+                anyFailure = true
+                logger.warn(it) { "clean global audioParams failed" }
+            }
 
-            // 无论是否有脏数据都打标记：避免每次启动都全表扫一遍
-            pref.edit().putBoolean(MARKER_KEY, true).apply()
+            // 无脏数据也打标记：避免每次启动都全表扫一遍。
+            // 但**任一步失败就不打**——旧写法失败也置 true ⇒ 脏值永远留在库里（复核 r2 ④）。
+            if (!anyFailure) pref.edit().putBoolean(MARKER_KEY, true).apply()
+            else logger.warn { "audioParams clean 有步骤失败，本次不写完成标记，下次启动重试" }
             logger.info {
                 "legacy audio params cleaned: configs=$touchedConfigs " +
                         "plugins=${if (touchedPlugins == -1) "all-columns" else touchedPlugins} " +

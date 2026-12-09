@@ -25,6 +25,20 @@ object SysTtsConfig {
             SystemTtsConfig.inAppPlayPitch.value = value
         }
 
+    /** 全局语速总调节（拉平之后乘这一个）。12-09 三层恢复后，弹窗的「全局层」直接读写这对字段。 */
+    var speedUserScale: Float
+        get() = SystemTtsConfig.speedUserScale.value
+        set(value) {
+            SystemTtsConfig.speedUserScale.value = value
+        }
+
+    /** 全局音量总调节（响度之后乘这一个）。与 speedUserScale 对称。 */
+    var volumeUserScale: Float
+        get() = SystemTtsConfig.volumeUserScale.value
+        set(value) {
+            SystemTtsConfig.volumeUserScale.value = value
+        }
+
     var audioParamsSpeed: Float
         get() = SystemTtsConfig.audioParamsSpeed.value
         set(value) {
