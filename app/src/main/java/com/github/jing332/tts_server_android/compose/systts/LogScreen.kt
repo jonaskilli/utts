@@ -3325,25 +3325,36 @@ internal fun LogScreen(
                                 // 丸与文字垂直同轴另由丸内衬对齐（labelSmall 自身高度小）
                                 // 11-14 用户令（①「34/306 放那里无法区分也不好看」）：
                                 // 段号**靠右单独站**，不再贴在耗时体积后面。
-                                // ⚠️ 12-09 起版式已变（下面 Column 那段）：段号不再是 Row 的
-                                // 最右兄弟，而是整块下移到第二行。11-14 这里原来写的是「Row 把这一行
-                                // 切成左侧内容槽 + 右侧段号、FlowRow 用 weight(1f)」，那套 Row+weight
-                                // 已随下移一起撤掉，别按它读代码。
-                                // 仍然成立的一条：段号不参与 FlowRow 折行 ⇒ 永远不会被拆成
-                                // 「21/10」+「4」两截。
-                                // 12-09（用户令）：外层 Row 改为 Column ＝ 第一行 + 第二行。
-                                //   第一行：波形 时间 丸 尾串 —— 与之前完全一样，位置和顺序都不动
-                                //   第二行：喇叭 + 段号，整行右对齐
-                                Column {
-                                FlowRow(
-                                    verticalArrangement = Arrangement.Center,
-                                    modifier = Modifier.fillMaxWidth()
+                                // ===== 12-09 晚（用户实拍「喇叭＋段号独占一行，每张卡白长一行」）=====
+                                // 09:10 那版把它俩整块下移，初衷是防「一行放不下」。定稿改回**一行**——
+                                // 实测放得下（390dp 屏，卡内扣掉边距后内容宽约 337dp）：
+                                //   「16:44:42 + 成功丸 + 2.5s, 211.9 KB」≈ 210dp
+                                //   ＋「▶ 68/87」≈ 59dp（含 8dp 间隙）⇒ 合计 ≈ 269dp，余 68dp；
+                                //   再加上行首可能出现的波形 23dp、多选勾选框 20dp、
+                                //   「兜底＋失败×N＋成功」三枚丸时多出约 100dp，
+                                //   最挤的一张也 ≈ 325/337 —— 仍不折行，只是尾串会被切短。
+                                // 当初真正的病是**尾串自己折断**（第一行挤成「707.9 / KB」），
+                                // 那一处已由尾串 maxLines=1 + 末尾省略号修掉，与段号摆哪儿无关。
+                                //
+                                // 现在的版式（Row 把这一行切成「左侧内容槽 + 右侧段号」，
+                                // 结构同 11-14）：
+                                //   左槽「波形 时间 丸 尾串」= Row(weight 1f)：
+                                //     · 放得下 ⇒ 全在一行（常态）；
+                                //     · 放不下 ⇒ 尾串**末尾切字**（画满这一行 + 「…」），
+                                //       段号原地不动；不折行：折行会把「707.9 KB」这种
+                                //       数字串在中间劈开，正是 12-09 那条实报的坏样子；
+                                //   右侧固定槽「▶ 段号」＝ Row 的最右兄弟，不参与折行 ⇒
+                                //     永远不会被拆成「21/10」+「4」两截；窄到连它也放不下时，
+                                //     整块下移到第二行靠右（与 09:10 同款兜底，但只在极窄才发生）。
+                                Row(verticalAlignment = Alignment.Top) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     // 行内元素套 Row(CenterVertically)（10-11 用户令「药丸内的文字
-                                    // 和时间不在一个水平线上」）：FlowRow 的 verticalArrangement
-                                    // 只管**行与行**的纵向排布，行内元素是顶对齐的——丸（labelSmall
-                                    // +2dp 内衬）比时间文字高，顶对齐后中心错位。套一层 Row 纵向居中即齐。
-                                    // 「回原位」键留在 FlowRow 里用 weight 顶右（Row 内 weight 只管行内）。
+                                    // 和时间不在一个水平线上」）：外层的行内元素若顶对齐，丸
+                                    //（labelSmall +2dp 内衬）比时间文字高，中心会错位。
+                                    // 「回原位」键与尾串都用 weight 顶右（Row 内 weight 只管行内）。
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (selectionMode) {
                                             Icon(
@@ -3501,12 +3512,18 @@ internal fun LogScreen(
                                                         Color(if (darkTheme) 0xFFD9A93F else 0xFF8A5B00)
                                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                                 },
-                                                modifier = Modifier.padding(start = 8.dp),
+                                                modifier = Modifier
+                                                    // ===== 12-09 晚定稿：真·末尾省略 =====
+                                                    // weight(1f, fill=false) = 拿到「丸之后剩下的宽度」：
+                                                    // 放得下按自然宽度画（常态，实测余 60dp 以上）；
+                                                    // 放不下就在**末尾切字**加「…」（只切掉放不下的那几个字），
+                                                    // 不是整枚丢掉，也不会把「707.9 KB」劈成两行。
+                                                    // ⚠️ 必须给 weight：FlowRow 里 item 的测量宽度是整行宽，
+                                                    // 放不下只会整枚折到下一行、根本不触发省略号。
+                                                    .weight(1f, fill = false)
+                                                    .padding(start = 8.dp),
                                                 // ===== 12-09（用户截图：第一行挤成两行「707.9 / KB」）=====
-                                                // 尾串以前允许换行，屏窄时它会在**自己身上**折断，
-                                                // 把「707.9 KB」劈成两行，第一行看着像坏了。
-                                                // 现在：尾串**永不换行**，放不下就整枚省略（省略号）。
-                                                // 右侧「播放 + 段号」是固定槽，不受影响（用户明确要求钉右）。
+                                                // 尾串永远单行、不换行；放不下走末尾省略号。
                                                 maxLines = 1,
                                                 softWrap = false,
                                                 overflow = TextOverflow.Ellipsis,
@@ -3589,7 +3606,9 @@ internal fun LogScreen(
                                     // 「回原位」定位键（筛选/搜索态）：弹簧顶到最右，动作留右手位。
                                     // 10-11 换显示：淡紫底胶囊（与裸行同口径）
                                     if (showLocateKey) {
-                                        Spacer(Modifier.weight(1f))
+                                        // 尾串自己也吃 weight；搜索态里让它让位给定位键，
+                                        // 只在没有尾串时才需要弹簧把键顶到最右。
+                                        if (tailText == null) Spacer(Modifier.weight(1f))
                                         Text(
                                             text = "回原位",
                                             style = MaterialTheme.typography.labelMedium,
@@ -3617,12 +3636,14 @@ internal fun LogScreen(
                                 // 段号自然宽度右对齐）。用户拍板口径见下方「右侧操作角」块。
                                 val segText = segLabelOf(head)
                                 if (segText.isNotEmpty()) {
-                                    // 12-09（用户令）：喇叭＋段号整体下移一行，仍靠右；尾串位置一律不动。
-                                    // 下移它俩而不是尾串：尾串只有成功后才出现，让它换行卡高会在
-                                    // 结果落地那一刻变化；段号从请求行就有，卡高从头到尾恒定。
+                                    // 12-09 晚定稿：喇叭＋段号回到**行内最右**（不再自占一行）。
+                                    // 这一列是 Row 的最右兄弟、宽度只等于内容，所以：
+                                    //   · 常态：与时间/丸/尾串同一水平线，卡高省掉整整一行；
+                                    //   · 让位顺序：空间不够时**先切尾串**（它吃 weight），
+                                    //     时间/丸/本槽不动 ⇒ 数字永远整块、永不被拆开。
+                                    // 段号自然宽度右对齐贴内容右缘，喇叭紧贴其左 10dp（11-21 拍板口径）。
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End,
+                                        modifier = Modifier.padding(start = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                     // 11-19 用户令「右上方的字号统一，都改为那个粗粗的样式」：
@@ -3712,7 +3733,7 @@ internal fun LogScreen(
                                     )
                                     }
                                 }
-                                }   // ← 关闭「第一行 + 第二行」的 Column
+                                }   // ← 关闭「左侧链 + 右侧段号」的 Row（12-09 晚回到一行）
                                 // ⚠️ 12-09 改：10-11 那套「把源错误条目当渲染主体、正文由它捎带」
                                 // 已停止使用（多次失败时正文会夹在两条错误之间）。现在错误条
                                 // 只贡献**错误串那一行**，正文与发音人一律走下面的请求主行。
@@ -4447,15 +4468,29 @@ internal fun cardCopyText(g: LogGroups, item: LogGroups.Item.Group): String {
         // 在途过程丸：请求中 / 重试，与卡头互斥规则相同
         if (item.pending) add(if (item.retryCount > 0) "重试" else "请求中")
     }.joinToString(" ").ifBlank { head.getLevelChar() }
-    // ===== 12-09：正文带上卡里显示的全部失败原因 =====
-    // 卡上逐条列「第 1 次 / 第 2 次 …」，复制若只取主体，复制出去就只剩一条。
-    // 12-09 复核修：编号按**条目下标先后**（与渲染层同一套），不再假设主体是第 1 次；
-    // 主体只决定它出现在正文位，不决定它叫第几次。
+    // ===== 12-09 晚修（用户实报「以前的卡片能复制全部信息，现在只显示一点」）=====
+    // 症状实拍：一张成功卡复制出去只剩
+    //   16:40:45 | 成功 1.0s，119.6 KB |
+    // 末尾一个孤零零的「|」——即**正文段整个是空的**。
+    //
+    // 根因：12-09 那轮为「多次失败要逐条列」把正文改成了只拼 `failIdxList`，
+    // 但成功卡的 failIdxList **恒为空**（它只收 absorbError + 成员区 ERROR），
+    // 于是成功卡 body="" ⇒ 正文与发音人行一起消失。失败卡因为清单非空才碰巧正常。
+    //
+    // 现在：**始终先拼卡头正文**（= 卡上那条「请求音频：…⏎发音人…」），
+    // 再把卡里列出的失败原因按「第 N 次」接在后面（失败卡才有多条）。
+    // 顺序与卡面一致：错误在上、正文在下——但文本里正文先行更好读（先知道说的是哪句、
+    // 再看它失败了几次），故这里正文在前。编号口径仍按条目下标先后。
     val body = buildString {
-        val ordered = failIdxList.mapNotNull { g.entries.getOrNull(it) }
+        val ordered = failIdxList
+            .filter { it != item.head }              // 卡头若正好也在失败清单里，只打印一次
+            .mapNotNull { g.entries.getOrNull(it) }
+        // ① 卡头正文（成功卡只有这一条，就是用户说的"全部信息"）
+        append(head.message.toPlainText())
+        // ② 失败原因逐条（0 条⇒不追加；1 条不编号；2 条起「第 N 次」）
         val numbered = ordered.size >= 2
         ordered.forEachIndexed { k, e ->
-            if (k > 0) append("\n")
+            append("\n")
             if (numbered) append("第 ${k + 1} 次 ")
             append(e.message.toPlainText())
         }
