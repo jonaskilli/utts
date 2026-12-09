@@ -313,7 +313,11 @@ internal class DefaultResultProcessor(
             // 三层手调一律乘在拉平之后，装配公式收拢到 SpeakerRateComposer（与试听同源）。
             val outputVolume = SpeakerOutputVolumeManager.currentVolume()
             val effectiveSpeed = SpeakerRateComposer.speed(config, speedInfo.speed)
-            val effectiveVolume = SpeakerRateComposer.volume(config, outputVolume)
+            // ⚠️ 全局总音量**不**进这里：它由下方 outputVolumeAudioProcessor 单独施加一次。
+            // 12-09 恢复三层时曾写成 volume(config, outputVolume)，于是 Sonic 乘一次、
+            // OutputVolume 又乘一次 ⇒ 全局滑杆 0.5 实际变 0.25（复核 r2 揪出，撤回）。
+            // 这里只取「插件层 × 配置项层」，与 12-06 之前 effectiveVolume=1f 的分工一致。
+            val effectiveVolume = SpeakerRateComposer.volume(config, 1f)
             val effectivePitch = SpeakerRateComposer.pitch(config)
             // 诊断行：最终倍率 + 各层来源，出问题一眼看出是哪一层在动。
             logger.debug {
