@@ -45,6 +45,7 @@ import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.localPlaybackParamsFor
+import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.resolveTtsPlayback
@@ -215,22 +216,27 @@ fun AuditionDialog(
                     // （setPcmGain → LoudnessAudioProcessor/OutputVolumeAudioProcessor，与朗读链
                     // 同一套类），音量放大做在采样本身上，从而与真朗读真正同源。
                     // ExoPlayer 的 volume 仍传 localParams.volume（≤1 的局部值，现恒为 1.0）。
-                    val localParams = localPlaybackParamsFor(config)
                     val loudnessGain = SpeakerLoudnessManager.infoFor(config).gain
                     val speedInfo = SpeakerSpeedManager.speedFor(config)
-                    val outputVolume = SpeakerOutputVolumeManager.currentVolume()
-                    audioPlayer.setPcmGain(loudnessGain, outputVolume)
-                    val localVolume = localParams.volume.coerceIn(0f, 1f)
-                    val localSpeed = localParams.speed * speedInfo.speed
+                    // 12-09：三层手调乘在拉平之后，且与朗读同一份装配公式（SpeakerRateComposer）——
+                    // 试听一向要求与朗读严格同源，三层恢复后这里必须跟着走，否则「试听正常、朗读不是」。
+                    val outVolume = SpeakerRateComposer.volume(
+                        config, SpeakerOutputVolumeManager.currentVolume()
+                    )
+                    audioPlayer.setPcmGain(loudnessGain, outVolume)
+                    val localSpeed = SpeakerRateComposer.speed(config, speedInfo.speed)
+                    val localPitch = SpeakerRateComposer.pitch(config)
+                    // 音量已全部由 setPcmGain 施加；ExoPlayer 的 volume 只保留 1.0（该参数只能衰减）
+                    val localVolume = 1f
 
                     if (config.shouldDecode() && !declaredPcm)
-                        audioPlayer.play(audio, localSpeed, localVolume, localParams.pitch)
+                        audioPlayer.play(audio, localSpeed, localVolume, localPitch)
                     else
                         // 裸 PCM(声明或配置):AudioPlayer 会按采样率包 WAV 头/直通 AudioTrack
                         audioPlayer.play(
                             audio,
                             if (declaredPcm) bridgePcmFormat!!.sampleRate else config.audioFormat.sampleRate,
-                            localSpeed, localVolume, localParams.pitch
+                            localSpeed, localVolume, localPitch
                         )
                 }
                 withContext(Dispatchers.Main) {

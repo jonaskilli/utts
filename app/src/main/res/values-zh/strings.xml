@@ -933,4 +933,7 @@
     <string name="invalid_toast_cleared">已清理 %1$d 项失效配置项</string>
     <string name="batch_cfg_target_plugin">插件「%1$s」</string>
     <string name="batch_cfg_target_group">分组「%1$s」</string>
+    <string name="audio_params_tag_config_item">配置项</string>
+    <string name="batch_cfg_layer_config">配置项</string>
+    <string name="batch_cfg_tab_audio_params">音频参数</string>
 </resources>

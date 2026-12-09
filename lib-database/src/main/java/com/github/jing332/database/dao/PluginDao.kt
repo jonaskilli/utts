@@ -96,6 +96,17 @@ interface PluginDao {
     @Query("UPDATE plugin SET audioParams = '{}'")
     fun clearAllAudioParams()
 
+    /**
+     * 只改一只插件的 audioParams 一列（12-09 三层参数恢复时新增）。
+     *
+     * ⚠️ 绝不能用 `update(plugin.copy(...))`：`@Update` 是整行 UPDATE，
+     * 而界面手里那份 Plugin 常常是**元数据副本**（`getAllMeta()` 里 `code` 是 `'' AS code`），
+     * 整行写回会把插件 JS 源码覆盖成空串——11-15 已实锤（点朗读无声、满屏 Object PluginJS not found）。
+     * 这条单列 UPDATE 从 SQL 层杜绝碰 code。参数 `AudioParams` 由既有 TypeConverter 序列化。
+     */
+    @Query("UPDATE plugin SET audioParams = :params WHERE pluginId = :pluginId")
+    fun updateAudioParams(pluginId: String, params: com.github.jing332.database.entities.systts.AudioParams)
+
     @Query("SELECT * FROM plugin WHERE pluginId = :pluginId ")
     fun getByPluginId(pluginId: String): Plugin?
 

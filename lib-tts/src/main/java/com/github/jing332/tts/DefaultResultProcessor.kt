@@ -135,15 +135,6 @@ internal class DefaultResultProcessor(
 
     private val sonicAudioProcessor by lazy { com.github.jing332.common.audio.exo.SonicAudioProcessor() }
     private val skipAudioProcessor by lazy { silenceSkippingAudioProcessor() }
-    /**
-     * 最终倍率夹幅（12-09）：三层手调解封后，语速/音量/音高各层相乘可能叠加到极端值，
-     * 超出这个范围 Sonic 会明显失真、音量会削波。夹幅只防手滑，不参与默认值计算。
-     */
-    private companion object {
-        const val MIN_FINAL_RATE = 0.5f
-        const val MAX_FINAL_RATE = 2.0f
-    }
-
     private val loudnessAudioProcessor by lazy { LoudnessAudioProcessor() }
 
     /**
@@ -319,22 +310,18 @@ internal class DefaultResultProcessor(
             // 旧模型的问题（"乘同一个数不改变差异"）在这里不成立：拉平先做，微调只管个体。
             // 旧值已在启动时由 LegacyAudioParamsCleaner V2 清零（含 source 里的三项），
             // 所以这里读到的默认都是 1.0，用户不动就完全等于改动前。
-            val pluginSource = config.source as? PluginTtsSource
-            val pluginSpeed = pluginSource?.speed ?: 1f
-            val pluginVolume = pluginSource?.volume ?: 1f
-            val pluginPitch = pluginSource?.pitch ?: 1f
-            val cfgParams = config.audioParams
-            val effectiveSpeed = (speedInfo.speed * pluginSpeed * cfgParams.speed).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
-            val effectiveVolume = (pluginVolume * cfgParams.volume).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
-            val effectivePitch = (pluginPitch * cfgParams.pitch).coerceIn(MIN_FINAL_RATE, MAX_FINAL_RATE)
+            // 三层手调一律乘在拉平之后，装配公式收拢到 SpeakerRateComposer（与试听同源）。
+            val outputVolume = SpeakerOutputVolumeManager.currentVolume()
+            val effectiveSpeed = SpeakerRateComposer.speed(config, speedInfo.speed)
+            val effectiveVolume = SpeakerRateComposer.volume(config, outputVolume)
+            val effectivePitch = SpeakerRateComposer.pitch(config)
             // 诊断行：最终倍率 + 各层来源，出问题一眼看出是哪一层在动。
             logger.debug {
-                "speed apply: speaker=${speedInfo.speakerKey} speed=%.3f (balance=%.3f × plugin=%.2f × cfg=%.2f) learned=%s"
-                    .format(effectiveSpeed, speedInfo.speed, pluginSpeed, cfgParams.speed, speedInfo.learned)
+                "speed apply: speaker=${speedInfo.speakerKey} speed=%.3f (%s) learned=%s"
+                    .format(effectiveSpeed, SpeakerRateComposer.describe(config, speedInfo.speed), speedInfo.learned)
             }
             val needsLoudness = loudnessInfo.gain != 1f
             // 用户总音量（拉平之后）：1.0 = 不处理，避免无谓的处理器开销
-            val outputVolume = SpeakerOutputVolumeManager.currentVolume()
             val needsOutputVolume = outputVolume != 1f
 
             // 真实输入采样率：优先用解码器从音频头探测的值（mp3/wav 等自描述格式）。

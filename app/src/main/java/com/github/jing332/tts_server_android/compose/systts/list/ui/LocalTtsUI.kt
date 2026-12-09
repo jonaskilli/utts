@@ -50,9 +50,12 @@ import com.github.jing332.tts_server_android.constant.SpeechTarget
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AuditionTextField
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.isLocalSoundTagName
 import com.github.jing332.tts_server_android.conf.AppConfig
+import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDimRows
+import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.AudioParamsDraft
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.BasicInfoEditScreen
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.SaveActionHandler
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.SectionCard
+import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.withAudioParams
 import com.github.jing332.tts_server_android.ui.view.AppDialogs.displayErrorDialog
 
 class LocalTtsUI() : IConfigUI() {
@@ -239,14 +242,17 @@ class LocalTtsUI() : IConfigUI() {
 
         var showAuditionDialog by remember { mutableStateOf(false) }
         var auditionSystts by remember { mutableStateOf<SystemTtsV2?>(null) }
-        // 12-06（用户令「全部都要删」）：三层音频参数滑杆下线，草稿快照随之删除
-        //（唯一来源是 AudioParamsDimRows 上报，现已无来源）。试听恒走库值。
+        // 音频参数草稿快照（AudioParamsDimRows 上报）：🎧 试听带未应用草稿（用户 09-17）。
+        // 本地TTS 无插件层，草稿 plugin 恒为 null，override 自动走库值兜底
+        var audioDraft by remember { mutableStateOf<AudioParamsDraft?>(null) }
         // 本地音效配置（tagName=本地音效N）用专用试听文本，与全局文本互不影响（用户 09-13）
         val isLocalSound = isLocalSoundTagName((systts.config as TtsConfigurationDTO).speechRule.tagName)
         if (showAuditionDialog && auditionSystts != null) {
+            val d = audioDraft
             AuditionDialog(
-                systts = auditionSystts!!,
+                systts = if (d != null) auditionSystts!!.withAudioParams(d.config) else auditionSystts!!,
                 text = if (isLocalSound) AppConfig.localSoundSampleText.value else AppConfig.testSampleText.value,
+                globalParamsOverride = d?.global,
             ) {
                 showAuditionDialog = false
             }
@@ -289,11 +295,16 @@ class LocalTtsUI() : IConfigUI() {
                         },
                         isLocalSound = isLocalSound,
                     )
-                    //
-                    // 12-06（用户令「全部都要删」）：三层音频参数滑杆区撤除。
-                    // 值已无消费方（真实语速/音量由统一层按发音人补偿，音高恒 1.0），
-                    // 见 DefaultResultProcessor「不再读 config.audioParams」处说明。
-                    //
+                    AudioParamsDimRows(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // 同步让 12dp，与试听文本行/其它字段一条边（用户 09-10 晚）
+                            .padding(horizontal = 12.dp)
+                            .padding(top = 4.dp),
+                        systemTts = systts,
+                        onSysttsChange = onSysttsChange,
+                        onDraftChange = { audioDraft = it },
+                    )
                 }
 
             SectionCard(

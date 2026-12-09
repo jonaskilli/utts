@@ -144,6 +144,10 @@ class App : Application() {
         SpeakerOutputVolumeManager.init(
             volumeProvider = { SystemTtsConfig.volumeUserScale.value }
         )
+        // 12-09：三层参数的「全局音高」层（语速/音量已有各自的总调节 provider）
+        com.github.jing332.tts.speed.SpeakerGlobalPitchTrim.init(
+            provider = { SystemTtsConfig.audioParamsPitch }
+        )
 
         SingletonImageLoader.setUnsafe(
             ImageLoader
