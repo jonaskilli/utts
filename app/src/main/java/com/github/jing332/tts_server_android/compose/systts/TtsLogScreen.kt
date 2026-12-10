@@ -151,6 +151,25 @@ private val RE_BR_LINE = Regex("(?i)<br\\s*/?>")
 private val RE_HTML_TAG_DOTALL = Regex("(?s)<[^>]*>")
 
 
+// ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
+//
+// 成因（真机 04:59 连点 6 次 + UTTS 侧同段零新请求取证）：U阅 播放中由字幕循环
+// **每 200ms** 写一次 readProgress.json（带心跳字段 `at`），本页 FileObserver 一写就重读，
+// `produceState { value = Snapshot(...) }` 逐次赋值。Snapshot 是 data class，而 `atMs`
+// 每次都不一样 ⇒ 每 200ms 判成「变了」⇒ 整页重组 **5 次/秒**。
+// 这个 state 又直接作为 LogScreen 的参数（playingSnap/progressSnap），那边挂着
+// `remember(builtGroups, renderList, playingSnapshot)` 这类 O(n) 重算 + LazyColumn 重排
+// ⇒ 大列表整屏重绘。点「从这段朗读」时起读还会连续改 segIndex/subIndex/penCount，
+// 等于在 5Hz 基线上再加几拍，肉眼就是「闪好几下」；只改高亮字段时就只闪那一张卡。
+//
+// 判据：`atMs` 只服务 ReadProgressReader 的 15 秒活跃门（这一笔还算不算「在播」），
+// 界面上没有任何地方直接显示它 ⇒ 让它参与「要不要重组」纯属白烧。
+// 忽略它不影响活跃门：U阅 真停写后 `read()` 到第 15 秒会返回 null，那本身就是一次变化。
+private fun sameSnapshotIgnoringHeartbeat(
+    a: com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?,
+    b: com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?,
+): Boolean = a?.copy(atMs = 0L) == b?.copy(atMs = 0L)
+
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
@@ -394,9 +413,12 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         producer = {
             while (true) {
                 // 11-15 晚修（stall.log 实锤）：外部存储的 stat 绝不留在主线程。
-                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.read()
                 }
+                // 12-11：心跳（atMs）不同不算变化，否则 200ms 一写就是一次整页重组
+                //（见 sameSnapshotIgnoringHeartbeat 注释）
+                if (!sameSnapshotIgnoringHeartbeat(next, value)) value = next
                 // 11-16 晚：1s 死等 → 事件驱动。FileObserver 盯 readProgress.json，
                 // U阅 段切换一写就立刻重读（「正在朗读」高亮/跟随不再迟 1~2s）；
                 // 1s 超时兜底，个别机型 FUSE 不派事件时轮询功能不失效。
@@ -419,9 +441,11 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         producer = {
             while (true) {
                 // 同 playingSnap：外部存储 stat 一律走 IO 线程（11-15 晚修）。
-                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.readRaw()
                 }
+                // 12-11：同上，心跳不算变化（进度行的合成前沿字段照常即时刷新）
+                if (!sameSnapshotIgnoringHeartbeat(next, value)) value = next
                 // 同上：事件驱动 + 1s 兜底（合成前沿/进度行也即时刷新）
                 kotlinx.coroutines.withTimeoutOrNull(1000) {
                     com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.changes.first()
