@@ -349,6 +349,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 这样「一段最长 60s」才恒成立，U阅 65s 的保险丝永远在它之外。
         // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
         segmentDeadlineMs: Long = 0,
+        // 12-10 晚：**这一笔在批次里的下标**。并发/多笔路径原本把 paraIndex 原样透传
+        // （即批次段号），于是本批次内每一笔、以及它们的失败/兜底递归都记在同一个段号上
+        // （单笔段时是 0，多笔时是第一笔的号）。真机 12-10 11:26:43 实锤：
+        // U阅 提交的是第 68 段，UTTS 落盘段号却是 0，U阅 侧「分笔定位 表=未命中」。
+        // -1 = 调用方没给（单段路径），保持旧口径不变。
+        ownPenIndex: Int = -1,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
@@ -360,7 +366,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             bookName = params.bookName.ifBlank { bookName },
             chapterTitle = params.chapterTitle.ifBlank { chapterTitle },
             reqId = reqId.ifEmpty { "r" + System.identityHashCode(params).toString(36) + System.nanoTime().toString(36).takeLast(6) },
-            paraIndex = paraIndex,
+            paraIndex = if (ownPenIndex >= 0) ownPenIndex else paraIndex,
             paraTotal = paraTotal,
             eventGate = eventGate,
             segmentKey = segmentKey,
@@ -429,6 +435,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试/备用递归原样透传闸门，否则失败链事件绕过闸门直发
                     eventGate = eventGate, segmentKey = segmentKey,
+                    // 12-10 晚：兜底那笔与原始笔同段号（否则会退回批次段号）
+                    ownPenIndex = ownPenIndex,
                     // 12-09：兜底也吃段预算——它是这个段的一部分，不是另起一段
                     segmentDeadlineMs = segmentDeadlineMs,
                 )
@@ -451,6 +459,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试递归同样透传闸门与段号
                     eventGate = eventGate, segmentKey = segmentKey,
+                    ownPenIndex = ownPenIndex,
                     // 12-09：重试**共享**段预算——否则每次重试都重置计时，
                     // 「一段最长 60s」又变成「每笔每次重试各 50s」，U阅 照样先判死
                     segmentDeadlineMs = segmentDeadlineMs,
@@ -842,6 +851,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                                 paraTotal = segment.paraTotal,
                                 eventGate = eventGate,
                                 segmentKey = index,
+                                // 12-10 晚：**这一笔自己的**段下标。段预算按批次算、单笔段时
+                                // 段下标恒为 0；多笔批次里第一笔不是 0，U阅 的段号/MDC 段号
+                                // 就会错位（真机 11:26:43「段 68」那笔落到了段 0 名下）。
+                                ownPenIndex = index,
                                 segmentDeadlineMs = segmentDeadlineMs,
                             )
                             true
@@ -903,8 +916,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 通知同插件门：本段已消费完，可放行下一个同插件段
                 consumed[index].complete(Unit)
             }
-            fetchers.forEach { it.join() }
-            feeder.join()
+            // ===== 12-10 晚（用户实报「卡住后就停止播放，造成很大困扰」的写实成因）=====
+            // join() 会**重抛** fetcher 里漏出来的异常（超时、插件报错），而它一抛，
+            // 下面按序回填的 `for (box in boxes)` 收尾、以及给每一段发
+            // ChannelPayload.SegmentEnd（U阅 点卡起读的笔位账本）全部跳空；
+            // 异常一路到 executeSynthesis → 该笔 callback.error(-3)。
+            // 真机 12-10 11:26:43 就是这样：一段卡的合成失败，把**整段**的落点记账一起丢了，
+            // U阅 只能回 -3 判失败（"苏星若想了一下原主跟他相处…"段日志里 表=未命中 startMs=-1）。
+            //
+            // 改成 runCatching：异常仍按原样在**所有清理与断言都做完之后**抛出（语义不变，
+            // 该失败还是失败），只是不再让一个失败的 fetcher 吞掉其它段已经正常完成的收尾。
+            var pendingError: Throwable? = null
+            fetchers.forEach { pendingError = runCatching { it.join() }.exceptionOrNull() ?: pendingError }
+            pendingError = runCatching { feeder.join() }.exceptionOrNull() ?: pendingError
+            pendingError?.let { throw it }
         } finally {
             // ⚠️ 顺序：先掐 worker（停止继续产生事件），再 flushAll 兜底。
             // 反过来的话 worker 可能在 flushAll 之后才把事件推进闸门，
