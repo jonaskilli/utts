@@ -484,6 +484,14 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             kotlinx.coroutines.delay(3_000)
         }
     })
+    // 「这张卡的书此刻能不能起读」——渲染侧每行都要问一次，只比对内存快照、不读盘。
+    // 快照为空（文件不存在/旧版 U阅/被杀）⇒ canReadFromSnapshot 返回 false ⇒ 不画 ▶。
+    val uyueCanReadFrom: (String) -> Boolean = remember(uyueAliveSnap) {
+        { book ->
+            com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader
+                .canReadFromSnapshot(uyueAliveSnap, book)
+        }
+    }
 
     // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示整撤
     //（`bottomCacheParts` 与 LogScreen 的四个 bottom* 参数一并删除）。
