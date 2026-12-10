@@ -453,6 +453,38 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             }
         }
     )
+    // ===== 12-11：U阅 存活心跳（决定卡上画不画 ▶）=====
+    // 用户的用法是「U阅 在后台 → 切到 UTTS 点键」，所以整体无条件轮询。
+    // 间隔 3s：U阅 每 10s 写一次、本侧判活 25s；3s 足够让「杀掉 U阅 / 切到别的书」
+    // 在两三秒内反映到键上，又不必为它上 FileObserver（心跳文件永远存在但**没有事件**
+    // 可收——只在删除时才派事件，删了也不是我们关心的信号）。
+    // ⚠️ 读外部存储一律走 IO 线程（同 playingSnap 的 stall.log 教训）；
+    // UyueAliveReader 自带 mtime/size 缓存，绝大多数轮询不落盘。
+    // 只在「能否起读」这个布尔值变化时才赋值，避免每 3s 整页重组。
+    // 心跳快照：produceState 每 3s 在 IO 线程取一次，渲染侧只读这份内存值
+    //（每行每帧读外部存储会卡主线程，见 UyueAliveReader 注释）。
+    var uyueAliveSnap by remember {
+        mutableStateOf<com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader.Alive?>(null)
+    }
+    produceState(initialValue = 0, producer = {
+        val reader = com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader
+        // 12-11：上一轮心跳签名（"1"+书名 / "0"）。只在签名变化时赋值——
+        // 每 3s 无条件赋值会让整页每 3s 重排一次（同 11-15 心跳重组的教训）：
+        // 心跳字段本身每 10s 都会变，直接判「对象不同」等于每轮都重组。
+        var lastSig: String? = null
+        while (true) {
+            val aliveNow = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                reader.read()
+            }
+            val sig = if (aliveNow != null && reader.isFresh(aliveNow)) "1" + aliveNow.book else "0"
+            if (sig != lastSig) {
+                lastSig = sig
+                uyueAliveSnap = aliveNow
+            }
+            kotlinx.coroutines.delay(3_000)
+        }
+    })
+
     // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示整撤
     //（`bottomCacheParts` 与 LogScreen 的四个 bottom* 参数一并删除）。
     // 读数仍在吸顶进度行，不另算一份。
@@ -1111,6 +1143,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             //   阅读页单击 =「播放该段音频」、长按 =「从该段开始连续朗读」；
             //   本页手势与它相反（单击=连续朗读），所以文案必须点名动作，
             //   不能只写「朗读」，否则两边说法打架。
+            // 12-11：只有「U阅 活着且打开的就是这张卡的书」才画 ▶（见 LogScreen 参数注释）。
+            // 判据来自 UyueAliveReader 的存活心跳，渲染侧只读内存快照。
+            uyueCanReadFrom = uyueCanReadFrom,
             onSpeakerAction = { entry ->
                 com.github.jing332.tts_server_android.service.systts.help.ReadCommandFile
                     .writePlayFrom(
@@ -1151,26 +1186,12 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                             }
                             .indexOfFirst { it === entry },
                     ).let { ok ->
-                        // ===== 12-11（用户实报「杀了 U阅 重启 UTTS，键还是播放键」）=====
-                        // 用户的记忆里是「能从这里读才显示播放键，不能就显示小喇叭（试听）」，
-                        // 但这条两形态判据**从来没实现过**（见 LogScreen 参数注释）——UTTS
-                        // 拿不到「U阅 进程活着」这个事实，唯一现成的信号只是 readProgress
-                        // 的 15 秒朗读心跳（playingSnap）。而它只证明「刚才在读」，不能替
-                        // 「空闲但活着」，拿它决定键形态会把「没在读、正想从日志页起读」这
-                        // 个主用途废掉。用户 12-11 定：不做联动（U阅 侧加心跳/ack 太麻烦），
-                        // 改成**点击时给提示**——点下去没人接，就当场说清楚为什么。
-                        context.toast(
-                            when {
-                                !ok -> "操作失败：无法写入朗读命令"
-                                // 15 秒内有朗读心跳 ⇒ U阅 肯定在跑，命令会被接走
-                                playingSnap != null -> "已通知 U阅：从这段开始朗读"
-                                // 没有心跳：可能只是暂停了，也可能根本没在运行 —— 不猜死，
-                                // 把两种可能都说出来，并指向长按（试听）这条一定能出声的路。
-                                else -> "命令已写入，但 U阅 现在没有朗读活动" +
-                                    "——若没反应：U阅 未在运行，或它当前打开的不是这本书。" +
-                                    "长按此键可试听本段"
-                            }
-                        )
+                        // 12-11：键**只在能读时**才画（判据见 LogScreen 参数 uyueCanReadFrom），
+                        // 所以这里不需要「U阅 没开 / 是别的书」那类解释——能给到这里的就两种情况：
+                        // 写入成功（正常没提示，用户要的是安静）或写入失败（必须说）。
+                        // 历史上这里先是无脑「已通知」，后加过三档解释文案；两版都撤：
+                        // 判据前移到画键之后，"点了才发现不行"这条路径已经不存在了。
+                        if (!ok) context.toast("操作失败：无法写入朗读命令")
                     }
             },
             // 长按：播放本段音频（原「试听这一段」动作原样搬过来）。
