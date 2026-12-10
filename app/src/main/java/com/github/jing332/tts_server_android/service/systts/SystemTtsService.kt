@@ -528,6 +528,38 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         if (reqId.isBlank()) return
         synchronized(inflightLock) { inflightReqs.remove(reqId) }
     }
+
+    // ===== 12-10 晚（用户实报「同一笔先显示成功、3 毫秒后又显示超时，日志在添乱」）=====
+    // 一笔请求的**终局只能有一个**。真机 12-10 多笔都是这个形态（同一 reqId：
+    // 11:03:35.242 SUCCESS 获取成功 65.0 KB → 11:03:35.245 ERROR 超时 18.3s；
+    // 11:04:04.445 SUCCESS 108.9 KB → 11:04:21.971 ERROR 超时 19.9s）。
+    //
+    // 成因不是日志页拼错，而是**两个终局事件都真的被发出来了**：`getAudioStream` 读完字节
+    // 后立刻发 NormalEvent.ReadAllFromStream（=「获取成功」），而把它解码成 PCM 的那一步
+    // 卡在解码锁上，外层预算到点又发了 ErrorEvent.RequestTimeout。音频已经在手，
+    // 用户听到的是「没声音」，日志上却是「成功 + 超时」并列 —— 两边都不可信。
+    //
+    // 口径：成功行落盘时把 reqId 记进本表；之后同一 reqId 的失败/超时事件**只落 debug**，
+    // 不再刷红行。这样「成功」就是唯一终局，日志与音频事实一致。
+    // 有界（同 MAX_INFLIGHT_REQ）：只用于去重短期事件，不做历史查询。
+    private val succeededReqs = LinkedHashSet<String>()
+
+    private fun markSucceeded(reqId: String) {
+        if (reqId.isBlank()) return
+        synchronized(inflightLock) {
+            succeededReqs.add(reqId)
+            while (succeededReqs.size > MAX_INFLIGHT_REQ) {
+                val it = succeededReqs.iterator()
+                if (it.hasNext()) { it.next(); it.remove() }
+            }
+        }
+    }
+
+    /** 该笔是否已经落过「获取成功」行（是则迟到的失败/超时不再刷红行）。 */
+    private fun alreadySucceeded(reqId: String): Boolean {
+        if (reqId.isBlank()) return false
+        return synchronized(inflightLock) { reqId in succeededReqs }
+    }
     // 11-14：本笔请求的段落位置（onSynthesizeText 从 Bundle 读出）。
     // 传递路径：Bundle → 成员变量 → SystemParams 没有位置 → 由 synthesize 协程
     // 在发 NormalEvent.Request 前临时读走（见 mTtsManager.synthesize 包装处）。
@@ -1618,6 +1650,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 11-13：成功收尾即清在途标记，否则下一笔请求破窗时会把这条
                     // 已经成功的请求误标成「已取消」（灰丸错挂）
                     // 12-06：表里按 reqId 精确删（原来比的是单值，并发时比不中就等于没清）
+                    // 12-10 晚：登记「已成功」——之后同一 reqId 的失败/超时事件只落 debug，
+                    // 不再刷红行（见 succeededReqs 注释：同笔「成功 + 超时」并列是日志在添乱）
+                    markSucceeded(e.request.reqId)
                 }
                 // 12-06：摘表移到 if 外面——零字节成功（size==0，插件返回空音频）也是
                 // “到达终点”，留在表里的话用户一停止就被标「已取消」、整张卡被丢弃。
@@ -1677,6 +1712,14 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 //（11-13「不显示档」）——恰恰把最该留作证据的那条抹了。
                 // 重试/切备用会再发 NormalEvent.Request 重新登记，所以在途的那笔不受影响。
                 untrackInflight(e.request.reqId)
+                // 12-10 晚：同超时那条 —— 已落过「获取成功」行的笔，迟到的失败也只留 debug。
+                // 否则日志页上会出现「成功」与「获取失败」并列，用户无从判断哪个是真的。
+                if (alreadySucceeded(e.request.reqId)) {
+                    logger.debug {
+                        "已成功的请求收到迟到失败，仅记录不下发：${e.request.text.take(20)}"
+                    }
+                    return@withRequestMdc
+                }
                 val msg = e.cause?.message ?: ""
                 if (msg.startsWith("功能标签(")) {
                     val tag = msg.substringAfter("功能标签(").substringBefore(")")
@@ -1711,6 +1754,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 12-06：同 ErrorEvent.Request ——超时是终点，摘出在途表，
                 // 免得用户停止时把这张失败卡当「已取消」整组丢掉。
                 untrackInflight(e.request.reqId)
+                // ===== 12-10 晚：这一笔已经落过「获取成功」行 ⇒ 迟到的超时不再刷红行 =====
+                // 用户实报「同一笔先显示成功、几毫秒后又显示超时，日志在添乱」。
+                // 音频字节确实已经到手（成功行是真的），死在把它解码成 PCM 那一步；
+                // 这种「成功之后才到的超时」只能是计时器/取消信号的迟到投递，
+                // 再刷一条红行只会把唯一可信的终局污染成两个互相矛盾的结论。
+                // 只留 debug（排查时能查到发生过，日志页不再显示矛盾状态）。
+                if (alreadySucceeded(e.request.reqId)) {
+                    logger.debug {
+                        "已成功的请求收到迟到超时，仅记录不下发（" +
+                            "用时 ${e.elapsedMs}ms / 上限 ${e.budgetMs}ms）：" +
+                            e.request.text.take(20)
+                    }
+                    return@withRequestMdc
+                }
                 // ===== 12-09（用户实报「图二那个超时咋来的」）=====
                 // 原来这里只印 `SysTtsConfig.requestTimeout`（**设置值**），于是永远写着
                 // 「超时：20秒」——读起来像"等了 20 秒"，实际那次是 15.1 秒就判死
