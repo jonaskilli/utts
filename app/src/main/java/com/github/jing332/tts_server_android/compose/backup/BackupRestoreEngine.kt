@@ -6,6 +6,7 @@ import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.AbstractListGroup.Companion.DEFAULT_GROUP_ID
 import com.github.jing332.database.entities.SpeechRule
 import com.github.jing332.database.entities.plugin.Plugin
+import com.github.jing332.database.entities.plugin.withParallelJudged
 import com.github.jing332.database.entities.replace.GroupWithReplaceRule
 import com.github.jing332.database.entities.replace.ReplaceRule
 import com.github.jing332.database.entities.systts.GroupWithSystemTts
@@ -361,11 +362,14 @@ internal class BackupRestoreEngine(
         plugins.forEach { plugin ->
             val existing = dbm.pluginDao.getByPluginId(plugin.pluginId)
             if (existing == null) {
-                dbm.pluginDao.insert(plugin)
+                dbm.pluginDao.insert(plugin.withParallelJudged())
                 return@forEach
             }
             if (pluginFingerprint(existing) == pluginFingerprint(plugin)) {
-                dbm.pluginDao.update(plugin.copy(id = existing.id, userVars = existing.userVars))
+                // 12-11：恢复也按代码重判，不沿用备份里的旧标记
+                dbm.pluginDao.update(
+                    plugin.copy(id = existing.id, userVars = existing.userVars).withParallelJudged()
+                )
             } else {
                 var suffix = 1
                 var newId = plugin.pluginId + "_1"
@@ -373,7 +377,7 @@ internal class BackupRestoreEngine(
                     suffix++
                     newId = plugin.pluginId + "_" + suffix
                 }
-                dbm.pluginDao.insert(plugin.copy(pluginId = newId))
+                dbm.pluginDao.insert(plugin.copy(pluginId = newId).withParallelJudged())
             }
         }
     }

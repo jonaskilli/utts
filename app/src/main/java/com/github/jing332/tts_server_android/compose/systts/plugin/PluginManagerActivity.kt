@@ -12,6 +12,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.plugin.Plugin
+import com.github.jing332.database.entities.plugin.withParallelJudged
 import com.github.jing332.tts_server_android.compose.ComposeActivity
 import com.github.jing332.tts_server_android.compose.LocalNavController
 import com.github.jing332.tts_server_android.compose.SharedViewModel
@@ -59,7 +60,7 @@ class PluginManagerActivity : ComposeActivity() {
                                                 ?.takeIf { twin -> twin.id != it.id }
                                                 ?.let { twin -> it.copy(id = twin.id) } ?: it
                                         } else it
-                                        dbm.pluginDao.insert(entity)
+                                        dbm.pluginDao.insert(entity.withParallelJudged())
                                     }
                                 }
                             })

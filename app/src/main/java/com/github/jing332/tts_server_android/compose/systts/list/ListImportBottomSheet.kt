@@ -20,6 +20,7 @@ import com.github.jing332.compose.widgets.LoadingDialog
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.SpeechRule
 import com.github.jing332.database.entities.plugin.Plugin
+import com.github.jing332.database.entities.plugin.withParallelJudged
 import com.github.jing332.database.entities.replace.GroupWithReplaceRule
 import com.github.jing332.database.entities.replace.ReplaceRule
 import com.github.jing332.database.entities.replace.ReplaceRuleGroup
@@ -228,7 +229,7 @@ internal sealed class AutoImportResult {    // reason：识别不出类型时的
                     ?.takeIf { twin -> twin.id != meta.id }
                     ?.let { twin -> meta.copy(id = twin.id) } ?: meta
             } else meta
-            dbm.pluginDao.insert(entity)
+            dbm.pluginDao.insert(entity.withParallelJudged())
             ImportType.PLUGIN to "已识别为插件JS源码，已直接保存：「${meta.name}」"
         }
     }
@@ -352,7 +353,8 @@ private fun doImportPlugin(json: String, type: ImportType): AutoImportResult {
         android.util.Log.e("PluginImport", "parse plugins failed", e)
     }.getOrDefault(emptyList<Plugin>())
     if (plugins.isEmpty()) return AutoImportResult.Truncated(parseError ?: "未识别到有效配置")
-    dbm.pluginDao.insert(*plugins.toTypedArray())
+    // 12-11：导入即按代码判「能不能并行」（不信 id，只看 JS 顶层共享态）
+    dbm.pluginDao.insert(*plugins.map { it.withParallelJudged() }.toTypedArray())
     return AutoImportResult.Success(plugins.size, type, "已导入 ${plugins.size} 个插件")
 }
 

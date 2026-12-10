@@ -126,6 +126,7 @@ import com.github.jing332.compose.widgets.AppDialog
 import com.github.jing332.compose.widgets.ShadowedDraggableItem
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.plugin.Plugin
+import com.github.jing332.database.entities.plugin.withParallelJudged
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.database.entities.systts.source.TextToSpeechSource
@@ -303,7 +304,7 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
             showVarsSettings = null
         }
         PluginVarsBottomSheet(onDismissRequest = {
-            dbm.pluginDao.update(plugin)
+            dbm.pluginDao.update(plugin.withParallelJudged())
             // 变量(如api key)保存后立即失效该插件的引擎缓存：
             // 合成引擎是「访问即续期」的缓存，不清的话主界面试听仍提示“请先填写变量”
             com.github.jing332.tts.CachedEngineManager.removeByPluginId(plugin.pluginId)
@@ -549,6 +550,7 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
                     newCode = JsMetadataSyncer.updateStringField(newCode, "id", editPluginId)
                     newCode = JsMetadataSyncer.updateStringField(newCode, "author", editAuthor)
                     newCode = JsMetadataSyncer.updateIntField(newCode, "version", newVersion)
+                    // 12-11：改 JS 就是改实现 ⇒ 同一 id 也要按新代码重判并行安全性
                     dbm.pluginDao.update(
                         cur.copy(
                             name = editName,
@@ -556,7 +558,7 @@ fun PluginManagerScreen(sharedVM: SharedViewModel, onFinishActivity: () -> Unit)
                             author = editAuthor,
                             version = newVersion,
                             code = newCode
-                        )
+                        ).withParallelJudged()
                     )
                     showEditMetadataDialog = null
 

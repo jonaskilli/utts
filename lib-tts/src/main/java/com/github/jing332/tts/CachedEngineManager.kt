@@ -289,11 +289,24 @@ object CachedEngineManager :
         val plugin = pluginSource.plugin ?: runCatching {
             dbm.pluginDao.getMetaByPluginId(pluginSource.pluginId)
         }.getOrNull()
-        return DatabaseManager.isParallelSafePlugin(
+        val safe = DatabaseManager.isParallelSafePlugin(
             pluginSource.pluginId,
             plugin?.allowParallel == true,
         )
+        // 12-11：判定结果不再静默。原来日志里只有一个全局 concurrency=N，
+        // 看不出「哪个插件被放行、哪个被串行」；id 匹配又受「写法无规律」限制
+        //（别人复用同 id → 误放行；上游换 id → 掉出名单静默变慢）。每插件每结论只打一次。
+        if (judgedLogged.add(pluginSource.pluginId + "#" + safe)) {
+            logger.info {
+                "plugin judge: id=${pluginSource.pluginId} name=${plugin?.name ?: "?"} " +
+                    "parallel=${if (safe) "yes" else "no"}"
+            }
+        }
+        return safe
     }
+
+    /** 已打过判定日志的 (pluginId#结论)；只防刷屏，不参与判定。 */
+    private val judgedLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
      * 实例数跟随「预取并发数」（用户 11-15 定稿：不再多一个设置项）。
