@@ -515,6 +515,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun trackInflight(reqId: String, book: String, chapter: String) {
         if (reqId.isBlank()) return
         synchronized(inflightLock) {
+            // ===== 12-10 晚复核修（must-fix）：新尝试重登记 ⇒ 旧终局作废 =====
+            // 重试/切备用**复用同一个 reqId**（见 AbstractMixSynthesizer 里 retry()/兜底递归的
+            // `reqId = request.reqId` 透传）。若不清这里的「已成功」标记，就会出现：
+            //   第 1 次尝试「获取成功」（音频到手）→ 解码失败 → 重试/兜底 → 那笔**真超时**，
+            //   但因为 reqId 已在 succeededReqs 里 ⇒ 被 errorEvent 入口拦成 debug
+            //   ⇒ 日志只剩「获取成功」，实际是哑的 —— 正是用户 12-08 实报的
+            //   「日志显示成功、实际是哑的」系统性复发。
+            // 口径：**新的一次尝试开始 = 上一笔终局不再代表本次**。
+            // 成功之后几毫秒到达的迟到超时（中间没有任何新 Request）仍会被拦，本意不受影响。
+            succeededReqs.remove(reqId)
             inflightReqs.remove(reqId)
             inflightReqs[reqId] = book to chapter
             while (inflightReqs.size > MAX_INFLIGHT_REQ) {

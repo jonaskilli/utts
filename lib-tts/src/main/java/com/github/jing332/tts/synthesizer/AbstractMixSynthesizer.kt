@@ -349,12 +349,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 这样「一段最长 60s」才恒成立，U阅 65s 的保险丝永远在它之外。
         // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
         segmentDeadlineMs: Long = 0,
-        // 12-10 晚：**这一笔在批次里的下标**。并发/多笔路径原本把 paraIndex 原样透传
-        // （即批次段号），于是本批次内每一笔、以及它们的失败/兜底递归都记在同一个段号上
-        // （单笔段时是 0，多笔时是第一笔的号）。真机 12-10 11:26:43 实锤：
-        // U阅 提交的是第 68 段，UTTS 落盘段号却是 0，U阅 侧「分笔定位 表=未命中」。
-        // -1 = 调用方没给（单段路径），保持旧口径不变。
-        ownPenIndex: Int = -1,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
@@ -366,7 +360,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             bookName = params.bookName.ifBlank { bookName },
             chapterTitle = params.chapterTitle.ifBlank { chapterTitle },
             reqId = reqId.ifEmpty { "r" + System.identityHashCode(params).toString(36) + System.nanoTime().toString(36).takeLast(6) },
-            paraIndex = if (ownPenIndex >= 0) ownPenIndex else paraIndex,
+            paraIndex = paraIndex,
             paraTotal = paraTotal,
             eventGate = eventGate,
             segmentKey = segmentKey,
@@ -435,8 +429,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试/备用递归原样透传闸门，否则失败链事件绕过闸门直发
                     eventGate = eventGate, segmentKey = segmentKey,
-                    // 12-10 晚：兜底那笔与原始笔同段号（否则会退回批次段号）
-                    ownPenIndex = ownPenIndex,
                     // 12-09：兜底也吃段预算——它是这个段的一部分，不是另起一段
                     segmentDeadlineMs = segmentDeadlineMs,
                 )
@@ -459,7 +451,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     paraIndex = paraIndex, paraTotal = paraTotal,
                     // 11-16：重试递归同样透传闸门与段号
                     eventGate = eventGate, segmentKey = segmentKey,
-                    ownPenIndex = ownPenIndex,
                     // 12-09：重试**共享**段预算——否则每次重试都重置计时，
                     // 「一段最长 60s」又变成「每笔每次重试各 50s」，U阅 照样先判死
                     segmentDeadlineMs = segmentDeadlineMs,
@@ -851,10 +842,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                                 paraTotal = segment.paraTotal,
                                 eventGate = eventGate,
                                 segmentKey = index,
-                                // 12-10 晚：**这一笔自己的**段下标。段预算按批次算、单笔段时
-                                // 段下标恒为 0；多笔批次里第一笔不是 0，U阅 的段号/MDC 段号
-                                // 就会错位（真机 11:26:43「段 68」那笔落到了段 0 名下）。
-                                ownPenIndex = index,
                                 segmentDeadlineMs = segmentDeadlineMs,
                             )
                             true

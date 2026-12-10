@@ -77,9 +77,30 @@ internal class DefaultResultProcessor(
          * 4 秒就能自愈（换新锁 + 弃解码器），后面的段立刻恢复，不再整段整段地白等。
          * 代价：极端慢机上偶发一次自愈（多一次换锁），远小于「一哑十几分钟」。
          */
-        private const val LOCK_WAIT_TIMEOUT_MS = 4_000L
+        private const val LOCK_WAIT_TIMEOUT_MS = 12_000L
+
+        /**
+         * 12-10 晚复核修（must-fix）：**持锁者已经持了多久**才算「挂死」。
+         *
+         * 为什么不能只看「我等了多久」：等锁时间 = **前面 N 笔持锁解码的排队总时长**，
+         * 不是「挂死」的证据。正常解码+后处理 0.28–1.0 秒/笔，并发上限 8（设置页
+         * 「播放并发数」1..8），最坏排队 ≈ 7×1.1s ≈ 7.7 秒。
+         * 上一版把等锁超时设 4 秒 ⇒ **健康系统也会被判挂死** ⇒ 触发自愈换锁，
+         * 而正在解码那笔仍持有旧共享处理器（sonic/loudness/speed… 都是类字段），
+         * 两笔同用一批实例 ⇒ 解码再次永久挂住（正是 KDoc 里记的「两笔并发 flush 互清」）。
+         * 表现会是「偶发空音频/断续」甚至再哑一次，与「变快」相反。
+         *
+         * 现在两个判据必须同时成立才自愈：
+         *   ① 我等锁超时（[LOCK_WAIT_TIMEOUT_MS]，12 秒，外层 20 秒内）；
+         *   ② 持锁者已经连续持有 ≥ 本值（8 秒）——正常一笔远达不到，只有真挂死才会。
+         */
+        private const val HOLD_SUSPECT_MS = 8_000L
 
     }
+
+    /** 当前持锁方从何时开始持有（elapsedRealtime；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
+    @Volatile
+    private var holdSince: Long = 0L
 
     private var _decoder: ExoAudioDecoder? = null
 
@@ -282,7 +303,30 @@ internal class DefaultResultProcessor(
             // 先抓住"这一次要用的那把锁"：下面若发生自愈换锁，unlock 必须开同一把
             val lock = processMutex
             val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
+            if (acquired) holdSince = SystemClock.elapsedRealtime()
             if (!acquired) {
+                // ===== 12-10 晚复核修（must-fix）：先分清「排队久」还是「真挂死」=====
+                // 只按「我等了多久」判挂死会误杀健康系统（并发 8 时排队本身就要 7.7 秒）。
+                // 只有持锁者已连续持有 ≥ HOLD_SUSPECT_MS 才认定挂死；否则如实报超时、
+                // 不自愈、不换锁——换锁会让两笔同用一批共享处理器，反而更容易再挂。
+                val heldFor = holdSince.let {
+                    if (it <= 0L) -1L else SystemClock.elapsedRealtime() - it
+                }
+                if (heldFor in 0 until HOLD_SUSPECT_MS) {
+                    logger.warn {
+                        "等锁 ${LOCK_WAIT_TIMEOUT_MS}ms 超时，但持锁方只持有 ${heldFor}ms" +
+                            "（仍在正常解码/排队）→ **不自愈**，本笔如实报超时：" +
+                            request.text.take(30)
+                    }
+                    return Err(
+                        StreamProcessorError.HandleError(
+                            IllegalStateException(
+                                "decode lock busy (waited ${LOCK_WAIT_TIMEOUT_MS}ms, " +
+                                    "holder alive ${heldFor}ms)"
+                            )
+                        )
+                    )
+                }
                 // ===== 12-10 晚：自愈后**当场重试一次解码**，不再「本段放弃」=====
                 // 旧版这里直接 return Err ⇒ 音频明明已经在手（上面 getAudioStream 刚读完
                 // 字节、还发过「获取成功」行），却整笔判失败 → 切兜底 → 日志上出现
@@ -312,6 +356,7 @@ internal class DefaultResultProcessor(
                 val retryAcquired =
                     withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { retryLock.lock() } != null
                 if (retryAcquired) {
+                    holdSince = SystemClock.elapsedRealtime()
                     logger.warn { "自愈后重试解码：已拿到新锁，接着解这一笔（不再判失败）" }
                     try {
                         return processStreamLocked(
@@ -324,6 +369,7 @@ internal class DefaultResultProcessor(
                         )
                     } finally {
                         retryLock.unlock()
+                        holdSince = 0L
                     }
                 }
                 // 连新锁都拿不到（极端：自愈期间又有一笔卡死）——仍如实报失败
@@ -348,6 +394,7 @@ internal class DefaultResultProcessor(
             } finally {
                 // 解的一定是上面锁住的那把：自愈换锁后 processMutex 已不是它，不能解新的
                 lock.unlock()
+                holdSince = 0L
             }
         } finally {
             closeOnCancel.cancel()
