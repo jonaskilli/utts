@@ -2190,6 +2190,10 @@ internal fun LogScreen(
     // 见下方 autoScrollToBottom 的 LaunchedEffect 注释：只靠 list.size/autoScrollToBottom
     // 两个 key 时，"本来就开着实时最新"的情况不会滚动。
     jumpToLiveTick: Int = 0,
+    // 12-10 白：空列表占位文案。null=用通用「列表为空」。
+    // 用途：**「错误」筛选态下本来就该空**（没有失败行），若还写「列表为空」，
+    // 用户会以为是日志丢了/筛选又坏了。上层按 vm.isErrorsOnly() 传专用文案。
+    emptyText: String? = null,
 ) {
     // showAtBottom=false（11-17）：日志页自绘「已经到底了」边界线当终点；
     // 底部回显底栏会压住最后一条日志（用户实报「日志被底部挡着」），且造成
@@ -2763,7 +2767,7 @@ internal fun LogScreen(
         if (list.isEmpty())
             Box(Modifier.align(Alignment.Center)) {
                 Text(
-                    text = stringResource(R.string.empty_list),
+                    text = emptyText ?: stringResource(R.string.empty_list),
                     style = MaterialTheme.typography.titleMedium
                 )
             }

@@ -395,6 +395,7 @@
     <string name="speech_rule_manager">朗读规则</string>
     <string name="speech_rule_script">规则脚本</string>
     <string name="empty_list">列表为空</string>
+    <string name="empty_errors_only">No errors in the log</string>
     <string name="max_retry_count">最大重试次数</string>
     <string name="retry_append_text">重试追加字符</string>
     <string name="retry_append_text_on">重试时在文本后追加：%s（第1次1个、第2次2个，以此类推）</string>

@@ -1073,6 +1073,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             onAtBottomChanged = { atListBottom = it },
             // 切过去时强制滚底（见 LogScreen 里 autoScrollToBottom 的注释）
             jumpToLiveTick = jumpToLiveTick,
+            // 12-10 白：「错误」筛选态下的空列表是**正常**的（这份日志没有失败行），
+            // 不能再写「列表为空」让人以为日志丢了。
+            emptyText = if (vm.isErrorsOnly()) stringResource(R.string.empty_errors_only) else null,
             // 12-06（用户定稿）：单击=从这段开始朗读，长按=播放本段音频，
             // 「重新合成」已删（用户判断 UTTS 里没用）。
             //

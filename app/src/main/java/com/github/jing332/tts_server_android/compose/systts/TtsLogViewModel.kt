@@ -357,15 +357,21 @@ class TtsLogViewModel : ViewModel() {
      * 卡头/过程行全被滤掉 ⇒ `LogGroups.build` 组不起来 ⇒ 每行落成裸行。
      * 用户看到的「一段散成好几张卡、每张只有一行超时」就是这么来的。
      *
-     * ## 保留判据（三个并集，宁宽勿窄——错误视图里多看几行没损失）
+     * ## 保留判据（三个并集）
      *   ① 失败行本身（ERROR/WARN，且 DEBUG 开关放行）；
      *   ② 与失败行**同 reqId** 的全部行 —— 一次请求从卡头到收尾是同一个 reqId，
      *      这是最精确的「整张卡」边界（并发交错也不会拉错卡）；
-     *   ③ 与失败行**同段号键**（书+章+段号）的全部行 —— 兜住「同段换了发音人的另一笔」
-     *      以及落盘时 reqId 为空的老格式行。
+     *   ③ 与失败行**同段号键**（书+章+段号）且**自身没有 reqId** 的行 —— 只兜
+     *      落盘时 reqId 为空的老格式行/子行占位。12-10 白收窄：旧写法连「自带
+     *      reqId、属于另一笔请求」的同段行也一并捞，等于把同段另一张**成功卡**
+     *      拖进错误视图（重读同一段、预加载与播放同段各一笔都会命中）。
      * 孤儿过程行（空音频占位 / 使用兜底发音人：落盘时 MDC 为空，既无 reqId 也无段号）
      * 只能按「同书同章 + 与某条失败行相距 120 秒内」认领——**不能只按同书同章**，
      * 那会把整章几十条无关行全拉进错误视图。
+     *
+     * ## 一条失败都没有
+     * 返回空列表（错误视图就该空着，界面走 `empty_errors_only` 占位）。**别退回「只剔 DEBUG」**
+     * ——那等于整份日志原样返回，正是 12-10 用户报「筛选错误，出来的都是正确的卡」的根因。
      */
     private fun keepWholeFailedCards(input: List<LogEntry>, showDebug: Boolean): List<LogEntry> {
         if (input.isEmpty()) return input
@@ -384,15 +390,30 @@ class TtsLogViewModel : ViewModel() {
                 failTimesInChapter.getOrPut(k) { ArrayList() }.add(timeMsOf(e.time))
             }
         }
-        // 一条失败都没有 ⇒ 与旧行为一致（只留 ERROR/WARN，通常是空列表）
-        if (!anyFail) return input.filter { (showDebug || it.level != LogLevel.DEBUG) }
+        // ===== 12-10 白天修（用户实报「筛选错误，出来的都是正确的卡」的真正根因）=====
+        // 上一版（f3196b33）只堵了「孤儿过程行」那条路，这里才是主路：
+        // 旧写法 `input.filter { showDebug || it.level != DEBUG }` **只排除 DEBUG**，
+        // 等于把 INFO/SUCCESS 整份日志原样返回——注释写的是「只留 ERROR/WARN」，
+        // 实现却差了十万八千里（注释与实现不符，本次一并订正）。
+        // 真机实证（2026-12-10 09:17~09:36 的 system_tts.log，1059 行 / 1192 条）：
+        // **ERROR/WARN 一条都没有**，于是「错误」视图 = 全部 1192 条 ⇒ 屏幕上
+        // 09:23:22~09:23:29 那串 41~44/111 的成功卡全都是这条兜底漏出来的。
+        // 正确口径：错误视图只留 ERROR/WARN 行（没有失败 ⇒ 空列表，界面走空态占位）。
+        if (!anyFail)
+            return input.filter { it.level == LogLevel.ERROR || it.level == LogLevel.WARN }
 
         val out = ArrayList<LogEntry>(input.size)
         input.forEach { e ->
             val levelKeep = (e.level == LogLevel.ERROR || e.level == LogLevel.WARN) &&
                 (showDebug || e.level != LogLevel.DEBUG)
             val byReq = e.reqId.isNotEmpty() && failReqIds.contains(e.reqId)
-            val bySeg = e.paraIndex >= 0 && e.bookName.isNotBlank() &&
+            // 同段号兜底：**只兜没有 reqId 的行**（旧格式行 / 子行占位）。
+            // 12-10 白：自带 reqId 却不属于任何失败请求的行，属于**另一笔请求 = 另一张卡**，
+            // 哪怕书章段号完全相同也不该进错误视图——否则「这一段先前失败过、后来重读成功」
+            // 的成功卡会整张被捞进来（用户报的「出来的都是正确的卡」的另一条来路）。
+            // 重试/切备用是**复用同一个 reqId**（SystemTtsService 重登录注释），
+            // 所以失败卡的收尾行仍由 byReq 兜住，不会因收窄而丢行。
+            val bySeg = e.reqId.isEmpty() && e.paraIndex >= 0 && e.bookName.isNotBlank() &&
                 failSegKeys.contains(segKeyOf(e))
             // 孤儿过程行：**只有真正缺归属的**（落盘时 reqId 与段号都为空：空音频占位 /
             // 使用兜底发音人）才允许按「同书同章 + 120 秒内有失败行」认领，判据与

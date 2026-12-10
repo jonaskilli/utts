@@ -319,6 +319,7 @@
     <string name="speech_rule_manager">朗读规则</string>
     <string name="speech_rule_script">规则脚本</string>
     <string name="empty_list">列表为空</string>
+    <string name="empty_errors_only">当前日志没有错误</string>
     <string name="max_retry_count">最大重试次数</string>
     <string name="sys_doc_picker_error">打开系统文件选择器失败。</string>
     <string name="add_file">添加文件</string>
