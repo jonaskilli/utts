@@ -734,13 +734,15 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 保序铁律：payload 只在下面的按序回填循环里进播放通道，fetcher 之间互不越位；
      * 前一句未回填完，后一句的成品也排队等着，绝不跳（a2866a5 教训）。
      *
-     * 并发安全模型（无需按插件设门，源码核实 2026-11-13）：
+     * 并发安全模型（12-11 订正：跨插件并发**并不**天然安全）：
      * - 同插件请求在 TtsPluginEngineV2.getAudio 的引擎级 mMutex 串行执行 JS——
-     *   Rhino 单脚本引擎 + 每次调用独立桥接流/连接，不存在跨请求共享传输状态，不会串音；
-     *   整包型插件（豆包/千问 ByteArray）因此无并行收益（但安全）；
-     * - HTTP 流式插件（Fish 等 V1 getAudio 返回 BufferedInputStream）：JS 调用与
-     *   连接建立在锁内完成，下载消费在锁外 —— 并发窗口真实存在，收益目标即此类。
-     * - 不同插件（不同引擎实例/不同 CachedEngineManager key）天然互不相干。
+     *   Rhino 单脚本引擎 + 每次调用独立桥接流/连接；
+     * - 但 12-11 真机实锤：**不同插件**的请求并发建 WS 时，先建的那条 socket 会连上后
+     *   onOpen 不触发、零字节，卡满 15s 读超时（旁白千问 + 对话猫箱，两批均中）。
+     *   故对**非池化插件**统一在 produceSegments 按段序串行（见下 samePluginPrev 门）；
+     *   只有 allowParallel 池化插件（每请求自建连接、无共享状态）才真并行。
+     * - HTTP 流式插件（Fish 等 V1 getAudio 返回 BufferedInputStream）：下载消费在锁外，
+     *   并发收益目标即此类（且须是池化/无共享态时才安全）。
      */
     private suspend fun produceSegments(
         channel: SendChannel<ChannelPayload>,
@@ -842,27 +844,34 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
         // 领号通道：按序发 0,1,2…；fetcher 领到号才能处理对应段 → 并发上限=并发数
         val indexCh = Channel<Int>(capacity = concurrency)
-        // 同插件并发门（11-13）：WS/攒发型插件（豆包、猫箱等）的桥接流在 invoke 返回后
-        // 仍由 JS 异步填充，同插件的下一笔请求会重置其 WS/忙标志 → 「请等待当前请求完成」
-        // 「Broken pipe」。规则：同一插件在本批内按段序串行——第 i 段须等它之前最近一个
-        // 同插件段「消费完」才能发请求；不同插件仍并行（Fish 等 V1 流式收益不受影响）。
+        // 非池化插件并发门（11-13 立，12-11 放宽）：WS/攒发型插件的桥接流在 invoke 返回后
+        // 仍由 JS 异步填充，插件内又用**全局** ws/callback/audioState（单连接、单状态）。
+        // 11-13 只串「同一 pluginId」；12-11 真机发现**跨插件并发也同样炸**（见下），
+        // 故放宽为「本批内所有非池化插件段彼此串行」，不再区分 pluginId。
         //
-        // 11-15 修正（引擎实例池）：本门按 pluginId 一律生效，会让池化完全失效——
-        // 同插件第二段仍要等第一段「消费完」才发请求，多开的引擎实例根本拿不到并行请求。
-        // 现在只对**不可池化**插件保留本门（它们才是 1da91f21 要防的对象）；
-        // 插件标记 allowParallel=true 的（每请求自建连接、无共享状态）直接跳过，
-        // 让 N 个引擎实例真正并行。判据与白名单见 DatabaseManager.MIGRATION_35_36。
+        // 池化插件（allowParallel=true，每请求自建连接、无共享状态）**不受本门约束**，
+        // 仍真并行。判据与白名单见 DatabaseManager.MIGRATION_35_36。
+        // ===== 12-11（真机实锤：跨插件并发建 WS 会卡死）=====
+        // 把「同插件串行」放宽成「非池化插件一律串行（跨插件也串）」。
+        // 现场（02:50:39 / 02:50:58 两批，并发=3）：旁白(千问)+对话(猫箱) 同一批发起的
+        // 两笔**不同插件**请求并发建 WS 时，先建的那条 socket 连上后 onOpen 不触发、
+        // 一个字节不发，卡满 15s 读超时才被宿主掐掉；重试（串行）1.2s 就成功。
+        // 用户实测并发=1 整场零失败。千问/猫箱都不在 allowParallel 白名单
+        //（见 DatabaseManager.MIGRATION_35_36）——各自单引擎实例 + 插件内全局
+        // ws/callback/audioState，本就不耐并发；而主力 5 个池化插件（本悦读/纳米/
+        // 百度/讯飞/火山）仍按 allowParallel 真并行，朗读主速不受影响。
+        // 故：本批内所有非池化插件段按段序彼此串行（第 i 段等它之前最近一个非池化段
+        //「消费完」再发），不再区分是否同一 pluginId —— 这正等价于「对非池化插件用并发=1」。
         val samePluginPrev = arrayOfNulls<Int>(list.size)
         run {
-            val lastByPlugin = HashMap<String, Int>()
+            var lastNonPoolable = -1
             list.forEachIndexed { i, seg ->
                 val pluginSource = seg.tts.source as? PluginTtsSource ?: return@forEachIndexed
-                val pid = pluginSource.pluginId
-                // 池化插件不分实例号串行：它们的并行是安全的（判定依据见上）
+                // 池化插件并行是安全的（每请求自建连接、无共享状态），保持并行
                 val parallelSafe = pluginSource.plugin?.allowParallel == true
                 if (parallelSafe) return@forEachIndexed
-                lastByPlugin[pid]?.let { samePluginPrev[i] = it }
-                lastByPlugin[pid] = i
+                if (lastNonPoolable >= 0) samePluginPrev[i] = lastNonPoolable
+                lastNonPoolable = i
             }
         }
         val consumed = List(list.size) { CompletableDeferred<Unit>() }
@@ -880,7 +889,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 for (index in indexCh) { // 领号
                     val segment = list[index]
                     val box = boxes[index]
-                    // 同插件串行门：等前一个同插件段消费完再发请求
+                    // 非池化插件串行门：等前一个非池化段消费完再发请求
                     samePluginPrev[index]?.let { prev ->
                         runCatching { consumed[prev].await() }
                     }
@@ -969,7 +978,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 insertSegmentPause(channel, index, list.size)
                 // 12-09：本笔到此结束（同串行路径，停顿归本笔）
                 channel.send(ChannelPayload.SegmentEnd(index, list[index].text))
-                // 通知同插件门：本段已消费完，可放行下一个同插件段
+                // 通知非池化插件门：本段已消费完，可放行下一个非池化段
                 consumed[index].complete(Unit)
             }
             // ===== 12-10 晚（用户实报「卡住后就停止播放，造成很大困扰」的写实成因）=====
