@@ -999,7 +999,28 @@ internal class LogGroups(
              * 卡头永远挂「请求中」。这里先暂存，等 openCard / 续卡时补挂进成员区；
              * 整轮 build 结束仍无人认领的，最后落成裸行（不凭空吞掉）。
              */
-            val pendingStandby = HashMap<String, Int>()
+            val pendingStandby = HashMap<String, Pair<Int, Long>>()
+
+            /**
+             * 12-11：取「本笔所属的兜底介绍行」——**必须核对配置 id**。
+             *
+             * 为什么不能只看 reqId 有没有暂存：兜底介绍行与原音色那一笔**共用同一个
+             * reqId**（兜底是 retry() 在原链内递归发出的）。只看 reqId 的话，原音色那张卡
+             * 开卡时也会命中暂存、把介绍行抢走并挂上兜底丸——真机实拍就是这么错的：
+             * 卡①（猫箱/原音色）挂了 [兜底][失败] 且介绍行落在它下面，卡②（豆包/兜底）
+             * 反倒没有介绍行。
+             *
+             * configId 是可靠判据：`NormalEvent.StandbyTts` 带的是
+             * `request.copy(config = standby)`，压 MDC 后 configId 就是**兜底配置**的 id。
+             * 所以「介绍行的 configId == 本笔的 configId」⇒ 本笔就是兜底那一笔。
+             * 任一侧 id 缺失（旧日志无 MDC）才退回宽松放行，避免老日志彻底挂不上。
+             */
+            fun pendingStandbyFor(e: LogEntry): Pair<Int, Long>? {
+                if (e.reqId.isEmpty()) return null
+                val p = pendingStandby[e.reqId] ?: return null
+                if (p.second == 0L || e.configId == 0L) return p
+                return if (p.second == e.configId) p else null
+            }
             var groupFailed = false
             // 连续同文源错误去重（10-11 老版式定稿配套）：记住上一条 ERROR 子行去 HTML
             // 后的全文，重试风暴同文即丢；跨请求/文案变化重置
@@ -1125,11 +1146,10 @@ internal class LogGroups(
                 errMemberIdx = -1
                 lastErrorStripped = null
                 // 12-10 夜：续卡时同样补挂早到的兜底/占位过程行（见 pendingStandby）。
-                if (e.reqId.isNotEmpty()) {
-                    pendingStandby.remove(e.reqId)?.let {
-                        members.add(it)
-                        groupHasStandby = true
-                    }
+                pendingStandbyFor(e)?.let {
+                    pendingStandby.remove(e.reqId)
+                    members.add(it.first)
+                    groupHasStandby = true
                 }
                 return true
             }
@@ -1268,12 +1288,11 @@ internal class LogGroups(
                     -1
                 }
                 // ===== 12-11（用户定稿）：兜底那一笔的判定凭据 =====
-                // 判据一：本 reqId 链里出现过「使用兜底发音人」介绍行（它现在暂存在
-                //   pendingStandby，不再挂到原音色失败卡上，所以那条卡的 standby 标记
-                //   已经不可靠）——这是「换过音色」最直接的证据。
+                // 判据一：本笔的 configId 与暂存的兜底介绍行一致 ⇒ 本笔就是兜底那一笔
+                //  （只看 reqId 会误判——原音色与兜底共用同一 reqId，见 pendingStandbyFor）。
                 // 判据二（旧日志/介绍行缺失时）：倒序找到带兜底标记的组。
-                val startsAsStandby =
-                    pendingStandby.containsKey(list[requestIdx].reqId) || standbyPrevIdx >= 0
+                val pend = pendingStandbyFor(list[requestIdx])
+                val startsAsStandby = pend != null || standbyPrevIdx >= 0
                 closeCard()
                 // 12-11（用户定稿）：这里**不做吸收**——兜底是另起一张卡（见下方说明）。
                 groupHasStandby = startsAsStandby
@@ -1284,14 +1303,11 @@ internal class LogGroups(
                 // 还有一个兜底的介绍，比如说他用什么音色，duihuaB 这种。」
                 // ⇒ 卡①=原音色失败卡（只有失败丸）；卡②=兜底那一笔（兜底+成功两丸），
                 //    卡内成员区放「使用兜底发音人：A → B」这条介绍。
-                // 所以这里**不做吸收**，只把暂存的兜底介绍行补进本卡。
-                // 补挂只在「本卡就是兜底那一笔」时做（否则会挂到前面那张原音色卡上）。
-                val newReqId = list[requestIdx].reqId
-                if (newReqId.isNotEmpty() && startsAsStandby) {
-                    pendingStandby.remove(newReqId)?.let {
-                        members.add(it)
-                        groupHasStandby = true
-                    }
+                // 介绍行只在「本卡确实是兜底那一笔」时才搬进来——判据见 pendingStandbyFor。
+                if (pend != null) {
+                    pendingStandby.remove(list[requestIdx].reqId)
+                    members.add(pend.first)
+                    groupHasStandby = true
                 }
             }
 
@@ -1374,7 +1390,7 @@ internal class LogGroups(
                         return true
                     }
                     if (e.reqId.isNotEmpty()) {
-                        pendingStandby[e.reqId] = idx
+                        pendingStandby[e.reqId] = idx to e.configId
                         return true
                     }
                 }
@@ -1420,7 +1436,7 @@ internal class LogGroups(
                 // 现在：暂存起来，等同 reqId 的卡出现时补挂（openCard / 续卡各补一次），
                 // build 结束仍未认领的才落成裸行（不让它凭空消失）。
                 if (e.reqId.isNotEmpty()) {
-                    pendingStandby[e.reqId] = idx
+                    pendingStandby[e.reqId] = idx to e.configId
                     return true
                 }
                 return false
@@ -1775,7 +1791,7 @@ internal class LogGroups(
             // 12-10 夜：整轮 build 结束仍没等到卡的过程行（旧日志/被筛掉请求行），
             // 落成裸行——宁可多一行，也不静默吞掉用户看得见的那条日志。
             if (pendingStandby.isNotEmpty()) {
-                pendingStandby.values.sorted().forEach { raw.add(Item.Bare(it)) }
+                pendingStandby.values.map { it.first }.sorted().forEach { raw.add(Item.Bare(it)) }
             }
 
             // ===== 11-13 晚：无结局的孤儿卡、且同文随后重发成功 → 按取消丢弃 =====
