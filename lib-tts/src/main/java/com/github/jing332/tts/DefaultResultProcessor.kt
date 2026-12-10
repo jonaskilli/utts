@@ -121,6 +121,15 @@ internal class DefaultResultProcessor(
          */
         private const val READ_TIMEOUT_GRACE_MS = 800L
 
+        /**
+         * 12-11：读流预算的**绝对下限**（毫秒）。
+         *
+         * 复核指出取流很慢时（如 12s）「requestTimeout − 取流 − 宽限」会逼近 0，
+         * 那时压成 0 或负数等于「一进读流就判死」，把「取流慢」伪装成「读流超时」。
+         * 留 1.5s：够缓存命中/极快引擎交音频，又不至于把外层预算顶穿。
+         */
+        private const val MIN_READ_TIMEOUT_FLOOR_MS = 1_500L
+
     }
 
     /** 当前持锁方从何时开始持有（elapsedRealtime；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
@@ -785,29 +794,46 @@ internal class DefaultResultProcessor(
                 // close 会唤醒阻塞中的 `read()`（JsBridgeInputStream.close 里 notifyAll），
                 // 于是 15s 真的先到、本笔干净地判「读流超时」失败，外层还剩 5s 去跑 retry/兜底。
                 // 只 close 不依赖取消投递，也不碰内部 API。
-                val readBudgetMs =
+                // ===== 12-11 复核修（must-fix）：读流预算必须**随取流耗时收缩** =====
+                // 复核指出：外层本笔预算是 `attemptBudgetMs − 已用`，而「已用」包含**取流**那段
+                // （requestCostMs）。取流一旦超过 5s，`requestTimeout − 5s = 15s` 就**晚于**外层
+                // 剩余量，watchdog 根本到不了点 ⇒ 又回到「外层 20s 收场、报外层预算数字」，
+                // 12-11 要修的日志口径在最坏情形下原样复现；且每笔烧满 20s 时
+                // 3 笔 × 20s + 2 次重试延迟 = 62s > 段闸 60s ⇒ **兜底那一次被掐掉**。
+                //
+                // 修法：把读流预算夹到「本笔剩余」以内——
+                //   · 上界1：requestTimeout − 5s（默认 15s，给重试/兜底让位）；
+                //   · 上界2：requestTimeout − 取流耗时 − 宽限 − 200ms（保证内层先到点）。
+                // 取流 0s ⇒ 15s；取流 6s ⇒ 13.0s；取流 12s ⇒ 7.0s（下限 1.5s 兜住极端）。
+                // 用 requestTimeout 当「本笔预算」的代理是**保守**的：长句时
+                // attemptBudgetMs 会比它更大（3s+250ms/字），代理只会让内层更早到点，
+                // 不会晚于外层——正是我们要的方向。
+                val readBudgetMs = minOf(
                     (request.params.requestTimeout - READ_TIMEOUT_RESERVE_MS)
-                        .coerceAtLeast(MIN_READ_TIMEOUT_MS)
+                        .coerceAtLeast(MIN_READ_TIMEOUT_MS),
+                    (request.params.requestTimeout - requestCostMs
+                        - READ_TIMEOUT_GRACE_MS - 200L)
+                        .coerceAtLeast(MIN_READ_TIMEOUT_FLOOR_MS),
+                )
                 var readResult: ByteArray? = null
-                // 「读流到点」以**本标记**为准，不以 readBytes 的返回值为准：
-                // 被 watchdog 关掉的流会让 read() 返回 -1(EOF)、readBytes 正常返回
-                // **空数组**（不是 null）。若只看 null，这笔会被当成「读到 0 字节」
-                // 继续往下走，最后落成一条「获取成功：0 字节」的成功子行——
-                // 把失败记成成功，正是 12-08 修过的老毛病。所以标记必须由 watchdog 置位。
-                val readTimedOut = java.util.concurrent.atomic.AtomicBoolean(false)
-                // 「已经读完」标记：watchdog 到点时若读已返回，就不许再置超时——
-                // 否则「刚好在 15s 边界读完的完整音频」会被误判失败、白跑一次重试。
-                val readDone = java.util.concurrent.atomic.AtomicBoolean(false)
+                // ===== 12-11 复核修：两个 AtomicBoolean 换成**状态机**，消除误杀窗口 =====
+                // 复核指出原写法缺互斥：watchdog 一旦通过 `if (!readDone.get())` 就没有
+                // 「再复查并撤回」的路径，恰好在 15.000s 边缘读完的那笔，误杀与否取决于
+                // 两个线程谁先跑那两条指令。
+                // 现在用 CAS 让「认领超时」与「标记读完」互斥，谁先成功谁算数：
+                //   0 = 读中，1 = 已认领超时（watchdog 赢），2 = 已读完（读者赢）
+                val READ_READING = 0
+                val READ_TIMEOUT_CLAIMED = 1
+                val READ_FINISHED = 2
+                val readState = java.util.concurrent.atomic.AtomicInteger(READ_READING)
                 val cost = measureTimeMillis {
-                    // watchdog：到点**先 close 底层流**（唯一能打断阻塞读的手段），
-                    // 再置标记；withTimeoutOrNull 略放宽一点收场，保证 close 生效后能返回。
+                    // watchdog：到点**先 close 底层流**（唯一能打断阻塞读的手段），再置状态。
                     // UNDISPATCHED：起协程的那一刻就进 block，保证 delay 已真正挂上。
                     val watchdog =
                         CoroutineScope(coroutineContext).launch(start = CoroutineStart.UNDISPATCHED) {
                             delay(readBudgetMs)
-                            // 读已返回（完整或已出错）⇒ 到点也不算超时，绝不误杀
-                            if (!readDone.get()) {
-                                readTimedOut.set(true)
+                            // CAS 失败 = 读已经先读完 ⇒ 到点也不算超时，绝不误杀
+                            if (readState.compareAndSet(READ_READING, READ_TIMEOUT_CLAIMED)) {
                                 // close 幂等（ins.use 收尾还会再关一次），这里只负责叫醒
                                 // 卡在 read() 里的线程；上游不写字节时它会一直等下去。
                                 runCatching { ins.close() }
@@ -829,23 +855,25 @@ internal class DefaultResultProcessor(
                                 readError = e
                                 null
                             } finally {
-                                readDone.set(true)
+                                // 读者赢：若 watchdog 还没认领超时，就把它按死（它随后 CAS 必失败）
+                                readState.compareAndSet(READ_READING, READ_FINISHED)
                             }
                         }
                     } finally {
                         // 读完/失败都要撤掉计时器，否则它会在流关掉之后再去 close 一次
                         watchdog.cancel()
                     }
-                    if (!readTimedOut.get()) readError?.let { throw it }
+                    // 已认领超时 ⇒ 关流引发的异常属于「我们自己打断」，不当作真错误上抛
+                    if (readState.get() != READ_TIMEOUT_CLAIMED) readError?.let { throw it }
                 }
-                // 判失败：外层 null（取消没落到读上）或 watchdog 已到点。
+                // 判失败：外层 null（取消没落到读上）或 watchdog 已认领超时。
                 // ⚠️ 不能只判 null：watchdog 关流后 read() 会返回 -1，readBytes 可能正常返回
                 // **空数组甚至半截数据** ⇒ 会被当成「读到 0 字节」继续往下走，最后落一条
                 // 「获取成功：0 字节」的成功子行——把失败记成成功，正是 12-08 修过的老毛病。
-                // 到点即判死（半截音频比没有更糟：会念一半就断）。极少数「刚好读完同时到点」
-                // 会白跑一次重试，代价远小于把截断音频播出去。
+                // 到点即判死（半截音频比没有更糟：会念一半就断）。状态机保证「读先完成」的
+                // 那笔不会被误杀，所以这里不必再留「刚好读完同时到点」的妥协。
                 val bytes = readResult
-                if (bytes == null || readTimedOut.get()) {
+                if (bytes == null || readState.get() == READ_TIMEOUT_CLAIMED) {
                     // 超时 = 插件在这段时间里一个字节都没给。如实报「读流超时」，
                     // 与「引擎合成慢」区分开——这句话直接指向插件/网络，不是解码问题。
                     //
