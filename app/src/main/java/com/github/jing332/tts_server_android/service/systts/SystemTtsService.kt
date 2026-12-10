@@ -1698,20 +1698,29 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 )
 
             is NormalEvent.StandbyTts -> {
-                if (e.fromTag.isNotEmpty() || e.toTag.isNotEmpty()) {
-                    // 两条来路分开用词：备用=用户显式勾选的替补；
-                    // 兜底=按性别/中性借一个能用的嗓子顶班。
-                    // 兜底借来的往往是平时正常在用的配置（如括号4），
-                    // 一并叫「备用发音人」会让人以为日常发音人成了替补（09-17 用户实报）。
-                    logI(
-                        getString(
-                            if (e.isFallback) R.string.use_fallback_tts_with_tag
-                            else R.string.use_standby_tts_with_tag,
-                            e.fromTag, e.toTag
+                // ===== 12-10 夜（用户实报「兜底那行挂到了别人的卡上」）=====
+                // 这行原本是**裸 logI**，没压 MDC ⇒ 落盘成 `| | | § | | | | | | |`
+                // （书章/reqId/段号/笔序全空），日志页只能靠「同书同章 + 120 秒内 +
+                // 最近一张失败卡」去猜落点；真机 21:43:15.493 那条兜底行就这样被挂到
+                // 2/75 的卡上，而它其实属于 3/75（苏星若/女青年01，失败行 14 秒后才落盘）。
+                // 事件本身带完整 request（AbstractMixSynthesizer 发的是 request.copy(config=standby)），
+                // 身份一直都在，缺的只是压 MDC —— 与 :1577 重试行、:1725 重试耗尽同口径。
+                withRequestMdc(e.request) {
+                    if (e.fromTag.isNotEmpty() || e.toTag.isNotEmpty()) {
+                        // 两条来路分开用词：备用=用户显式勾选的替补；
+                        // 兜底=按性别/中性借一个能用的嗓子顶班。
+                        // 兜底借来的往往是平时正常在用的配置（如括号4），
+                        // 一并叫「备用发音人」会让人以为日常发音人成了替补（09-17 用户实报）。
+                        logI(
+                            getString(
+                                if (e.isFallback) R.string.use_fallback_tts_with_tag
+                                else R.string.use_standby_tts_with_tag,
+                                e.fromTag, e.toTag
+                            )
                         )
-                    )
-                } else {
-                    logI(getString(R.string.use_standby_tts, e.request.text()))
+                    } else {
+                        logI(getString(R.string.use_standby_tts, e.request.text()))
+                    }
                 }
             }
 

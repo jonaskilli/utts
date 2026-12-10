@@ -77,6 +77,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         const val SEGMENT_BUDGET_CEIL_MS: Long = 60_000L
 
         /**
+         * 12-10 夜：**插件引擎读流超时**要给外层让出的余量（毫秒）。
+         *
+         * 真机事故：引擎超时取设置项 requestTimeout（20000），外层 fetch 预算同一批也算出
+         * 20000 ⇒ 两层同值，外层永远先到，引擎自己的「判死→retry→兜底」一次都轮不到，
+         * 用户每笔先空等满 20 秒才换音色。留 5 秒让位后：引擎先干净超时（0 字节），
+         * 外层还有时间跑重试链。5 秒的安全性有真机背书（148 笔成功读流最长 5780ms）。
+         */
+        const val ENGINE_TIMEOUT_RESERVE_MS: Long = 5_000L
+
+        /** 引擎读流超时的下限：段尾 200ms 救援窗这类极小预算下，绝不把它压成 0/负数。 */
+        const val MIN_ENGINE_TIMEOUT_MS: Long = 3_000L
+
+        /**
          * 12-09：取流成功后，**解码阶段的最低可用时长**（毫秒）。
          *
          * 取流已经把音频下载下来（流量已花），这时只剩几百毫秒给解码是最亏的：
@@ -249,11 +262,30 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 12-09 复核修：预算只算一次并留用——日志要填**实际传给 withTimeout 的那个值**，
         // 不能填公式预算（段 deadline 将尽时两者差得远，日志会自相矛盾）。
         val fetchBudgetMs = penBudgetMs(request.text.length, segmentDeadlineMs)
+        // ===== 12-10 夜（三轮复核后定案，真机三笔 0 字节）=====
+        // 交给**插件引擎**的读流超时原本原样取 params.requestTimeout（设置项「请求超时」，
+        // 缺省 20000ms），而外层 fetch 预算在同一批真机上算出来也正好是 20000ms
+        //（`段预算 60000 − 已用 20000`，再扣掉「其余笔预留」20000）——
+        // **两层同值 ⇒ 外层永远先到，内层那次"自己判死→retry→兜底"永远轮不到**，
+        // 用户听到的就是「每笔先空等满 20 秒才换音色」。同一坑在解码锁那边已经写过一次
+        //（见 DefaultResultProcessor 关于「两层同值，自愈分支从来没机会执行」的注释）。
+        // 现在给引擎留出 5 秒让位：引擎先自己超时（0 字节返回 = 一次干净的失败），
+        // 外层还有时间跑 retry/兜底。15000ms 的安全性有实测背书：真机 148 笔成功读流
+        // 最长 5780ms、中位 1339ms，无一条 ≥10s（余量 2.6 倍）。
+        // 下限 3000ms 是给「段尾 200ms 救援窗」这类极小预算兜底：宁可外层先到，
+        // 也不能把引擎超时压成 0 或负数。
+        val engineTimeoutMs = minOf(
+            request.params.requestTimeout,
+            (fetchBudgetMs - ENGINE_TIMEOUT_RESERVE_MS).coerceAtLeast(MIN_ENGINE_TIMEOUT_MS)
+        )
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
             // 12-09：改取 min(笔公式预算, 段剩余)，与解码段共用同一个 penBudgetMs
             withTimeout(fetchBudgetMs) {
-                ttsRequester.request(request.params, request.config)
+                ttsRequester.request(
+                    request.params.copy(requestTimeout = engineTimeoutMs),
+                    request.config
+                )
             }
         } catch (e: TimeoutCancellationException) {
             event(
