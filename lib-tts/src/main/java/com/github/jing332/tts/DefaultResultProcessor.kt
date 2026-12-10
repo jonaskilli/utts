@@ -283,9 +283,20 @@ internal class DefaultResultProcessor(
             val lock = processMutex
             val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
             if (!acquired) {
+                // ===== 12-10 晚：自愈后**当场重试一次解码**，不再「本段放弃」=====
+                // 旧版这里直接 return Err ⇒ 音频明明已经在手（上面 getAudioStream 刚读完
+                // 字节、还发过「获取成功」行），却整笔判失败 → 切兜底 → 日志上出现
+                // 「成功 + 失败 + 兜底成功」三行，用户实报「看着乱七八糟」。
+                //
+                // 关键事实：自愈发生时 stream 还**没有被消费**（卡在 lock.lock()，
+                // processStreamLocked 一次都没进），而 getAudioStream 返回的是
+                // ByteArrayInputStream——可以原样再读一遍，重试成本为零，不用重新请求引擎。
+                // 所以换完锁/换完解码器就再抢一次：绝大多数情况这一次立刻成功，
+                // 日志只剩「成功」+ 一行「已自愈」，不再有互相矛盾的终局。
                 logger.error {
                     "解码锁等待超时 ${LOCK_WAIT_TIMEOUT_MS}ms —— 判定持锁方挂死，执行自愈：" +
-                        "换新锁 + 丢弃解码器引用。本段放弃（req=${request.text.take(40)}）"
+                        "换新锁 + 重建解码器后**当场重试本笔**（音频已在手，不重新请求引擎）" +
+                        "（req=${request.text.take(40)}）"
                 }
                 // 自愈：只在"当前锁还是我等的这把"时才换，避免并发超时时互相顶掉对方换好的新锁
                 if (processMutex === lock) processMutex = Mutex()
@@ -297,10 +308,30 @@ internal class DefaultResultProcessor(
                         .onFailure { logger.error(it) { "自愈重建解码器失败，本实例将不可用" } }
                         .getOrNull()
                 }
+                val retryLock = processMutex
+                val retryAcquired =
+                    withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { retryLock.lock() } != null
+                if (retryAcquired) {
+                    logger.warn { "自愈后重试解码：已拿到新锁，接着解这一笔（不再判失败）" }
+                    try {
+                        return processStreamLocked(
+                            stream = stream,
+                            bridgePcmFormat = bridgePcmFormat,
+                            request = request,
+                            targetSampleRate = targetSampleRate,
+                            callback = callback,
+                            requestCostMs = requestCostMs,
+                        )
+                    } finally {
+                        retryLock.unlock()
+                    }
+                }
+                // 连新锁都拿不到（极端：自愈期间又有一笔卡死）——仍如实报失败
+                logger.error { "自愈后重试仍拿不到解码锁，本笔放弃（req=${request.text.take(40)}）" }
                 return Err(
                     StreamProcessorError.HandleError(
                         IllegalStateException(
-                            "decode pipeline lock timeout (${LOCK_WAIT_TIMEOUT_MS}ms)"
+                            "decode pipeline lock timeout (${LOCK_WAIT_TIMEOUT_MS}ms, retried)"
                         )
                     )
                 )

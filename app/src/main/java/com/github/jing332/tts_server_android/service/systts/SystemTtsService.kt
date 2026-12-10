@@ -1704,6 +1704,28 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     private fun errorEvent(e: ErrorEvent) {
+        // ===== 12-10 晚：一笔只留一个终局（统一入口守卫，别在分支里各写一遍）=====
+        // 已落过「获取成功」行的笔，**任何**迟到的错误事件都只留 debug、不再刷红行。
+        // 为什么必须在入口拦而不是逐个分支拦：真机上「成功之后才到的错误」有四条来路
+        // —— RequestTimeout（超时行）、Request（源错误）、ResultProcessor（解码/流错误，
+        // 正是解码锁卡死时那条 Err 走的）、DirectPlay —— 少拦一条，日志页就仍然会出现
+        // 「成功」与「失败」并列，用户无法判断哪个是真的。
+        val lateReqId = when (e) {
+            is ErrorEvent.Request -> e.request.reqId
+            is ErrorEvent.RequestTimeout -> e.request.reqId
+            is ErrorEvent.ResultProcessor -> e.request.reqId
+            is ErrorEvent.DirectPlay -> e.payload.reqId
+            else -> ""
+        }
+        if (alreadySucceeded(lateReqId)) {
+            logger.debug {
+                "已成功的请求收到迟到错误事件（${e.javaClass.simpleName}），仅记录不下发：" +
+                    "${e.cause?.message}"
+            }
+            // 仍然要摘在途表：这笔已经终结，不能留在表里等「已取消」子行
+            untrackInflight(lateReqId)
+            return
+        }
         when (e) {
             is ErrorEvent.TextProcessor -> handleTextProcessorError(e.error)
             is ErrorEvent.Request -> withRequestMdc(e.request) {
@@ -1712,14 +1734,6 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 //（11-13「不显示档」）——恰恰把最该留作证据的那条抹了。
                 // 重试/切备用会再发 NormalEvent.Request 重新登记，所以在途的那笔不受影响。
                 untrackInflight(e.request.reqId)
-                // 12-10 晚：同超时那条 —— 已落过「获取成功」行的笔，迟到的失败也只留 debug。
-                // 否则日志页上会出现「成功」与「获取失败」并列，用户无从判断哪个是真的。
-                if (alreadySucceeded(e.request.reqId)) {
-                    logger.debug {
-                        "已成功的请求收到迟到失败，仅记录不下发：${e.request.text.take(20)}"
-                    }
-                    return@withRequestMdc
-                }
                 val msg = e.cause?.message ?: ""
                 if (msg.startsWith("功能标签(")) {
                     val tag = msg.substringAfter("功能标签(").substringBefore(")")
@@ -1754,20 +1768,6 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 12-06：同 ErrorEvent.Request ——超时是终点，摘出在途表，
                 // 免得用户停止时把这张失败卡当「已取消」整组丢掉。
                 untrackInflight(e.request.reqId)
-                // ===== 12-10 晚：这一笔已经落过「获取成功」行 ⇒ 迟到的超时不再刷红行 =====
-                // 用户实报「同一笔先显示成功、几毫秒后又显示超时，日志在添乱」。
-                // 音频字节确实已经到手（成功行是真的），死在把它解码成 PCM 那一步；
-                // 这种「成功之后才到的超时」只能是计时器/取消信号的迟到投递，
-                // 再刷一条红行只会把唯一可信的终局污染成两个互相矛盾的结论。
-                // 只留 debug（排查时能查到发生过，日志页不再显示矛盾状态）。
-                if (alreadySucceeded(e.request.reqId)) {
-                    logger.debug {
-                        "已成功的请求收到迟到超时，仅记录不下发（" +
-                            "用时 ${e.elapsedMs}ms / 上限 ${e.budgetMs}ms）：" +
-                            e.request.text.take(20)
-                    }
-                    return@withRequestMdc
-                }
                 // ===== 12-09（用户实报「图二那个超时咋来的」）=====
                 // 原来这里只印 `SysTtsConfig.requestTimeout`（**设置值**），于是永远写着
                 // 「超时：20秒」——读起来像"等了 20 秒"，实际那次是 15.1 秒就判死
