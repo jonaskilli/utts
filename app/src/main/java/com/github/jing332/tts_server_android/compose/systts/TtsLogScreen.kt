@@ -475,7 +475,8 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     //     「朗读命令书不匹配，丢弃」就是一次完全静默的失败。缩短采样只能把
     //     「13 秒假阳性」变成「3 秒假阳性」，堵不干净。
     //   · 用户令「干脆一直显示，只靠通知」。于是判据整体删除，键只看数据齐全；
-    //     点完用 ReadCommandResultReader 收回执，失败才提示（见 onSpeakerAction）。
+    //     点完用 ReadCommandResultReader 收回执，成功/失败各一句固定文案
+    //     （两句见 onSpeakerAction）。
     // 顺带收益：心跳换代曾让 remember 每 10 秒产出新 lambda（LogScreen 参数变 ⇒
     // 整页重组），这条路一并消失；「没有 ▶ 时长按试听也没了」也随键常驻恢复。
     // ⚠️ U阅 侧仍在写 uyueAlive.json（约 100 字节/10 秒），本侧**不再读它**。
@@ -1182,23 +1183,23 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         if (seq == null) {
                             context.toast("操作失败：无法写入朗读命令")
                         } else {
-                            // ===== 12-11（用户晚定稿）：点完要回执 =====
-                            // 现在三种情况各一句人话，其余不吭声：
-                            //   · 2.5 秒没回执 → U阅 没在运行/没收到；
-                            //   · ok=false + 书名 → 它打开了别的书（06:17:40 那条静默失败）；
-                            //   · ok=true → 安静（用户要的就是成功时不吵）。
+                            // ===== 12-11（用户定稿）：只有两个结果，两句文案 =====
+                            // 用户原话「不就是能朗读跟不能朗读两个结果吗？简单一点处理吧」。
+                            // 所以不再按失败原因分档（书不匹配 / 没开书 / 没回执一律同一句）：
+                            //   能读 → 「已通知 U阅：从本段起读」
+                            //   不能 → 「U阅 无法从本段起读」
+                            // 另两条用户明令，别再"优化"回去：
+                            //   · 文案**不带书名**（问过要不要带，答「不要加书名」）；
+                            //   · 不为这句提示去读存活心跳（uyueAlive.json）——判据删掉就是删掉，
+                            //     所以「不能读」只代表"没确认到起读"，不再细分有没有运行。
                             receiptWaitJob?.cancel()
                             receiptWaitJob = scope.launch {
                                 val receipt = com.github.jing332.tts_server_android.service.systts
                                     .help.ReadCommandResultReader.await(seq, RECEIPT_TIMEOUT_MS)
-                                when {
-                                    receipt == null ->
-                                        context.toast("U阅 没响应，可能没在运行")
-                                    !receipt.ok && receipt.book.isNotBlank() ->
-                                        context.toast("U阅 现在打开的是《${receipt.book}》，没能从这本起读")
-                                    !receipt.ok ->
-                                        context.toast("U阅 没能从这段开始读")
-                                    else -> Unit
+                                if (receipt?.ok == true) {
+                                    context.toast("已通知 U阅：从本段起读")
+                                } else {
+                                    context.toast("U阅 无法从本段起读")
                                 }
                             }
                         }
