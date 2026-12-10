@@ -756,6 +756,32 @@ internal class LogGroups(
                     if (e.reqId.isEmpty() || e.paraIndex < 0) continue
                     if (!reqSegOf.containsKey(e.reqId)) reqSegOf[e.reqId] = e.paraIndex
                 }
+                // ===== 12-11（用户实报「段落里每笔合成卡顺序错乱」→「应该再加个段内每笔的顺序」）=====
+                //
+                // ## 现场（真机 system_tts.log 03:53:55.538，段 5 的两笔）
+                //   r4cydnfpfaohh  para=4  paraSeq=n2  「张队长，你家的房子…」   ← 治安员（第 2 笔）
+                //   rw1e0opfz26p   para=4  paraSeq=n1  「治安员一听头皮就麻了…」 ← 旁白（第 1 笔）
+                // 两笔由并发 worker 同时派出，落盘时间戳**同一毫秒**，且第 2 笔的行下标在前
+                //（worker 调度先后，不代表笔序）⇒ 旧键排到「段号」就没了依据，退化成
+                // 「同毫秒按落盘下标」 ⇒ 第 2 笔的卡压在第 1 笔上面，用户截图就是这么错的。
+                //
+                // ## 修法：排序键在「段号」与「时间」之间插一层**段内笔序**
+                //   遍 → 书 → 章 → 段 → 笔序 → 时间 → 下标
+                // 笔序 paraSeq 是 TextProcessor 分句那一刻打的（只有那里知道一段切成几笔），
+                // 随 RequestPayload 一路透传到日志列；并发下时间戳分不开的同段两笔，
+                // 只有它是权威的先后依据。
+                //
+                // ## 取法与 reqSegOf 同源：先建 reqId→笔序
+                // 只有请求行带 paraSeq，成功/重试/兜底行该列为空（=0）；若逐行直接读
+                // e.paraSeq，同段内同一笔的行会各算各的键，排序把一张卡的行拆开、
+                // 再被 regroupByReqId 拽回首条位置（11-30 段号那轮同款坑）。
+                // 取「首见非零」：重试/兜底递归原样透传同一笔的 paraSeq，同 reqId 只该有一个。
+                val reqPenOf = HashMap<String, Int>()
+                for (i in 0 until n) {
+                    val e = input[i]
+                    if (e.reqId.isEmpty() || e.paraSeq <= 0) continue
+                    if (!reqPenOf.containsKey(e.reqId)) reqPenOf[e.reqId] = e.paraSeq
+                }
                 // ===== 12-07（用户实拍「重读的卡插进上一遍中间」＋「底部看不到最新合成」）=====
                 //
                 // ## 现场一：重读的卡插进上一遍中间
@@ -903,6 +929,9 @@ internal class LogGroups(
                 }
                 // 同一 reqId 的行沿用首见遍号（见上方 ⚠️）
                 val reqSessOf = HashMap<String, Int>()
+                // 12-11：段内笔序游标（遍·书章·段 → 本段最近一笔的笔序），只服务无 reqId 的行，
+                // 见下面 pen 的 else 分支。
+                val penCarry = HashMap<String, Int>()
                 val keys = ArrayList<IntArray>(n)
                 for (i in 0 until n) {
                     val e = input[i]
@@ -912,7 +941,9 @@ internal class LogGroups(
                     val c = chapterOf(i)
                     if (b.isBlank() && c.isBlank()) {
                         // 系统行沉底：遍号取 MAX，保证排在所有真实朗读之后
-                        keys.add(intArrayOf(Int.MAX_VALUE, SYSTEM_ROW_BOOK_RANK, 0, 0, i))
+                        // 12-11：键长补齐到 6（遍/书/章/段/笔/下标）；系统行遍号取 MAX，
+                        // 永远排在所有真实朗读之后，笔序槽填 0。
+                        keys.add(intArrayOf(Int.MAX_VALUE, SYSTEM_ROW_BOOK_RANK, 0, 0, 0, i))
                         continue
                     }
                     val sess = if (e.reqId.isEmpty()) sessOf[i]
@@ -947,12 +978,24 @@ internal class LogGroups(
                             ?: segCarry[ssc]
                             ?: ((firstSegOfChapter[sc] ?: 0) - 1)
                     }
-                    keys.add(intArrayOf(sess, bk, ck, seg, i))
+                    // ===== 12-11：段内笔序进键（见上方 reqPenOf 注释块）=====
+                    // 同 reqId 的行键必须一致 ⇒ 先查 reqId→笔序；只有无 reqId 的行
+                    // （规则行/过程行）才退回「本段最近一笔」（贴着上下文，不会被甩到
+                    // 该段第 1 笔卡之前）。单笔段 paraSeq=0 ⇒ 该层恒 0，行为与改前一致。
+                    val psk = "$ssc\u0000$seg"
+                    val pen = when {
+                        e.reqId.isNotEmpty() -> reqPenOf[e.reqId] ?: 0
+                        e.paraSeq > 0 -> e.paraSeq
+                        else -> penCarry[psk] ?: 0
+                    }
+                    if (e.paraSeq > 0) penCarry[psk] = e.paraSeq
+                    keys.add(intArrayOf(sess, bk, ck, seg, pen, i))
                 }
+                // 12-11：键序 遍 → 书 → 章 → 段 → 笔序 → 时间 → 下标（下标槽从 4 移到 5）
                 keys.sortWith(
                     compareBy<IntArray> { it[0] }.thenBy { it[1] }.thenBy { it[2] }
-                        .thenBy { it[3] }
-                        .thenBy { input[it[4]].time }.thenBy { it[4] }
+                        .thenBy { it[3] }.thenBy { it[4] }
+                        .thenBy { input[it[5]].time }.thenBy { it[5] }
                 )
                 // ===== 11-28 晚：继承值**写回条目**，让全页口径统一 =====
                 //
@@ -965,11 +1008,11 @@ internal class LogGroups(
                 // 写回是幂等的（原本就带书章的行 copy 出同样的值），且 `LogEntry` 是 data class，
                 // 相等性/复制语义不受影响。排序键仍用上面算好的 keys——这里只管展示口径。
                 keys.map { k ->
-                    val e = input[k[4]]
+                    val e = input[k[5]]
                     if (e.bookName.isNotBlank()) e
                     else {
-                        val b = inheritBook[k[4]].orEmpty()
-                        val c = inheritChapter[k[4]].orEmpty()
+                        val b = inheritBook[k[5]].orEmpty()
+                        val c = inheritChapter[k[5]].orEmpty()
                         // 整份日志都推不出书章时不写回（保持空白头像系统行，由哨兵沉底）
                         if (b.isBlank() && c.isBlank()) e
                         else e.copy(bookName = b, chapterTitle = c)
