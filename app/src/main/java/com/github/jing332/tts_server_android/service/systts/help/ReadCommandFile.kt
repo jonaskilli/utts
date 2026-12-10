@@ -70,7 +70,9 @@ object ReadCommandFile {
      *                        false=从这段起连续朗读、可跨章（对应「从这段开始读」）。
      * @param purgeCache      true=先删掉该段在 U阅 侧的 wav 缓存再请求
      *                        （「重新合成」必须为 true，否则会直接播旧音频）。
-     * @return 是否写入成功
+     * @return 命令序号（`seq`），写盘失败返回 null。
+     *   12-11：改成返回 seq 而不是 Boolean——点完要靠它去比对 U阅 的回执
+     *   （见 [ReadCommandResultReader]），原来 seq 只写进 JSON、调用方拿不到。
      */
     fun writePlayFrom(
         book: String,
@@ -89,16 +91,17 @@ object ReadCommandFile {
         // 只按文本查表必然命中第一笔 ⇒ 点第 2 张卡又从段首念，正是本功能要治的病症。
         // 序号是权威键，文本只作校验；-1 = 调用方没给（旧调用方）→ 退回纯文本匹配。
         penIndex: Int = -1,
-    ): Boolean {
+    ): Long? {
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             Log.w(TAG, "writePlayFrom 参数无效: book=$book ch=$chapterTitle seg=$segIndex")
-            return false
+            return null
         }
         return runCatching {
             val d = dir()
             if (!d.exists()) d.mkdirs()
+            val seq = System.currentTimeMillis()
             val json = JSONObject().apply {
-                put("seq", System.currentTimeMillis())
+                put("seq", seq)
                 put("cmd", CMD_PLAY_FROM)
                 put("book", book)
                 put("chapterTitle", chapterTitle)
@@ -122,9 +125,9 @@ object ReadCommandFile {
                 tmp.delete()
             }
             Log.d(TAG, "writePlayFrom: $book / $chapterTitle / ch=$chapterIndex seg=$segIndex")
-            true
+            seq
         }.onFailure {
             Log.w(TAG, "writePlayFrom failed: ${it.message}")
-        }.getOrDefault(false)
+        }.getOrNull()
     }
 }

@@ -150,6 +150,16 @@ private val RE_BR_LINE = Regex("(?i)<br\\s*/?>")
 /** 富文本转纯文本用：其余标签整个删掉（DOT_MATCHES_ALL，标签可能跨行） */
 private val RE_HTML_TAG_DOTALL = Regex("(?s)<[^>]*>")
 
+/**
+ * 12-11：点 ▶ 后等 U阅 回执的时长。
+ *
+ * 取值依据：真机日志里 U阅 从收到命令到真正起播，常态 0.3~1.2 秒
+ * （06:17:04.883 命令 → 05.729 分笔定位 → 05.732 已执行）；跨章要等排版时更久，
+ * 但那种情况它会先给 ok=false 吗？——不会，等排版不算失败，所以超时只当「没响应」。
+ * 2.5 秒足够覆盖常态，又不至于让用户觉得点了没反应。
+ */
+private const val RECEIPT_TIMEOUT_MS = 2_500L
+
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
 //
@@ -280,6 +290,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 匹配条目，不再两段式开关绕弯；跳转目标直接在过滤后的列表里
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    // 12-11：点 ▶ 之后的回执等待任务。连点时取消上一次，只留最后一条提示
+    //（用户令：别叠成一串）。
+    var receiptWaitJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     // 11-18 三改（用户实拍：搜「喜欢」出 81 处，正文命中只有 2 条，全被章名噪音淹了）：
     // 命中拆成两种口径：
@@ -453,52 +466,19 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             }
         }
     )
-    // ===== 12-11：U阅 存活心跳（决定卡上画不画 ▶）=====
-    // 用户的用法是「U阅 在后台 → 切到 UTTS 点键」，所以整体无条件轮询。
-    // 间隔 3s：U阅 每 10s 写一次、本侧判活 25s；3s 足够让「杀掉 U阅 / 切到别的书」
-    // 在两三秒内反映到键上，又不必为它上 FileObserver（心跳文件永远存在但**没有事件**
-    // 可收——只在删除时才派事件，删了也不是我们关心的信号）。
-    // ⚠️ 读外部存储一律走 IO 线程（同 playingSnap 的 stall.log 教训）；
-    // UyueAliveReader 自带 mtime/size 缓存，绝大多数轮询不落盘。
-    // 只在「能否起读」这个布尔值变化时才赋值，避免每 3s 整页重组。
-    // 心跳快照：produceState 每 3s 在 IO 线程取一次，渲染侧只读这份内存值
-    //（每行每帧读外部存储会卡主线程，见 UyueAliveReader 注释）。
-    var uyueAliveSnap by remember {
-        mutableStateOf<com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader.Alive?>(null)
-    }
-    produceState(initialValue = 0, producer = {
-        val reader = com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader
-        // ===== 12-11 复核实锤必须改（rev-alive）：不能拿「书名」当签名 =====
-        // 原写法签名只含「活着 + 书名」，同书时再不复写快照；而判活是拿快照里的
-        // `atMs` **在渲染时现算** ⇒ 进页面 15~25 秒后所有 ▶ 永久消失，U阅 一直活着
-        // 也不回来（直到换书/杀进程）。所以签名必须是「**有效**快照的 (atMs, book)」：
-        //   · U阅 每 10s 写一次 ⇒ atMs 变 ⇒ 正常换代、判活始终新鲜；
-        //   · U阅 死后不再写 ⇒ 25s 后 isFresh 翻假 ⇒ effective 变 null ⇒ 签名变 ⇒
-        //     触发一次重组，键按时消失（这条正是原来漏掉的翻转）。
-        // 只在签名变化时赋值：每 3s 无条件赋值会让整页每 3s 重排（11-15 教训）。
-        var lastStamp: Pair<Long, String>? = null
-        while (true) {
-            val aliveNow = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                reader.read()
-            }
-            // 过期快照一律当「没有」——键只认新鲜心跳
-            val effective = aliveNow?.takeIf { reader.isFresh(it) }
-            val stamp = effective?.let { it.atMs to it.book }
-            if (stamp != lastStamp) {
-                lastStamp = stamp
-                uyueAliveSnap = effective
-            }
-            kotlinx.coroutines.delay(3_000)
-        }
-    })
-    // 「这张卡的书此刻能不能起读」——渲染侧每行都要问一次，只比对内存快照、不读盘。
-    // 快照为空（文件不存在/旧版 U阅/被杀）⇒ canReadFromSnapshot 返回 false ⇒ 不画 ▶。
-    val uyueCanReadFrom: (String) -> Boolean = remember(uyueAliveSnap) {
-        { book ->
-            com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader
-                .canReadFromSnapshot(uyueAliveSnap, book)
-        }
-    }
+    // ===== 12-11（用户晚定稿）：播放键常驻，改由「点击回执」负责反馈 =====
+    // 沿革，别再按老口径改回去：
+    //   · 12-11 白天定过「能做到就画这个键、做不到就不画」，判据是 U阅 的存活心跳
+    //     （UyueAliveReader：U阅 10 秒一写 + 本侧判活 25 秒 + 3 秒轮询）。
+    //   · 同一晚用户真机否掉了这条判据：跨进程采样最快也只有秒级，而 ▶ 是常驻 UI，
+    //     任何一次滞后都表现为「键在、点不动」——06:17:40 U阅 AppLog
+    //     「朗读命令书不匹配，丢弃」就是一次完全静默的失败。缩短采样只能把
+    //     「13 秒假阳性」变成「3 秒假阳性」，堵不干净。
+    //   · 用户令「干脆一直显示，只靠通知」。于是判据整体删除，键只看数据齐全；
+    //     点完用 ReadCommandResultReader 收回执，失败才提示（见 onSpeakerAction）。
+    // 顺带收益：心跳换代曾让 remember 每 10 秒产出新 lambda（LogScreen 参数变 ⇒
+    // 整页重组），这条路一并消失；「没有 ▶ 时长按试听也没了」也随键常驻恢复。
+    // ⚠️ U阅 侧仍在写 uyueAlive.json（约 100 字节/10 秒），本侧**不再读它**。
 
     // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示整撤
     //（`bottomCacheParts` 与 LogScreen 的四个 bottom* 参数一并删除）。
@@ -1158,9 +1138,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             //   阅读页单击 =「播放该段音频」、长按 =「从该段开始连续朗读」；
             //   本页手势与它相反（单击=连续朗读），所以文案必须点名动作，
             //   不能只写「朗读」，否则两边说法打架。
-            // 12-11：只有「U阅 活着且打开的就是这张卡的书」才画 ▶（见 LogScreen 参数注释）。
-            // 判据来自 UyueAliveReader 的存活心跳，渲染侧只读内存快照。
-            uyueCanReadFrom = uyueCanReadFrom,
+            // 12-11 晚：▶ 常驻（判据已删，见上方大段注释）；反馈改走点击回执。
             onSpeakerAction = { entry ->
                 com.github.jing332.tts_server_android.service.systts.help.ReadCommandFile
                     .writePlayFrom(
@@ -1200,13 +1178,30 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                                         .boldBodyOf(it).isNotBlank()
                             }
                             .indexOfFirst { it === entry },
-                    ).let { ok ->
-                        // 12-11：键**只在能读时**才画（判据见 LogScreen 参数 uyueCanReadFrom），
-                        // 所以这里不需要「U阅 没开 / 是别的书」那类解释——能给到这里的就两种情况：
-                        // 写入成功（正常没提示，用户要的是安静）或写入失败（必须说）。
-                        // 历史上这里先是无脑「已通知」，后加过三档解释文案；两版都撤：
-                        // 判据前移到画键之后，"点了才发现不行"这条路径已经不存在了。
-                        if (!ok) context.toast("操作失败：无法写入朗读命令")
+                    ).let { seq ->
+                        if (seq == null) {
+                            context.toast("操作失败：无法写入朗读命令")
+                        } else {
+                            // ===== 12-11（用户晚定稿）：点完要回执 =====
+                            // 现在三种情况各一句人话，其余不吭声：
+                            //   · 2.5 秒没回执 → U阅 没在运行/没收到；
+                            //   · ok=false + 书名 → 它打开了别的书（06:17:40 那条静默失败）；
+                            //   · ok=true → 安静（用户要的就是成功时不吵）。
+                            receiptWaitJob?.cancel()
+                            receiptWaitJob = scope.launch {
+                                val receipt = com.github.jing332.tts_server_android.service.systts
+                                    .help.ReadCommandResultReader.await(seq, RECEIPT_TIMEOUT_MS)
+                                when {
+                                    receipt == null ->
+                                        context.toast("U阅 没响应，可能没在运行")
+                                    !receipt.ok && receipt.book.isNotBlank() ->
+                                        context.toast("U阅 现在打开的是《${receipt.book}》，没能从这本起读")
+                                    !receipt.ok ->
+                                        context.toast("U阅 没能从这段开始读")
+                                    else -> Unit
+                                }
+                            }
+                        }
                     }
             },
             // 长按：播放本段音频（原「试听这一段」动作原样搬过来）。
