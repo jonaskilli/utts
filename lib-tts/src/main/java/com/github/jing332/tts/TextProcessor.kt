@@ -27,10 +27,15 @@ internal class TextProcessor(val context: SynthesizerContext) : ITextProcessor {
         paraIndex: Int,
         paraTotal: Int,
     ): Result<List<TextSegment>, TextProcessorError> {
-        return StringUtils.splitSentences(text).map {
+        val parts = StringUtils.splitSentences(text)
+        // 12-10：本段切成了几笔、每笔是第几笔，**只在这里知道**，故在此打上 paraSeq。
+        // 下游（AbstractMixSynthesizer 的并发批次/串行队列、重试与兜底递归）一律原样透传，
+        // 不许按「list 下标」重算——批量提交多段时 list 下标是"批次位置"，不是"段内笔序"。
+        return parts.mapIndexed { i, part ->
             TextSegment(
-                text = it, tts = configs.values.random(),
+                text = part, tts = configs.values.random(),
                 paraIndex = paraIndex, paraTotal = paraTotal,
+                paraSeq = i + 1, paraSeqTotal = parts.size,
             )
         }.run { Ok(this) }
     }

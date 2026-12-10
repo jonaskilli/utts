@@ -123,6 +123,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         private val REQ_MDC_KEYS = listOf(
             "configId", "roleName", "bookName", "chapterTitle",
             "reqId", "paraIndex", "paraTotal",
+            // 12-10：段内笔序（见 RequestPayload.paraSeq）。放进白名单是为了让 finally
+            // 的摘除也覆盖它——漏摘会把上一笔的笔序带给下一行，正是 12-06 修过的同型缺陷。
+            "paraSeq",
         )
         /** 12-06：在途请求登记表上限。见 inflightReqs 注释（防引擎挂死时无限增长）。 */
         private const val MAX_INFLIGHT_REQ = 32
@@ -1188,6 +1191,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     org.slf4j.MDC.put("reqId", request.reqId)
                 if (request.paraIndex >= 0)
                     org.slf4j.MDC.put("paraIndex", request.paraIndex.toString())
+                // 12-10：本段被切成多笔时写笔序（1-based）。单笔段（paraSeqTotal<=1）不写，
+                // 落盘该列为空 → 解析成 0 → 渲染不标「47-2」，与改前的「47」一致。
+                if (request.paraSeq > 0 && request.paraSeqTotal > 1)
+                    org.slf4j.MDC.put("paraSeq", request.paraSeq.toString())
                 if (request.paraTotal > 0)
                     org.slf4j.MDC.put("paraTotal", request.paraTotal.toString())
             }
@@ -1593,6 +1600,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             org.slf4j.MDC.put("paraIndex", e.request.paraIndex.toString())
                         if (e.request.paraTotal > 0)
                             org.slf4j.MDC.put("paraTotal", e.request.paraTotal.toString())
+                        // 12-10：段内笔序，口径与 withRequestMdc 完全相同（单笔段不写）
+                        if (e.request.paraSeq > 0 && e.request.paraSeqTotal > 1)
+                            org.slf4j.MDC.put("paraSeq", e.request.paraSeq.toString())
                         // 11-13：登记在途请求 id —— 被打断时（破窗/onStop）据此补「已取消」子行
                         // 12-06：改为登记到表里（并发批次的多笔都要留下，不再后一笔盖掉前一笔）
                         trackInflight(e.request.reqId, logBook, logChapter)

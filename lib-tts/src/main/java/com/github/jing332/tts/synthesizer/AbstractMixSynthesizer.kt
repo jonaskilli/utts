@@ -340,6 +340,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 重试/备用递归原样带——失败链上的日志段号不能丢。
         paraIndex: Int = -1,
         paraTotal: Int = 0,
+        // 12-10：段内笔序（见 RequestPayload 注释）。同样是**递归原样透传**——
+        // 重试/兜底仍属于同一笔，笔序不许变，否则日志会把一次失败拆成两笔。
+        paraSeq: Int = 0,
+        paraSeqTotal: Int = 0,
         // 11-16（段序保序）：并发批次的段序闸门与段下标。重试/备用递归必须原样透传，
         // 否则失败链上的事件会绕过闸门直发，行序又乱回去。
         eventGate: SegmentEventGate? = null,
@@ -362,6 +366,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             reqId = reqId.ifEmpty { "r" + System.identityHashCode(params).toString(36) + System.nanoTime().toString(36).takeLast(6) },
             paraIndex = paraIndex,
             paraTotal = paraTotal,
+            paraSeq = paraSeq,
+            paraSeqTotal = paraSeqTotal,
             eventGate = eventGate,
             segmentKey = segmentKey,
         )
@@ -427,6 +433,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,
                     paraIndex = paraIndex, paraTotal = paraTotal,
+                    paraSeq = paraSeq, paraSeqTotal = paraSeqTotal,
                     // 11-16：重试/备用递归原样透传闸门，否则失败链事件绕过闸门直发
                     eventGate = eventGate, segmentKey = segmentKey,
                     // 12-09：兜底也吃段预算——它是这个段的一部分，不是另起一段
@@ -449,6 +456,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     bookName = bookName, chapterTitle = chapterTitle,
                     reqId = request.reqId,
                     paraIndex = paraIndex, paraTotal = paraTotal,
+                    paraSeq = paraSeq, paraSeqTotal = paraSeqTotal,
                     // 11-16：重试递归同样透传闸门与段号
                     eventGate = eventGate, segmentKey = segmentKey,
                     // 12-09：重试**共享**段预算——否则每次重试都重置计时，
@@ -749,6 +757,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         chapterTitle = segment.chapterTitle,
                         paraIndex = segment.paraIndex,
                         paraTotal = segment.paraTotal,
+                        paraSeq = segment.paraSeq,
+                        paraSeqTotal = segment.paraSeqTotal,
                         segmentDeadlineMs = segmentDeadlineMs,
                     )
                     true
@@ -840,6 +850,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                                 chapterTitle = segment.chapterTitle,
                                 paraIndex = segment.paraIndex,
                                 paraTotal = segment.paraTotal,
+                                paraSeq = segment.paraSeq,
+                                paraSeqTotal = segment.paraSeqTotal,
                                 eventGate = eventGate,
                                 segmentKey = index,
                                 segmentDeadlineMs = segmentDeadlineMs,

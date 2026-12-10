@@ -41,6 +41,10 @@ data class LogEntry(
     // paraIndex 0-based；paraIndex<0 = 没带（旧格式行/子行占位），渲染不标。
     val paraIndex: Int = -1,
     val paraTotal: Int = 0,
+    // 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」）：
+    // 段内笔序（1-based），0 = 本段只有一笔或旧日志没带 → 渲染只标「47/100」。
+    // 落盘在 logback 的 %X{paraSeq} 列（第 11 列，正文前一列），由 TextProcessor 分句时打上。
+    val paraSeq: Int = 0,
     // 11-21：本笔是后台预加载（跨章备货/单段 preload_only）。落盘侧 MDC 带入，
     // 渲染层据此让预加载卡**不参与**吸顶「跟随滚动」与「正在朗读」匹配——
     // 卡本身照常显示（用户要看到正文），只是不让它把吸顶章名/朗读高亮带跑。

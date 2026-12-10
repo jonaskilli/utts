@@ -107,6 +107,10 @@ class TtsLogViewModel : ViewModel() {
         private val RE_LOG_11 = Regex(
             "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(.*)$"
         )
+        /** 12-10：12 段式（末尾 isPreload 之后多一列 paraSeq）。只在段数命中时使用。 */
+        private val RE_LOG_12 = Regex(
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*)$"
+        )
         private val RE_LOG_7 = Regex(
             "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
         )
@@ -948,7 +952,9 @@ class TtsLogViewModel : ViewModel() {
         // （12-08 实测：system_tts.log 1500 行里 1383 行是这种，快路径只剩 7.8% 命中。）
         // 整行 split 没有这个问题：`"a | b |  |  | c".split(" | ")` 的空字段是如实切出来的。
         // limit=11 = 11 段式的列数上限；「正文永远在最后一列」保证正文里的 ` | ` 不会被切开。
-        val p = line.split(" | ", limit = 11)
+        // 12-10：limit 从 11 提到 12——logback pattern 末尾多了一列 %X{paraSeq}。
+        // 老行（11 列及更少）不受影响：段数判据仍是「先认 12 段式、再 11 段式、再 10 段式」。
+        val p = line.split(" | ", limit = 12)
         if (p.size < 7) return null
         val time = p[0].trim()
         if (!RE_TIME_FULL.matches(time)) return null
@@ -970,6 +976,7 @@ class TtsLogViewModel : ViewModel() {
             paraIndex: Int = -1,
             paraTotal: Int = 0,
             isPreload: Boolean = false,
+            paraSeq: Int = 0,
         ): LogEntry = LogEntry(
             level = level.toLogLevel(),
             time = time,
@@ -981,24 +988,54 @@ class TtsLogViewModel : ViewModel() {
             reqId = reqId,
             paraIndex = paraIndex,
             paraTotal = paraTotal,
+            paraSeq = paraSeq,
             isPreload = isPreload,
             indent = indent,
         )
 
-        // 11 段式：11-21 起（末尾多一列 isPreload）。四列都要自洽才认——这与原代码
-        // 「r1 先于 r2、且 r1 靠 reqId/para 三列认出来」是同一个判据，不许放宽：
-        // 放宽会把「正文里含 ` | ` 的 7 段式行」误吞成 11 段式。
-        if (p.size == 11) {
+        // 12 段式：12-10 起（isPreload 之后再一列 paraSeq）。判据与 11 段式逐条同源，
+        // **只多要求一列 paraSeq 为数字或空**；校验不过就继续往下当 11 段式处理。
+        // 这样老日志（11 列）走得通，正文里含 ` | ` 的行也不会被误吞（与 11 段式同风险等级）。
+        if (p.size == 12) {
             val reqId = p[6].trim()
             val paraSeg = p[7].trim()
             val totalSeg = p[8].trim()
             val preloadSeg = p[9].trim()
+            val seqSeg = p[10].trim()
+            val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
+                (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
+                (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null) &&
+                (preloadSeg.isEmpty() || preloadSeg == "true") &&
+                (seqSeg.isEmpty() || seqSeg.toIntOrNull() != null)
+            if (ok) return build(
+                message = p[11],
+                reqId = reqId,
+                paraIndex = paraSeg.toIntOrNull() ?: -1,
+                paraTotal = totalSeg.toIntOrNull() ?: 0,
+                isPreload = preloadSeg == "true",
+                paraSeq = seqSeg.toIntOrNull() ?: 0,
+            )
+        }
+        // 11 段式：11-21 起（末尾多一列 isPreload）。四列都要自洽才认——这与原代码
+        // 「r1 先于 r2、且 r1 靠 reqId/para 三列认出来」是同一个判据，不许放宽：
+        // 放宽会把「正文里含 ` | ` 的 7 段式行」误吞成 11 段式。
+        //
+        // ⚠️ 12-10：`p.size == 12` 但上面 12 段式校验没过时，**必须重按 11 列再切一次**。
+        // 原因：老 11 段式行若正文里带 ` | `，limit=12 会把它切成 12 段（第 11 段成了正文开头），
+        // 只判 `p.size == 11` 就会直接漏到 7 段式兜底，正文前面糊上几根空列。
+        // 真机样本：`… |  |  |  |  | 消息里 | 有竖线` 这类 MDC 全空行。
+        val p11 = if (p.size == 12) line.split(" | ", limit = 11) else p
+        if (p11.size == 11) {
+            val reqId = p11[6].trim()
+            val paraSeg = p11[7].trim()
+            val totalSeg = p11[8].trim()
+            val preloadSeg = p11[9].trim()
             val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
                 (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
                 (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null) &&
                 (preloadSeg.isEmpty() || preloadSeg == "true")
             if (ok) return build(
-                message = p[10],
+                message = p11[10],
                 reqId = reqId,
                 paraIndex = paraSeg.toIntOrNull() ?: -1,
                 paraTotal = totalSeg.toIntOrNull() ?: 0,
@@ -1006,15 +1043,17 @@ class TtsLogViewModel : ViewModel() {
             )
         }
         // 九段式（11-21 加 isPreload 之前的历史行）：10 列，最后是正文
-        if (p.size == 10) {
-            val reqId = p[6].trim()
-            val paraSeg = p[7].trim()
-            val totalSeg = p[8].trim()
+        // 10 段式：同 11 段式，用重切后的 p11 判断（理由见上）
+        val p10 = if (p11.size == 12) line.split(" | ", limit = 10) else p11
+        if (p10.size == 10) {
+            val reqId = p10[6].trim()
+            val paraSeg = p10[7].trim()
+            val totalSeg = p10[8].trim()
             val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
                 (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
                 (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null)
             if (ok) return build(
-                message = p[9],
+                message = p10[9],
                 reqId = reqId,
                 paraIndex = paraSeg.toIntOrNull() ?: -1,
                 paraTotal = totalSeg.toIntOrNull() ?: 0,
@@ -1023,7 +1062,12 @@ class TtsLogViewModel : ViewModel() {
         // 其余（7~9 段，或上面校验没过的）：一律按 r2 的 7 段式解释——
         // `§书 | 章 | 正文`，正文从第 7 列起全量重组（正文里含的 ` | ` 原样拼回）。
         // limit=11 保证只有最后一列含 ` | `，join 回去与原文逐字相同。
-        return build(message = p.drop(6).joinToString(" | "))
+        // 7 段兜底：**重新按 limit=7 切**再重组正文。
+        // 12-10 引入 12 列切分后，直接用 p.drop(6) 会把中间几个空列糊进正文
+        // （实测：` |  |  |  | 消息里 | 有竖线`）。limit=7 保证只有最后一列含 ` | `。
+        return build(
+            message = line.split(" | ", limit = 7).drop(6).joinToString(" | ")
+        )
     }
 
     private fun toLogEntry(line: String): LogEntry {
@@ -1079,6 +1123,25 @@ class TtsLogViewModel : ViewModel() {
         // 「 | 数字 | 数字 | 正文」；为兼容 reqId 老格式（reqId 后直接是正文），
         // para 两段整体可选：先试八段新式，不中再落回六段老式。
         // 12-08：正则改为常量（原先写在函数体里，每行都重编译一次，见 companion 里的实测数据）
+        // 12-10：12 段式先认（比 11 段式多一列 paraSeq；11 段式正则的 `(.*)$` 会把
+        // 「数字 | 正文」整段吞成正文，故必须先试 12 段式，否则新行的笔序列会变成正文开头）。
+        RE_LOG_12.find(line)?.let { m ->
+            return LogEntry(
+                level = m.groupValues[2].toLogLevel(),
+                time = m.groupValues[1],
+                message = m.groupValues[12],
+                configId = m.groupValues[3].toLongOrNull() ?: 0L,
+                roleName = m.groupValues[4],
+                bookName = m.groupValues[5],
+                chapterTitle = m.groupValues[6],
+                reqId = m.groupValues[7],
+                paraIndex = m.groupValues[8].toIntOrNull() ?: -1,
+                paraTotal = m.groupValues[9].toIntOrNull() ?: 0,
+                isPreload = m.groupValues[10] == "true",
+                paraSeq = m.groupValues[11].toIntOrNull() ?: 0,
+                indent = if (isAcquiredSuffix) 1 else 0,
+            )
+        }
         RE_LOG_11.find(line)?.let { m ->
             return LogEntry(
                 level = m.groupValues[2].toLogLevel(),

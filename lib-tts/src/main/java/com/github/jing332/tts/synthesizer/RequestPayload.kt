@@ -20,6 +20,12 @@ data class RequestPayload(
     // 经 SystemTtsService 读出随 MDC 落盘。两者皆 -1/0 = 旧版 U阅没带，日志不标段号。
     val paraIndex: Int = -1,
     val paraTotal: Int = 0,
+    // 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」）：
+    // 段内笔序（1-based）与本段总笔数，由 TextProcessor 分句时打上，透传到日志列。
+    // 0/0 = 旧调用方/单笔未分段 → 日志不标笔序（与改前逐字节一致）。
+    // ⚠️ 不能用 segmentKey 代替：批量提交多段时 segmentKey 是"批次位置"，不是"段内笔序"。
+    val paraSeq: Int = 0,
+    val paraSeqTotal: Int = 0,
     // 11-16（段序保序）：本笔所属的**段序闸门**与段下标。
     //
     // null = 未开并发/单段路径 → 事件直发，行为与改动前逐字节一致。

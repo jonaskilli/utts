@@ -4299,10 +4299,15 @@ private fun requestTextOf(e: LogEntry): String =
  * 11-21：段号文案 **N/M**（老日志只有段号时退化为 N，无段号为空串）。
  * 渲染与「段号固定槽」的槽宽实测共用这一份口径，别再各写一套。
  */
-internal fun segLabelOf(e: LogEntry): String =
-    if (e.paraIndex < 0) ""
-    else if (e.paraTotal > 0) "${e.paraIndex + 1}/${e.paraTotal}"
-    else "${e.paraIndex + 1}"
+internal fun segLabelOf(e: LogEntry): String {
+    if (e.paraIndex < 0) return ""
+    // 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」）：
+    // 本段有多笔时标成「47-2/100」——连字符不用小数点，避免被读成「47.2」这个小数；
+    // 也不同于斜杠，一眼能分出「段号-笔序」与「段号/总段数」两个层级。
+    // 单笔段 / 旧日志（paraSeq=0）仍标「47/100」，与改前逐字一致。
+    val head = if (e.paraSeq > 0) "${e.paraIndex + 1}-${e.paraSeq}" else "${e.paraIndex + 1}"
+    return if (e.paraTotal > 0) "$head/${e.paraTotal}" else head
+}
 
 /** 失败条只留「错误提示」那一段：服务端原文形如「错误串<br><b>正文</b><br>发音人」，
  *  正文与发音人现由卡头按普通卡样式显示（12-09 用户令），错误行里再画一遍就是重复。 */
