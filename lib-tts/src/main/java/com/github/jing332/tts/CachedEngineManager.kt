@@ -1,6 +1,7 @@
 package com.github.jing332.tts
 
 import android.content.Context
+import com.github.jing332.database.DatabaseManager
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.database.entities.systts.source.TextToSpeechSource
@@ -277,7 +278,10 @@ object CachedEngineManager :
 
     /**
      * 该源是否允许同时存在多个引擎实例。
-     * 只看插件表标记；规则来源与判定依据见 DatabaseManager.MIGRATION_35_36。
+     *
+     * 12-11：判定改成**每次现算**（白名单常驻代码 ∪ DB 覆盖标记），不再只看插件表标记——
+     * 只看 DB 时，全新安装（迁移不执行）或重新导入/更新插件（REPLACE 回默认 false）
+     * 都会把白名单静默抹掉、让主力插件退化成串行。见 DatabaseManager.isParallelSafePlugin。
      * 非插件源（本机引擎等）一律单实例。
      */
     private fun isParallelSafe(source: TextToSpeechSource): Boolean {
@@ -285,7 +289,10 @@ object CachedEngineManager :
         val plugin = pluginSource.plugin ?: runCatching {
             dbm.pluginDao.getMetaByPluginId(pluginSource.pluginId)
         }.getOrNull()
-        return plugin?.allowParallel == true
+        return DatabaseManager.isParallelSafePlugin(
+            pluginSource.pluginId,
+            plugin?.allowParallel == true,
+        )
     }
 
     /**

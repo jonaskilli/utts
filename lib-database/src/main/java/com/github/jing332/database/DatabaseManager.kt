@@ -273,7 +273,10 @@ abstract class DatabaseManager : RoomDatabase() {
          */
         val MIGRATION_35_36 = object : Migration(35, 36) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 表不存在说明是全新库（Room 会直接建到最新版本），无需补列
+                // 表不存在说明是全新库（Room 会直接建到最新版本），无需补列。
+                // 12-11 起这也不再有副作用：可并行判定改成每次现算
+                //（DatabaseManager.isParallelSafePlugin，白名单常驻代码），
+                // 本迁移灌的 1 只是「旧库里的覆盖标记」，灌不到也不影响判定。
                 val hasTable = db.query(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='Plugin'"
                 ).use { it.moveToFirst() }
@@ -284,6 +287,26 @@ abstract class DatabaseManager : RoomDatabase() {
                 }
             }
         }
+
+        /**
+         * 「这个插件能不能同时跑多笔」的**唯一判定入口**（12-11 用户选「每次现算」）。
+         *
+         * 判据 = 代码内白名单 ∪ DB 覆盖标记，两者取或：
+         * - 白名单：11-15 实读插件 JS 判出来的（见下 PARALLEL_SAFE_PLUGIN_IDS）。
+         *   **常驻代码**，所以重装 App、重新导入、升级插件都不会丢 —— 这正是本次改动的因：
+         *   12-11 复核发现白名单只由 MIGRATION_35_36 一次性灌进 DB，而
+         *   ①全新安装时 Room 直接建最新表、**迁移不执行** → 一条都没灌；
+         *   ②导入/更新插件走 `Plugin(code=…)` 新建对象 + insert(REPLACE)，
+         *     或 `meta.copy(id=…)`，两者都带默认 allowParallel=false → 已灌的标记被抹平。
+         *   两种路径都会让主力插件静默退化成「串行」（只慢不坏，所以一直没被发现）。
+         * - DB 标记 allowParallel：保留，用于以后「插件详情里手动允许并行」，
+         *   以及旧库里已经灌好的 1（不重算、不迁移，少一次改库风险）。
+         *
+         * 判错的代价不对称（同 MIGRATION_35_36 注释）：误判可并行 → 撞 WS 卡死 15s；
+         * 误判串行 → 只是慢。故未判定插件默认 false，走串行。
+         */
+        fun isParallelSafePlugin(pluginId: String, dbAllow: Boolean): Boolean =
+            dbAllow || pluginId in PARALLEL_SAFE_PLUGIN_IDS
 
         /**
          * 11-15 判定：每请求自建连接/局部状态、无模块级共享 WS 或忙标志的插件。

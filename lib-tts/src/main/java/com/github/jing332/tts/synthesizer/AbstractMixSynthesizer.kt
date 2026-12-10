@@ -4,6 +4,7 @@ import androidx.annotation.MainThread
 import android.os.SystemClock
 import com.drake.net.utils.withMain
 import com.github.jing332.common.utils.toByteArray
+import com.github.jing332.database.DatabaseManager
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.SynthesizerContext
@@ -867,8 +868,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             var lastNonPoolable = -1
             list.forEachIndexed { i, seg ->
                 val pluginSource = seg.tts.source as? PluginTtsSource ?: return@forEachIndexed
-                // 池化插件并行是安全的（每请求自建连接、无共享状态），保持并行
-                val parallelSafe = pluginSource.plugin?.allowParallel == true
+                // 池化插件并行是安全的（每请求自建连接、无共享状态），保持并行。
+                // 12-11：判定走 DatabaseManager.isParallelSafePlugin（白名单常驻代码 ∪ DB 标记），
+                // 不再只看 DB 的 allowParallel——那样重装/重导插件会把白名单抹掉、静默退化成串行。
+                val parallelSafe = DatabaseManager.isParallelSafePlugin(
+                    pluginSource.pluginId,
+                    pluginSource.plugin?.allowParallel == true,
+                )
                 if (parallelSafe) return@forEachIndexed
                 if (lastNonPoolable >= 0) samePluginPrev[i] = lastNonPoolable
                 lastNonPoolable = i
