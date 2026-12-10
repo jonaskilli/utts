@@ -242,6 +242,21 @@ internal class DefaultResultProcessor(
             // 取流阶段落一条独立标记：取流挂死时（插件不写字节）只有这行能证明"它进来了"，
             // 锁内那条 req= 要等解码开始才打，挂死时看不到。
             logger.debug { "fetch begin: ${request.text.take(30)}" }
+            // ===== 12-10 晚取证（只加日志，不改任何行为）=====
+            // 真机 12-10 全天 15 笔死在同一形态：插件的 WS 三条消息全发完、`JsBridgeInputStream
+            // close` 也打了，但锁内那条 `req=` **永不出现**，一路干等 20 秒外层超时。
+            // 11:26:43 / 11:27:06 / 18:01:52 / 18:02:13 都是它，且 18:01 那次是
+            // `concurrency=1, segments=1`（单笔、零并发）——已排除并发假设。
+            //
+            // 卡点只可能在三段之一，这条日志（连同下面 readBytes begin/done）把三段分开：
+            //   ① 有 close、无 readBytes begin ⇒ 卡在取流返回前的 handleAudioResult
+            //      （URL 下载 / NativeResponse 的 body 流，外层 closeOnCancel 关的是 ins，
+            //       关不到真正在读的那条流）；
+            //   ② 有 readBytes begin、无 done ⇒ 卡在阻塞读本身（服务器不给完数据）；
+            //   ③ 有 done、无 req= ⇒ 卡在 dispatchOrdered（段序闸门排队）。
+            // 流类型是关键线索：JsBridgeInputStream 是桥接流（close 能唤醒），
+            // 其余（OkHttp body / ByteArrayInputStream）close 唤不醒阻塞读。
+            logger.debug { "fetch stream: kind=${ins.javaClass.simpleName}" }
             // 桥接流的 PCM 格式声明必须在 getAudioStream 包装/读尽前取出(非流式模式会重建流)
             val bridgePcmFormat = (ins as? JsBridgeInputStream)?.streamFormat
             val stream = getAudioStream(ins, request, requestCostMs)
@@ -615,8 +630,12 @@ internal class DefaultResultProcessor(
     } else {
         try {
             ins.use {
+                // 12-10 晚取证：begin 有、done 没有 = 卡在阻塞读本身（见 processStream 里的判据说明）。
+                // 这两行只在非流式模式打，量很小（每笔两条），不影响日志体积判断。
+                logger.debug { "readBytes begin: kind=${ins.javaClass.simpleName}" }
                 val bytes: ByteArray
                 val cost = measureTimeMillis { bytes = it.readBytes() }
+                logger.debug { "readBytes done: size=${bytes.size}, cost=${cost}ms" }
                 // 请求段(插件内部下载) + 读流段(body下载) 相加：
                 // ByteArray型插件前段为主、流式插件后段为主，两种形态都得到完整真实耗时
                 dispatchOrdered(
