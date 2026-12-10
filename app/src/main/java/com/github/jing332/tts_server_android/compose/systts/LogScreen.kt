@@ -1267,48 +1267,27 @@ internal class LogGroups(
                     }
                     -1
                 }
-                val startsAsStandby = standbyPrevIdx >= 0
+                // ===== 12-11（用户定稿）：兜底那一笔的判定凭据 =====
+                // 判据一：本 reqId 链里出现过「使用兜底发音人」介绍行（它现在暂存在
+                //   pendingStandby，不再挂到原音色失败卡上，所以那条卡的 standby 标记
+                //   已经不可靠）——这是「换过音色」最直接的证据。
+                // 判据二（旧日志/介绍行缺失时）：倒序找到带兜底标记的组。
+                val startsAsStandby =
+                    pendingStandby.containsKey(list[requestIdx].reqId) || standbyPrevIdx >= 0
                 closeCard()
-                // ===== 12-10 夜（用户定稿「兜底那一笔当卡头」）=====
-                // 兜底请求行因 configId 变化被 reopenSameSegmentCard 拒掉，走到这里开新卡。
-                // 此时上一张（原音色的失败卡）已经由 closeCard 收进 raw 末尾，把它**吸收**：
-                //   · 只搬成员行与失败主体（【不搬旧请求行】——用户要的就是一行请求音频）；
-                //   · 卡头随之变成兜底音色，成员区按真实顺序显示「第1次 超时 → 使用兜底发音人」；
-                //   · 失败丸靠 members 里的 ERROR 行重新算出来（failIdxList 只认 members/absorbError）。
-                // 判据：上一张确实挂着兜底标记（startsAsStandby）、且时间窗内——否则不吸收，
-                // 退化成「两张卡」也比把无关卡吞掉好。
-                var absorbedMembers: List<Int> = emptyList()
-                var absorbedFailed = false
-                if (startsAsStandby) {
-                    // 精确摘上面找到的那一张（不能 indexOfLast，并发下末项可能不是它）
-                    val prevIdx = standbyPrevIdx
-                    if (prevIdx in raw.indices) {
-                        // standbyPrevIdx 只可能是 Group 的下标（上面回溯时已 as? 过滤）
-                        val prev = raw[prevIdx] as Item.Group
-                        val ph = list.getOrNull(prev.head)
-                        if (ph != null && withinSeconds(ph.time, list[requestIdx].time, 120)) {
-                            absorbedFailed = failedHeads.contains(prev.head)
-                            raw.removeAt(prevIdx)
-                            failedHeads.remove(prev.head)
-                            absorbedMembers = (prev.members +
-                                (if (prev.absorbError >= 0) listOf(prev.absorbError)
-                                else emptyList()))
-                                // 按**条目下标**排序 = 按日志真实先后排序。
-                                // 必须排：失败主体原本在 absorbError（不跟 members 一起走），
-                                // 直接拼接会让「使用兜底发音人」排在「第1次 超时」前面，
-                                // 而真实顺序是「先超时、才切兜底」（用户明确要求顺序要对）。
-                                .sorted()
-                        }
-                    }
-                }
+                // 12-11（用户定稿）：这里**不做吸收**——兜底是另起一张卡（见下方说明）。
                 groupHasStandby = startsAsStandby
                 head = requestIdx
-                if (absorbedMembers.isNotEmpty()) members = ArrayList(absorbedMembers)
-                if (absorbedFailed) groupFailed = true
-                // 12-10 夜：本笔之前先落盘的兜底/占位过程行补进成员区（见 pendingStandby）。
-                // 顺序仍对：它们比请求行早，但渲染在成员区里，读起来就是「这笔换过音色」。
+                // ===== 12-11（用户定稿）：兜底是**另一张卡**，不吸收原音色那张 =====
+                // 用户原话：「第一次失败，第二次触发兜底，兜底那就是换了发音人，所以需要
+                // 另起卡，所以第一张卡是失败，第二张卡是兜底+成功，然后这个第二张卡下面
+                // 还有一个兜底的介绍，比如说他用什么音色，duihuaB 这种。」
+                // ⇒ 卡①=原音色失败卡（只有失败丸）；卡②=兜底那一笔（兜底+成功两丸），
+                //    卡内成员区放「使用兜底发音人：A → B」这条介绍。
+                // 所以这里**不做吸收**，只把暂存的兜底介绍行补进本卡。
+                // 补挂只在「本卡就是兜底那一笔」时做（否则会挂到前面那张原音色卡上）。
                 val newReqId = list[requestIdx].reqId
-                if (newReqId.isNotEmpty()) {
+                if (newReqId.isNotEmpty() && startsAsStandby) {
                     pendingStandby.remove(newReqId)?.let {
                         members.add(it)
                         groupHasStandby = true
@@ -1382,6 +1361,23 @@ internal class LogGroups(
                 // 「使用备用发音人」是用户显式勾选的替补，语义不同，不能共用一枚丸。
                 val isStandby = txt.startsWith("使用兜底发音人")
                 val isSkip = txt.contains("空音频占位")
+                // ===== 12-11（用户定稿「兜底要另起卡，介绍行落在兜底那张卡下面」）=====
+                // 这条介绍行描述的是**下一张卡**（换了音色那张），不是它前面那张原音色失败卡。
+                // 落盘顺序（闸门修好后）是：原音色请求 → 失败 → 兜底介绍 → 兜底请求 → 成功。
+                // 所以它到达时原音色卡刚好已收口——若按同 reqId 直接挂进去就会挂错卡。
+                // 处理：
+                //   · 兜底那一笔的卡已经开了（head>=0 且本卡带兜底标记）⇒ 直接挂进去；
+                //   · 否则先暂存，等兜底请求行 openCard 时补挂（那时才确定它属于哪张卡）。
+                if (isStandby) {
+                    if (head >= 0 && groupHasStandby) {
+                        members.add(idx)
+                        return true
+                    }
+                    if (e.reqId.isNotEmpty()) {
+                        pendingStandby[e.reqId] = idx
+                        return true
+                    }
+                }
                 if (head >= 0) {
                     members.add(idx)
                     if (isStandby) groupHasStandby = true
