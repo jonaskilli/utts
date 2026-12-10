@@ -1104,10 +1104,20 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         // 12-09（复核必修1）：本卡在同段候选卡里的**序**（0-based = 笔序）。
                         // 段内两笔文本可能完全相同（例如两句「嗯。」），只靠文本查表
                         // 必然命中第一笔 ⇒ 点第 2 张又从段首念。序号是权威键。
-                        // 口径 = 日志里同书同章同段、indent==0、正文非空的主行，按先后排；
-                        // 与日志页点亮用的 entryIdxList2 同一份数据。
                         // 找不到本卡（不是主行/对象不是同一实例）→ -1，U阅 退回纯文本匹配。
-                        penIndex = displayLogs
+                        //
+                        // ===== 12-11（研究「段内每笔顺序」时查出的第二处消费者）=====
+                        // 笔序**优先直接用 paraSeq - 1**，不再靠「候选卡下标」：
+                        //   · segmap 的 segments 就是按笔序写的（AbstractMixSynthesizer 顺序回填
+                        //     `SegmentEnd(index, …)` 的 index = 批内笔下标），U阅 startMsOfPen
+                        //     正是按下标取 + 笔文本校验 ⇒ paraSeq-1 与它一一对应；
+                        //   · 旧「候选下标」取自 displayLogs——那是**按时间**排的原始列表，
+                        //     而卡面顺序是 LogGroups.build 重排后的（12-11 起段内按笔序）。
+                        //     同段两笔并发派出、时间同毫秒时两者可能相反 ⇒ 「点第 1 笔却从
+                        //     第 2 笔起读」。paraSeq 不受任何排序影响，是唯一稳定键。
+                        //   旧日志（无 paraSeq 列，恒 0）仍走原下标兜底。
+                        penIndex = if (entry.paraSeq > 0) entry.paraSeq - 1
+                        else displayLogs
                             .filter {
                                 it.indent == 0 && it.bookName == entry.bookName &&
                                     it.chapterTitle == entry.chapterTitle &&
