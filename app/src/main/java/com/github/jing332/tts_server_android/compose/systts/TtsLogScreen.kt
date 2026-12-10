@@ -468,18 +468,25 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     }
     produceState(initialValue = 0, producer = {
         val reader = com.github.jing332.tts_server_android.service.systts.help.UyueAliveReader
-        // 12-11：上一轮心跳签名（"1"+书名 / "0"）。只在签名变化时赋值——
-        // 每 3s 无条件赋值会让整页每 3s 重排一次（同 11-15 心跳重组的教训）：
-        // 心跳字段本身每 10s 都会变，直接判「对象不同」等于每轮都重组。
-        var lastSig: String? = null
+        // ===== 12-11 复核实锤必须改（rev-alive）：不能拿「书名」当签名 =====
+        // 原写法签名只含「活着 + 书名」，同书时再不复写快照；而判活是拿快照里的
+        // `atMs` **在渲染时现算** ⇒ 进页面 15~25 秒后所有 ▶ 永久消失，U阅 一直活着
+        // 也不回来（直到换书/杀进程）。所以签名必须是「**有效**快照的 (atMs, book)」：
+        //   · U阅 每 10s 写一次 ⇒ atMs 变 ⇒ 正常换代、判活始终新鲜；
+        //   · U阅 死后不再写 ⇒ 25s 后 isFresh 翻假 ⇒ effective 变 null ⇒ 签名变 ⇒
+        //     触发一次重组，键按时消失（这条正是原来漏掉的翻转）。
+        // 只在签名变化时赋值：每 3s 无条件赋值会让整页每 3s 重排（11-15 教训）。
+        var lastStamp: Pair<Long, String>? = null
         while (true) {
             val aliveNow = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 reader.read()
             }
-            val sig = if (aliveNow != null && reader.isFresh(aliveNow)) "1" + aliveNow.book else "0"
-            if (sig != lastSig) {
-                lastSig = sig
-                uyueAliveSnap = aliveNow
+            // 过期快照一律当「没有」——键只认新鲜心跳
+            val effective = aliveNow?.takeIf { reader.isFresh(it) }
+            val stamp = effective?.let { it.atMs to it.book }
+            if (stamp != lastStamp) {
+                lastStamp = stamp
+                uyueAliveSnap = effective
             }
             kotlinx.coroutines.delay(3_000)
         }

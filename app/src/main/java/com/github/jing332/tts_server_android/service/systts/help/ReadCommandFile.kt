@@ -25,8 +25,13 @@ import java.io.File
  * 写 JSON 到 `<ruleId>/readCommand.json`：
  * ```json
  * {"seq": 1732..., "cmd": "playFrom", "book": "...", "chapterTitle": "...",
- *  "chapterIndex": 235, "segIndex": 12, "at": 1732...}
+ *  "chapterIndex": 235, "segIndex": 12, "singleParagraph": false, "purgeCache": false,
+ *  "segText": "该笔正文", "penIndex": 0, "at": 1732...}
  * ```
+ * （12-11 复核修：样例原先只列到 segIndex，漏了已实现的 `singleParagraph` /
+ *  `purgeCache` / `segText` / `penIndex` 四个字段，随后续改动一并补齐说明。）
+ * - `segText` / `penIndex`：12-09 点卡起读用——该卡的**笔文本**与**笔序**（0-based），
+ *   消费方据它在分笔旁挂表里定位该笔起点毫秒。空串 / -1 = 段首卡或旧调用方。
  * - `seq`：单调递增的命令序号。消费方靠它去重（FileObserver 可能对同一次写
  *   派发多次事件，同一 seq 只执行一次）；写入方每次 +1。
  * - `cmd`：目前只有 `playFrom`（从该段开始连续朗读）。

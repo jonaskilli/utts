@@ -30,27 +30,47 @@ import java.io.File
  * 这些状态下 `ReadBook.book` 都不变。拿播放状态当判据会误伤暂停态。
  *
  * ## 参数
- * U阅 每 10 秒写一次，本侧判 [ALIVE_STALE_MS] = 25 秒（容 2 次丢失 + 调度抖动）。
+ * U阅 每 10 秒写一次，本侧判 [ALIVE_STALE_MS] = 25 秒（**只容 1 次丢失**，见该常量注释）。
  * 写盘量约 8.6k 次/天、100 字节级，是朗读时 `readProgress`（200ms 一写）的 1/50。
  *
  * ## 旧版 U阅 兼容
- * 没有该文件（旧包）⇒ [alive] 恒 false ⇒ 不画 ▶。**这是刻意的**：宁可少一个键，
+ * 没有该文件（旧包）⇒ 判据恒 false ⇒ 不画 ▶。**这是刻意的**：宁可少一个键，
  * 也不给一个点了没反应的键。旧包要用点卡起读就先升级 U阅。
  */
 object UyueAliveReader {
     private const val TAG = "UyueAliveReader"
 
-    // 与 ReadProgressReader / U阅 EngineDataDir.baseDir() 同源（全局只有一条朗读规则 mingwuyan）
-    private const val BASE_DIR = "/storage/emulated/0/Download/chajian/mingwuyan"
+    /**
+     * 12-11 复核修（rev-scope）：目录**跟着当前启用规则走**，不再写死 mingwuyan。
+     * 原写法与 `ReadProgressReader` 一样硬编码 `.../chajian/mingwuyan`，而 U阅 写侧走
+     * `EngineDataDir.baseDir()`（内置插件引擎时是 `mingwuyanZ`）⇒ 两处异源、永远读不到。
+     * 现两侧各按自己的「当前目录」取：UTTS = 启用规则目录，U阅 = 引擎目录（并两边都写）。
+     * ⚠️ 残留：启用「Fish 按书配音」支线规则（fish_book_cast）时两边仍不同源 ⇒ 读不到
+     * ⇒ 不画 ▶（安全方向）。与 readProgress 是同一类历史口径问题，不属本次引入。
+     */
+    private val baseDir: String get() = com.github.jing332.database.entities.systts.SpeechRuleIds.DATA_DIR
     const val FILE_NAME = "uyueAlive.json"
 
-    /** 心跳判活阈值：U阅 10s 一写，容两次丢失 + 调度抖动 */
+    /**
+     * 心跳判活阈值：U阅 10s 一写。
+     * 25s 实际**只容 1 次丢失**（漏一次 = 20s 空档仍判活；漏两次 = 30s > 25s 已判死）。
+     * 12-11 复核修（rev-scope）：原注释写「容两次丢失」，与数值不自洽，已改。
+     */
     const val ALIVE_STALE_MS = 25_000L
 
     data class Alive(
         /** U阅 当前**打开**的书（空串 = 停在书架，从没打开过任何书） */
         val book: String,
         val atMs: Long,
+        /**
+         * U阅 当前引擎目录名（`mingwuyan` / `mingwuyanZ`）。
+         *
+         * 为什么必须有：命令文件只有**该引擎目录**那一份会被 U阅 的观察者消费，
+         * 而心跳两个目录都有。若不做这一列比较，UTTS 可能读到「另一引擎目录」的心跳、
+         * 判成能读，实际命令却落进没人盯的目录 ⇒ 又变成"点了没反应"。
+         * 空串 = 旧版 U阅 没这个字段 ⇒ 退回只看「活着 + 书名」。
+         */
+        val engine: String = "",
     )
 
     private data class Cache(val mtime: Long, val size: Long, val alive: Alive?)
@@ -66,7 +86,7 @@ object UyueAliveReader {
      * mtime/size 缓存让重复调用基本不落盘。
      */
     fun read(): Alive? {
-        val f = File(BASE_DIR, FILE_NAME)
+        val f = File(baseDir, FILE_NAME)
         if (!f.exists()) {
             cached = Cache(0L, 0L, null)
             return null
@@ -79,6 +99,7 @@ object UyueAliveReader {
             val alive = Alive(
                 book = obj.optString("book"),
                 atMs = obj.optLong("ts", 0L),
+                engine = obj.optString("engine"),
             )
             cached = Cache(mtime, size, alive)
             alive
@@ -110,8 +131,8 @@ object UyueAliveReader {
      *
      * 日志页对**每一行**都要问一次「这行的书能不能起读」，若每次都 `read()`，
      * 每次都要 stat 外部存储文件（FUSE，4~7ms/次）——上千行 × N 帧必卡主线程。
-     * 所以宿主用 IO 线程每 3s 取一次快照（见 TtsLogScreen 的 uyueAliveTick），
-     * 渲染侧只比对这一份内存结果。
+     * 所以宿主用 IO 线程每 3s 取一次快照（见 TtsLogScreen 里那个 `produceState`
+     * 循环 + `uyueAliveSnap`），渲染侧只比对这一份内存结果。
      *
      * @param snap 最近一轮 [read] 的结果；null = 文件不存在/解析失败/从未取到
      */
@@ -119,7 +140,13 @@ object UyueAliveReader {
         if (book.isBlank()) return false
         if (snap == null) return false
         if (!isFresh(snap)) return false
+        // 引擎目录必须对得上：命令文件只有 U阅 当前引擎目录那份会被消费（见 Alive.engine）。
+        // 空串 = 旧版 U阅（心跳里没这一列）⇒ 不做这层校验，退回只看书。
+        if (snap.engine.isNotBlank() && snap.engine != currentEngineDirName()) return false
         // 空串 = U阅 停在书架（没打开过书）⇒ 它会按书名装载，算能读
         return snap.book.isBlank() || snap.book == book
     }
+
+    /** UTTS 侧「本机当前规则目录」的名字，用来和 U阅 心跳里的 engine 比。 */
+    private fun currentEngineDirName(): String = File(baseDir).name
 }

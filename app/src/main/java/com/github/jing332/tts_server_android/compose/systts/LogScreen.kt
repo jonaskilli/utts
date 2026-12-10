@@ -2310,7 +2310,8 @@ internal fun LogScreen(
     onSpeakerAction: ((entry: LogEntry) -> Unit)? = null,
     // 12-11：这张卡所属的书此刻能不能「从本段起读」（见上方判据）。
     // 每行每帧都会被问一次，宿主侧必须做到 O(1)——UyueAliveReader 有 mtime/size 缓存。
-    // null = 宿主不提供该判据（旧调用方）⇒ 退回「数据齐全就画」的老行为。
+    // null = 宿主不提供该判据 ⇒ **不画**（fail-closed，12-11 复核修）：宿主恒传，
+    // 走到 null 的只有旧调用方/转发器日志页（它们本就没有这个键的语义）。
     uyueCanReadFrom: ((book: String) -> Boolean)? = null,
     // 12-06：长按＝播放本段音频（原「11-20 试听这一段」）。
     // 有缓存播成品、没缓存现场合成；两条路都用独立播放器，**不打断** U阅 正在进行的朗读。
@@ -3879,8 +3880,12 @@ internal fun LogScreen(
                                             // 12-11：数据齐全 **且** U阅 此刻真能从这本书起读才画 ▶。
                                             // 做不到就不画（用户定稿）——宁可少一个键，也不给
                                             // 一个点了没反应的键。
+                                            // 12-11 复核修（rev-scope）：默认值从 `?: true` 改成
+                                            // `?: false`（fail-closed）。用户口径是「做不到就不给这个键」，
+                                            // 而宿主（TtsLogScreen）恒传判据；旧调用方要么不传
+                                            // onSpeakerAction、要么数据不全，本来就不该看到这个键。
                                             if (isSpeakerEligible(head) &&
-                                                (uyueCanReadFrom?.invoke(head.bookName) ?: true)
+                                                (uyueCanReadFrom?.invoke(head.bookName) ?: false)
                                             ) {
                                                 // 11-20 修「长按键会触发长按日志多选」：
                                                 // 拖选手势挂列表 Initial 通道、先于子节点拿到事件，
