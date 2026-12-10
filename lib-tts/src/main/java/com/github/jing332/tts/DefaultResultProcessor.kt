@@ -42,6 +42,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 import java.io.ByteArrayInputStream
@@ -109,6 +110,16 @@ internal class DefaultResultProcessor(
 
         /** 读流超时的下限（毫秒）：设置页超时调得很小时，别把正常慢链路砍死。 */
         private const val MIN_READ_TIMEOUT_MS = 8_000L
+
+        /**
+         * 12-11：watchdog 到点 close 之后，`withTimeoutOrNull` 再给的收场余量（毫秒）。
+         *
+         * close 是**异步唤醒**：`JsBridgeInputStream.close` 只是 notifyAll，被唤醒的
+         * `read()` 还要回到 readBytes 循环里再走一轮才能返回。给它一点余量，让
+         * 「靠 close 收场」成为常规路径，而不是又落回「外层 withTimeout 到点才收场」
+         * ——后者报出来的预算数字是外层的，排查时会指错方向。
+         */
+        private const val READ_TIMEOUT_GRACE_MS = 800L
 
     }
 
@@ -756,15 +767,83 @@ internal class DefaultResultProcessor(
                 // 取值：设置页超时 − 5s（默认 20s ⇒ 15s），下限 8s。
                 // 实测背书（本文件上方注释记录的 148 笔成功读流）：最长 5780ms、中位 1339ms，
                 // 15s 是 2.6 倍余量；下限 8s 也仍有 1.4 倍。
+                //
+                // ===== 12-11（用户实报「12110050 装了还是白等 20 秒」）=====
+                // 上面那道「独立超时」**在真机上等于没生效**，取证如下：
+                //   · 全份 debug.log 里没有一条 `readBytes 超时 15000ms`；
+                //   · 抛出来的仍是外层那份 `Timed out waiting for 19982 ms`。
+                // 成因是本文件 12-09 那条注释自己写过的：**阻塞读没有挂起点**。
+                // `withTimeoutOrNull(N) { it.readBytes() }` 到点只是给协程打上「已取消」，
+                // 打断不了正卡在 `read()` 里的线程；协程要等 `read()` 自己返回才能看到取消。
+                // 而插件这个 JsBridgeInputStream 的上游不写字节，`read()` 就永不返回
+                // ⇒ 15s 那层的取消永远没有落点，一路耗到外层 20s 才由**关流**收场，
+                // 报出来的自然还是外层的预算数字。
+                //
+                // 正确形态（与 processStream 里 `closeOnCancel` 同一套）：**到点主动 close 底层流**。
+                // close 会唤醒阻塞中的 `read()`（JsBridgeInputStream.close 里 notifyAll），
+                // 于是 15s 真的先到、本笔干净地判「读流超时」失败，外层还剩 5s 去跑 retry/兜底。
+                // 只 close 不依赖取消投递，也不碰内部 API。
                 val readBudgetMs =
                     (request.params.requestTimeout - READ_TIMEOUT_RESERVE_MS)
                         .coerceAtLeast(MIN_READ_TIMEOUT_MS)
                 var readResult: ByteArray? = null
+                // 「读流到点」以**本标记**为准，不以 readBytes 的返回值为准：
+                // 被 watchdog 关掉的流会让 read() 返回 -1(EOF)、readBytes 正常返回
+                // **空数组**（不是 null）。若只看 null，这笔会被当成「读到 0 字节」
+                // 继续往下走，最后落成一条「获取成功：0 字节」的成功子行——
+                // 把失败记成成功，正是 12-08 修过的老毛病。所以标记必须由 watchdog 置位。
+                val readTimedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+                // 「已经读完」标记：watchdog 到点时若读已返回，就不许再置超时——
+                // 否则「刚好在 15s 边界读完的完整音频」会被误判失败、白跑一次重试。
+                val readDone = java.util.concurrent.atomic.AtomicBoolean(false)
                 val cost = measureTimeMillis {
-                    readResult = withTimeoutOrNull(readBudgetMs) { it.readBytes() }
+                    // watchdog：到点**先 close 底层流**（唯一能打断阻塞读的手段），
+                    // 再置标记；withTimeoutOrNull 略放宽一点收场，保证 close 生效后能返回。
+                    // UNDISPATCHED：起协程的那一刻就进 block，保证 delay 已真正挂上。
+                    val watchdog =
+                        CoroutineScope(coroutineContext).launch(start = CoroutineStart.UNDISPATCHED) {
+                            delay(readBudgetMs)
+                            // 读已返回（完整或已出错）⇒ 到点也不算超时，绝不误杀
+                            if (!readDone.get()) {
+                                readTimedOut.set(true)
+                                // close 幂等（ins.use 收尾还会再关一次），这里只负责叫醒
+                                // 卡在 read() 里的线程；上游不写字节时它会一直等下去。
+                                runCatching { ins.close() }
+                            }
+                        }
+                    // 自己打断时抛出的异常要单独接住：watchdog 关流会让阻塞中的 read()
+                    // 抛 IOException("stream closed")，那不是真错误而是我们**主动**打断的，
+                    // 必须按「读流超时」报，不能落成一条 readBytes error（会指错方向）。
+                    // 但真错误必须原样上抛（否则「插件报错」会被伪装成「读流超时」），
+                    // 取消（CancellationException）更要原样上抛——那是用户点停止/破窗在跑。
+                    var readError: Throwable? = null
+                    try {
+                        readResult = withTimeoutOrNull(readBudgetMs + READ_TIMEOUT_GRACE_MS) {
+                            try {
+                                ins.readBytes()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                readError = e
+                                null
+                            } finally {
+                                readDone.set(true)
+                            }
+                        }
+                    } finally {
+                        // 读完/失败都要撤掉计时器，否则它会在流关掉之后再去 close 一次
+                        watchdog.cancel()
+                    }
+                    if (!readTimedOut.get()) readError?.let { throw it }
                 }
+                // 判失败：外层 null（取消没落到读上）或 watchdog 已到点。
+                // ⚠️ 不能只判 null：watchdog 关流后 read() 会返回 -1，readBytes 可能正常返回
+                // **空数组甚至半截数据** ⇒ 会被当成「读到 0 字节」继续往下走，最后落一条
+                // 「获取成功：0 字节」的成功子行——把失败记成成功，正是 12-08 修过的老毛病。
+                // 到点即判死（半截音频比没有更糟：会念一半就断）。极少数「刚好读完同时到点」
+                // 会白跑一次重试，代价远小于把截断音频播出去。
                 val bytes = readResult
-                if (bytes == null) {
+                if (bytes == null || readTimedOut.get()) {
                     // 超时 = 插件在这段时间里一个字节都没给。如实报「读流超时」，
                     // 与「引擎合成慢」区分开——这句话直接指向插件/网络，不是解码问题。
                     //

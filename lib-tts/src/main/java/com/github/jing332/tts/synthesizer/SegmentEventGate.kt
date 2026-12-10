@@ -41,8 +41,19 @@ import com.github.jing332.tts.synthesizer.event.Event
  */
 class SegmentEventGate {
 
+    private val logger = io.github.oshai.kotlinlogging.KotlinLogging.logger("SegmentEventGate")
+
     /** 段下标 → 已缓冲、尚未放行的事件（段内保持真实发生顺序）。 */
     private val buffers = LinkedHashMap<Int, MutableList<Event>>()
+
+    /**
+     * 12-11：段下标 → 该段**最早一条被缓冲事件**的入队时刻（nanoTime）。
+     *
+     * 只用于取证：用户 12-11 实报「卡上时间比真实请求晚 22 秒」，靠它把
+     * 「闸门憋了多久」直接印出来，不用再去两个日志文件对时。
+     * 入队时刻与派发时刻之差 = 该段所有事件的落盘延迟上限。
+     */
+    private val bufferedSince = HashMap<Int, Long>()
 
     /** 已放行到的段下标。回填循环保证严格递增，故只需记一个水位。 */
     private var releasedUpTo = -1
@@ -61,7 +72,10 @@ class SegmentEventGate {
             // 否则事件会永久滞留（例如回填之后才到的收尾事件）
             if (key <= releasedUpTo) true
             else {
-                buffers.getOrPut(key) { ArrayList(4) }.add(event)
+                val list = buffers.getOrPut(key) { ArrayList(4) }
+                // 只在该段**第一条**事件入队时记时刻：后到事件的延迟 ≤ 这一段的延迟
+                if (list.isEmpty()) bufferedSince[key] = System.nanoTime()
+                list.add(event)
                 false
             }
         }
@@ -75,22 +89,34 @@ class SegmentEventGate {
      */
     fun flush(key: Int) {
         val pending: List<Event>
+        var heldMs = -1L
         synchronized(this) {
             if (key <= releasedUpTo) return
             releasedUpTo = key
             // 顺带放行所有 <= key 的段：防止某段事件全空、回填跳过它导致水位卡住
             val out = ArrayList<Event>(8)
             val iter = buffers.keys.iterator()
+            var oldestSince = -1L
             while (iter.hasNext()) {
                 val k = iter.next()
                 if (k <= key) {
                     buffers[k]?.let { out.addAll(it) }
                     iter.remove()
+                    // 取这批里最早入队的那个作为「憋了多久」的口径（多段一起放行时看最坏那个）
+                    val since = bufferedSince.remove(k)
+                    if (since != null && (oldestSince < 0 || since < oldestSince)) oldestSince = since
                 }
             }
+            if (oldestSince > 0 && out.isNotEmpty())
+                heldMs = (System.nanoTime() - oldestSince) / 1_000_000L
             pending = out
         }
         pending.forEach { dispatch(it) }
+        // 12-11 取证：只在「真的憋了超过 1 秒」时打一行，正常路径零噪音。
+        // 用户下次报「卡上时间不对」时，这一行直接给出闸门延迟，不必再对两个日志文件。
+        if (heldMs >= 1_000L) {
+            logger.info { "段序闸门延迟 ${heldMs}ms：段 $key 的 ${pending.size} 条事件才落盘" }
+        }
     }
 
     /**
@@ -105,6 +131,7 @@ class SegmentEventGate {
             val out = ArrayList<Event>(8)
             buffers.values.forEach { out.addAll(it) }
             buffers.clear()
+            bufferedSince.clear()
             pending = out
         }
         pending.forEach { dispatch(it) }

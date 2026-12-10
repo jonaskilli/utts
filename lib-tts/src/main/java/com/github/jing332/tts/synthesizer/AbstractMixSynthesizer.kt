@@ -175,11 +175,67 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 带 [request] 的事件走该请求自带的闸门（段序缓冲，等按序回填时再放行）；
      * 无请求的全局事件（仓库错、BGM 等）直发。闸门与段号**随载荷传递**，
      * 绝不用共享成员变量——那正是 11-16 上午刚修掉的串值形态。
+     *
+     * ===== 12-11（用户令「刚开始请求音频就出卡，丸显示请求中，成功了换成成功丸」）=====
+     * 「过程行」不缓冲，**立即直发**：请求行 / 重试行 / 切兜底行 / 单次尝试的失败行 / 重试到底的收尾。
+     *
+     * 起因与取证（日志 `debug.log` 与 `system_tts.log` 对时，12110050 场次）：
+     *   · 1 笔的段走串行路径（不建闸门）⇒ 请求行 0ms 就落盘，卡立刻出现、能看见「请求中」；
+     *   · 2 笔的段走并发+闸门 ⇒ 请求行 01:20:39.381 发出、01:21:01.788 才落盘，晚了 **22.4 秒**。
+     * 于是用户看到的形态是：失败卡和兜底卡在 11 毫秒内一起蹦出来、卡头时间也是 22 秒之后的，
+     * 「请求中」这颗丸从来没机会出现——不是渲染层没做，是行根本没到渲染层。
+     *
+     * 仍是「结果」、仍进闸门按段序放行的只有：成功子行（ReadAllFromStream）、
+     * 段级致命错误（TextProcessor/Repository）、DirectPlay。
+     * 于是「哪一段先出声」的先后依旧严格对得上正文顺序；代价只是并发多笔时
+     * **卡的先后可能与段序轻微不一致**（卡内成员按 reqId + configId 归组，不会错配）。
+     * 这正是用户 12-11 定的口径：卡的**出现时机**要真实，卡内结果才要保序。
      */
     private fun event(event: Event, request: RequestPayload? = null) {
-        val g = request?.eventGate
-        if (g != null) g.push(request.segmentKey, event)
-        else context.event?.dispatch(event)
+        val req = request ?: run {
+            context.event?.dispatch(event)
+            return
+        }
+        val gate = req.eventGate ?: run {
+            context.event?.dispatch(event)
+            return
+        }
+        if (isProgressEvent(event)) {
+            // 过程行直发：卡立刻出现（时间戳=真实请求时刻），兜底行也就地换丸
+            context.event?.dispatch(event)
+            return
+        }
+        gate.push(req.segmentKey, event)
+    }
+
+    /**
+     * 12-11：**过程行**判据——某一次尝试「开始了 / 换了谁 / 这次死了」，全都不表达最终结果。
+     *
+     * 进这一类（直发）：请求行（含重试行）、切兜底/备用行、单次尝试的失败行、重试到底的收尾。
+     * 不进这一类（仍进闸门按段序放行）：ReadAllFromStream（成功子行）、
+     * TextProcessor/Repository 这类段级致命错误、DirectPlay。
+     *
+     * ⚠️ 失败行为什么必须和请求行/兜底行同档直发（12-11 自查，不然会挂错卡）：
+     *   一笔的时间线是「请求 → 失败 → 切兜底 → 兜底请求」**同一个协程顺序发出**的。
+     *   若只把请求行和兜底行放出去、把失败行留在闸门里，等到 flush 时兜底那张卡已经开了，
+     *   失败行会按「同 reqId 子行」被吸收进**兜底卡**（`LogScreen` 的失败终点判据只看 reqId），
+     *   于是原音色那张卡永远挂着「请求中」、兜底卡却平白多一颗「失败」——
+     *   正是用户 12-11 报的那个毛病换了个面孔。三类同档直发，因果顺序原样保留。
+     *
+     * 跨段交错的风险由渲染层兜住：`LogScreen.regroupByReqId` 会把同一 reqId 的行聚成一段
+     * 再建卡（且列表本就按 time 排序），所以文件里行序的交错不会造成挂错卡。
+     */
+    private fun isProgressEvent(event: Event): Boolean = when (event) {
+        is NormalEvent.Request -> true // 含「开始第 N 次重试」，同一笔的来路
+        is NormalEvent.StandbyTts -> true // 「使用兜底发音人：A → B」
+        // 单次尝试的失败：与上面两类同属一笔的当次尝试，必须保持相对顺序
+        is ErrorEvent.RequestTimeout -> true
+        is ErrorEvent.Request -> true
+        is ErrorEvent.ResultProcessor -> true
+        // 重试到底的收尾：它是「失败 → 记一笔收尾」这条链的尾巴，
+        // 留在闸门里会排到兜底请求行之后落盘，日志读起来像「先兜底再收尾」。
+        is NormalEvent.RequestCountEnded -> true
+        else -> false
     }
 
     /**
@@ -428,11 +484,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 logger.info { "standby triggered: toggleTry=$toggleTryValue, retries=$retries, fromTag=$fromTag, toTag=$toTag" }
                 // ===== 12-10 夜（用户实报「还没失败就先出兜底行」）=====
                 // 这条事件原来**没传 request** ⇒ `event()` 里 eventGate 取不到 ⇒ 直发落盘，
-                // 绕过了段序闸门。而同一笔的失败行（ErrorEvent.RequestTimeout）是带 request
-                // 走闸门的，要等该段按序回填才放行 ⇒ 真机 23:16 场次里兜底行 14.681 先落、
+                // 绕过段序闸门。而同一笔的失败行（ErrorEvent.RequestTimeout）带 request 进闸门，
+                // 要等该段按序回填才放行 ⇒ 真机 23:16 场次里兜底行 14.681 先落、
                 // 失败行 33.189 后落，「先兜底后失败」纯粹是**落盘次序**颠倒，
                 // 不是逻辑上没失败就兜底（原音色在 13.672 读完 0 字节那一刻就已判失败）。
-                // 传 request 后两者同队列同 segmentKey，放行顺序 = push 顺序 = 真实先后。
+                // 12-11 起失败行也改为直发（见 isProgressEvent），两者仍是 push 顺序 = 真实先后。
                 event(NormalEvent.StandbyTts(
                     request.copy(config = standby),
                     fromTag = fromTag,
