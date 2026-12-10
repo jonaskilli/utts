@@ -729,14 +729,16 @@ internal class DefaultResultProcessor(
     /**
      * 11-16（段序保序）：派发一条**属于某段**的事件。
      *
-     * 并发批次里该段的 RequestPayload 带着闸门，事件先进闸门按段下标缓冲，
-     * 等按序回填推进到该段再放行 ⇒ 日志行序恒等于段序。
-     * 单段/非并发路径 eventGate 为 null，直发，行为与改动前一致。
+     * ===== 12-11（用户令「所有卡都要这样，只要是需要出结果的卡」）=====
+     * **改为直发**：与 `AbstractMixSynthesizer.event` 同一决定（那边有完整取证）。
+     * 成功子行（ReadAllFromStream）原来要走闸门等该段按序回填，于是「1.5 秒就合成完的
+     * 一句话」其成功卡会被压到整批结束才出现（真机 01:21:01.799，比真实成功晚 22 秒）。
+     * 用户要的是卡出现时机真实、结果到了就换丸，因此这里不再经过闸门。
+     *
+     * [request] 形参保留：调用点仍用「属于哪一段」表达语义，恢复闸门时无需改调用链。
      */
     private fun dispatchOrdered(event: NormalEvent, request: RequestPayload) {
-        val gate = request.eventGate
-        if (gate != null) gate.push(request.segmentKey, event)
-        else context.event?.dispatch(event)
+        context.event?.dispatch(event)
     }
 
     private suspend fun getAudioStream(
