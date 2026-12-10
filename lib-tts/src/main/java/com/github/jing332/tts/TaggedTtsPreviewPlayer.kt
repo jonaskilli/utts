@@ -34,6 +34,18 @@ enum class PreviewState { IDLE, SYNTHESIZING, PLAYING }
 object TaggedTtsPreviewPlayer {
     private const val PREVIEW_TIMEOUT_MS = 30_000L
 
+    /**
+     * 新试听等旧试听收尾的上限（12-11 复核：不能无界等）。
+     *
+     * `previous.join()` 只在旧协程"能被打断"的前提下才会很快返回。而它内部有
+     * **不可取消的阻塞调用**：合成后的 `stream.readBytes()`（插件桥接流没有超时，
+     * 插件不写也不关时它会一直阻塞），cancel 打断不了它 ⇒ 旧 job 可能永不结束。
+     * 无界 join 的后果是新试听"点了没反应"，唯一出口是先 stop() 再点。
+     * 所以最多等这么久就放行：顺序在常态下仍然成立，最坏退回旧行为（并发一次，
+     * 让插件单飞锁报一次「请等待当前请求完成」，外层重试自愈）。
+     */
+    private const val PREVIEW_JOIN_TIMEOUT_MS = 3_000L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var job: Job? = null
@@ -100,7 +112,9 @@ object TaggedTtsPreviewPlayer {
                 //（串行插件 key 只含 pluginId，两路共用同一实例）。该改法已回退。
                 // 残留：连点三次的极窄窗口仍可能与更早那笔撞单飞锁，靠外层重试链自愈；
                 // 真解（关闭时让 JS 侧收到错误 / 引擎内等忙标志放开）记在挂起清单。
-                previous?.join()
+                kotlinx.coroutines.withTimeoutOrNull(PREVIEW_JOIN_TIMEOUT_MS) {
+                    previous?.join()
+                }
                 try {
                     val resolved = resolveTtsPlayback(
                         entity,
