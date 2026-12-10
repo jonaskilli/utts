@@ -263,6 +263,24 @@ class TextProcessor : ITextProcessor {
             return Err(TextProcessorError.HandleText(e))
         }
 
-        return Ok(resultList)
+        // ===== 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」）=====
+        // 笔序**必须在这里打**，不能只在 lib-tts 的 TextProcessor 里打：
+        // 运行时 `SystemTtsService` 用本类覆盖了 `textProcessor`（initManager 里
+        // `textProcessor = mTextProcessor`），lib 那份**根本不会被执行**——
+        // 12-10 复核实锤：只改 lib 的话 paraSeq 真机恒 0，功能一次都不生效。
+        //
+        // 口径：resultList 是本次请求的全部片段，顺序即下游发请求的顺序
+        // （splitAndAdd/加赛都只往它尾部追加）；空白片段下游会被
+        // `filterNot { it.text.isBlank() }` 滤掉（AbstractMixSynthesizer.textProcess），
+        // 所以计数也跳过空白，否则笔序会跳号（出现 47（1）→47（3）这种）。
+        val penTotal = resultList.count { it.text.isNotBlank() }
+        if (penTotal <= 1) return Ok(resultList)   // 单笔段不打号：日志仍显示「47/100」
+        var penNo = 0
+        return Ok(
+            resultList.map {
+                if (it.text.isBlank()) it
+                else it.copy(paraSeq = ++penNo, paraSeqTotal = penTotal)
+            }
+        )
     }
 }

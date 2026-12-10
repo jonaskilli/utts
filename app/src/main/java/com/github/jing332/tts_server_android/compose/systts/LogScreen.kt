@@ -4301,11 +4301,18 @@ private fun requestTextOf(e: LogEntry): String =
  */
 internal fun segLabelOf(e: LogEntry): String {
     if (e.paraIndex < 0) return ""
-    // 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」）：
-    // 本段有多笔时标成「47-2/100」——连字符不用小数点，避免被读成「47.2」这个小数；
-    // 也不同于斜杠，一眼能分出「段号-笔序」与「段号/总段数」两个层级。
+    // 12-10（用户令「一段被切成三笔，段号都是 47/100 不合适，47 后要加序号」，并选定括号形）：
+    // 本段有多笔时标成「47（1）/100」。用全角括号是因为中文里「补充序号」就是这个形状
+    //（条款 47（1）、法规 12（3）），一眼读成「第 47 段的第 1 笔」，也不会像小数点那样
+    // 被读成「47.1」这个小数。
+    // ⚠️ 字体事实（12-10 复核 + 本地核 cmap 实测）：段号用的 `res/font/ibm_plex_mono_medium.ttf`
+    // 是**子集字体，cmap 只有 U+002F('/') 与 U+0030..0039(0-9) 共 11 个码位**。
+    // 所以无论用 `（）`、`-` 还是 `#`，标记符都必然回落到系统字体——「换 ASCII 保持等宽」
+    // 这条理由不成立，选型只需看可读性，故取用户 12-10 选定的全角括号形。
+    // ⚠️ 卡头宽度：段号是 Row 最右兄弟、按内容宽度排版（无固定槽、无 widthIn），
+    // 不会截断；代价只是左链（weight(1f) 的 FlowRow）让出约 2 汉字宽，极长段号时可能多折一行。
     // 单笔段 / 旧日志（paraSeq=0）仍标「47/100」，与改前逐字一致。
-    val head = if (e.paraSeq > 0) "${e.paraIndex + 1}-${e.paraSeq}" else "${e.paraIndex + 1}"
+    val head = if (e.paraSeq > 0) "${e.paraIndex + 1}（${e.paraSeq}）" else "${e.paraIndex + 1}"
     return if (e.paraTotal > 0) "$head/${e.paraTotal}" else head
 }
 

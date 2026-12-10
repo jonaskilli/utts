@@ -1191,10 +1191,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     org.slf4j.MDC.put("reqId", request.reqId)
                 if (request.paraIndex >= 0)
                     org.slf4j.MDC.put("paraIndex", request.paraIndex.toString())
-                // 12-10：本段被切成多笔时写笔序（1-based）。单笔段（paraSeqTotal<=1）不写，
-                // 落盘该列为空 → 解析成 0 → 渲染不标「47-2」，与改前的「47」一致。
-                if (request.paraSeq > 0 && request.paraSeqTotal > 1)
-                    org.slf4j.MDC.put("paraSeq", request.paraSeq.toString())
+                // 12-10：段内笔序。**一律写，且带 `n` 前缀（哨兵）**，空值也写成 "n0"。
+                // 为什么不是裸数字：段号列新加在正文前一列，回读侧只能靠「列数 + 各列校验」
+                // 判断是不是新格式；裸数字与「正文第一个 ` | ` 前恰好是纯整数」无法区分
+                // （12-10 复核实锤误吞例：老 11 列行 `… |  | 12 | 段` 会被当 paraSeq=12，
+                // 正文丢掉「12 | 」）。带 n 前缀后正文不可能以 `n12` 开头，歧义归零。
+                // 只在本请求作用域内写 ⇒ 带 § 书章的行必然带本列，不带 § 的行根本走不到这里。
+                org.slf4j.MDC.put(
+                    "paraSeq",
+                    "n" + (if (request.paraSeqTotal > 1) request.paraSeq else 0)
+                )
                 if (request.paraTotal > 0)
                     org.slf4j.MDC.put("paraTotal", request.paraTotal.toString())
             }
@@ -1600,9 +1606,11 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             org.slf4j.MDC.put("paraIndex", e.request.paraIndex.toString())
                         if (e.request.paraTotal > 0)
                             org.slf4j.MDC.put("paraTotal", e.request.paraTotal.toString())
-                        // 12-10：段内笔序，口径与 withRequestMdc 完全相同（单笔段不写）
-                        if (e.request.paraSeq > 0 && e.request.paraSeqTotal > 1)
-                            org.slf4j.MDC.put("paraSeq", e.request.paraSeq.toString())
+                        // 12-10：段内笔序，口径与 withRequestMdc **必须逐字相同**（含 n 前缀）
+                        org.slf4j.MDC.put(
+                            "paraSeq",
+                            "n" + (if (e.request.paraSeqTotal > 1) e.request.paraSeq else 0)
+                        )
                         // 11-13：登记在途请求 id —— 被打断时（破窗/onStop）据此补「已取消」子行
                         // 12-06：改为登记到表里（并发批次的多笔都要留下，不再后一笔盖掉前一笔）
                         trackInflight(e.request.reqId, logBook, logChapter)

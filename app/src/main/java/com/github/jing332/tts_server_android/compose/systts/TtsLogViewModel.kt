@@ -48,6 +48,9 @@ class TtsLogViewModel : ViewModel() {
         /** reqId 列：`r` + 2~23 位小写字母数字（落盘格式见 SysttsFilter 的 MDC） */
         private val RE_REQID = Regex("^r[0-9a-z]{2,23}$")
 
+        /** 12-10：笔序列哨兵 `n0`、`n2`（n=无笔序/单笔段，n<k>=本段第 k 笔）。 */
+        private val RE_SEQ = Regex("^n\\d{1,3}$")
+
         /**
          * 单次 `pull()` 读**主日志全家族**（最新一份 + 滚动备份）的字节总预算（12-08）。
          *
@@ -109,7 +112,7 @@ class TtsLogViewModel : ViewModel() {
         )
         /** 12-10：12 段式（末尾 isPreload 之后多一列 paraSeq）。只在段数命中时使用。 */
         private val RE_LOG_12 = Regex(
-            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*)$"
+            "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(r[0-9a-z]{2,23}|)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(true|)\\s*\\|\\s*(n\\d*)\\s*\\|\\s*(.*)$"
         )
         private val RE_LOG_7 = Regex(
             "^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}) \\|\\s*([A-Z]+)\\s*\\|\\s*(\\d*)\\s*\\|\\s*(.*?)\\s*\\|\\s*§(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*)$"
@@ -1002,18 +1005,21 @@ class TtsLogViewModel : ViewModel() {
             val totalSeg = p[8].trim()
             val preloadSeg = p[9].trim()
             val seqSeg = p[10].trim()
+            // ⚠️ 笔序列必须是 `n<数字>` 哨兵（写法见 SystemTtsService 的 withRequestMdc）。
+            // **不许放宽成「空或数字」**：那样「老 11 列行 + 正文第一个 ` | ` 前恰好是纯整数」
+            // 会被误认成 12 段式，正文丢掉前面那截（12-10 复核给的实锤样例）。
             val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
                 (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
                 (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null) &&
                 (preloadSeg.isEmpty() || preloadSeg == "true") &&
-                (seqSeg.isEmpty() || seqSeg.toIntOrNull() != null)
+                RE_SEQ.matches(seqSeg)
             if (ok) return build(
                 message = p[11],
                 reqId = reqId,
                 paraIndex = paraSeg.toIntOrNull() ?: -1,
                 paraTotal = totalSeg.toIntOrNull() ?: 0,
                 isPreload = preloadSeg == "true",
-                paraSeq = seqSeg.toIntOrNull() ?: 0,
+                paraSeq = seqSeg.drop(1).toIntOrNull() ?: 0,
             )
         }
         // 11 段式：11-21 起（末尾多一列 isPreload）。四列都要自洽才认——这与原代码
@@ -1043,17 +1049,18 @@ class TtsLogViewModel : ViewModel() {
             )
         }
         // 九段式（11-21 加 isPreload 之前的历史行）：10 列，最后是正文
-        // 10 段式：同 11 段式，用重切后的 p11 判断（理由见上）
-        val p10 = if (p11.size == 12) line.split(" | ", limit = 10) else p11
-        if (p10.size == 10) {
-            val reqId = p10[6].trim()
-            val paraSeg = p10[7].trim()
-            val totalSeg = p10[8].trim()
+        // 10 段式（11-21 加 isPreload 之前的历史行）。
+        // 12-10 复核指出：原来这里写「若 p11.size==12 再按 10 列重切」是**死代码**
+        // （p.size==12 时 limit=11 必得 11 段），已删——直接用 p11 判段数。
+        if (p11.size == 10) {
+            val reqId = p11[6].trim()
+            val paraSeg = p11[7].trim()
+            val totalSeg = p11[8].trim()
             val ok = (reqId.isEmpty() || RE_REQID.matches(reqId)) &&
                 (paraSeg.isEmpty() || paraSeg.toIntOrNull() != null) &&
                 (totalSeg.isEmpty() || totalSeg.toIntOrNull() != null)
             if (ok) return build(
-                message = p10[9],
+                message = p11[9],
                 reqId = reqId,
                 paraIndex = paraSeg.toIntOrNull() ?: -1,
                 paraTotal = totalSeg.toIntOrNull() ?: 0,
@@ -1138,7 +1145,7 @@ class TtsLogViewModel : ViewModel() {
                 paraIndex = m.groupValues[8].toIntOrNull() ?: -1,
                 paraTotal = m.groupValues[9].toIntOrNull() ?: 0,
                 isPreload = m.groupValues[10] == "true",
-                paraSeq = m.groupValues[11].toIntOrNull() ?: 0,
+                paraSeq = m.groupValues[11].removePrefix("n").toIntOrNull() ?: 0,
                 indent = if (isAcquiredSuffix) 1 else 0,
             )
         }
