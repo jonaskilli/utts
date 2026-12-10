@@ -73,7 +73,14 @@ class SysttsFilter : Filter<ILoggingEvent>() {
                     paraIndex = event.mdcPropertyMap["paraIndex"]?.toIntOrNull() ?: -1,
                     paraTotal = event.mdcPropertyMap["paraTotal"]?.toIntOrNull() ?: 0,
                     // 12-10：段内笔序同走 MDC（实时页与回读页必须同口径，见上面 reqId 那段）
-                    paraSeq = event.mdcPropertyMap["paraSeq"]?.toIntOrNull() ?: 0,
+                    // ===== 12-10 夜（用户实报「83（1）/83（2）没效果」）=====
+                    // MDC 里存的是**哨兵写法** `n<数字>`（见 SystemTtsService 的 withRequestMdc：
+                    // 裸数字会和「老 11 列行的正文里恰好有整数」混淆，所以带 n 前缀）。
+                    // 回读侧一直是 `drop(1)` 去掉前缀，**唯独这条实时路径没有**——
+                    // `"n1".toIntOrNull()` = null ⇒ paraSeq 恒 0 ⇒ segLabelOf 不长「（1）」后缀，
+                    // 于是实时页永远只显示 83/83，只有重启后回读旧日志才看得到笔序。
+                    // 单笔段写的是 `n0`，剥掉前缀得 0，与「没有笔序」同义，行为不变。
+                    paraSeq = event.mdcPropertyMap["paraSeq"]?.removePrefix("n")?.toIntOrNull() ?: 0,
                     // 11-21：预加载标记同走 MDC（渲染层吸顶跟随/朗读匹配要跳过它）
                     isPreload = event.mdcPropertyMap["isPreload"] == "true",
                 )
