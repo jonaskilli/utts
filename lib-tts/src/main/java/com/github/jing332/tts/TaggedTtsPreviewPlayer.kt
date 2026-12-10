@@ -75,7 +75,8 @@ object TaggedTtsPreviewPlayer {
         globalParamsOverride: AudioParams? = null,
     ) {
         synchronized(lock) {
-            job?.cancel()
+            val previous = job
+            previous?.cancel()
             player?.stop()
             audible = false
             _state.value = PreviewState.SYNTHESIZING
@@ -84,6 +85,14 @@ object TaggedTtsPreviewPlayer {
             focusSession++
             val session = focusSession
             job = scope.launch {
+                // ===== 12-11（用户实报「连续试听两次，提示让上个声音先合成完」）=====
+                // `job?.cancel()` 只置取消标志，旧协程要跑到挂起点才真正抛异常；而串行插件
+                // （猫箱/豆包/千问/剪映）是**单飞锁**，新请求一旦比旧协程的清理先到，就撞
+                // `请等待当前请求完成` —— 用户侧就是「点了没反应，还弹个莫名其妙的错」。
+                // 连点两次试听、换音色快速试听都会踩到。
+                // join 让「取消 → 旧协程收尾（provider 关掉没人读的流）→ 再发新请求」成为
+                // 严格顺序。正常情况旧笔早就结束，join 立即返回，不增加等待。
+                previous?.join()
                 try {
                     val resolved = resolveTtsPlayback(
                         entity,

@@ -1,6 +1,7 @@
 package com.github.jing332.tts.speech.plugin
 
 import android.content.Context
+import com.github.jing332.database.DatabaseManager
 import com.github.jing332.database.entities.plugin.Plugin
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.CachedEngineManager
@@ -88,7 +89,28 @@ open class PluginTtsProvider(
         // 原来在这里（锁外）赋值，池化后同一实例被不同音色复用时会被后一路覆盖 → 串音。
         return try {
             val engine = ensureUsableEngine()
-            engine?.getAudio(
+            // ===== 12-11（真机「翻页后撞锁」+「连续试听两次撞锁」）：清掉上一笔没人读的流 =====
+            //
+            // 现象：第 2 笔进来时报 `请等待当前请求完成 (…#1467)` —— 插件自己的单飞锁
+            // （顶层 `isRequesting`）还挂着，而它只在「这笔的流被读完/关闭」时才复位。
+            //
+            // 成因：上一笔被取消（翻页、跳段、试听连点都会取消），它的流再没人消费 ⇒
+            // 插件一直认为自己忙 ⇒ 下一笔必然撞锁。
+            // 取消是**协作式异步**的：`job.cancel()` 只置标志，旧协程要跑到挂起点才抛；
+            // 试听连点时新请求常常比旧协程的清理还早到（见 TaggedTtsPreviewPlayer.play）。
+            // 所以复位点不能只放在取消分支。
+            //
+            // 这里做的是宿主侧、与插件无关的动作：把本 provider 上一笔**还挂着没人读**的流
+            // 关掉。流一关，插件下一次往它写就会失败并自行复位忙标志，不用我们碰插件内部。
+            //
+            // 为什么不直接调插件 onStop：串行插件的 onStop 语义并不统一（实测 12-11）——
+            //   猫箱/豆包：复位 isRequesting，安全；千问完全版：只关 ws；千问国际：空函数；
+            //   剪映774：`beginMaoxiangTerminal()` 会置 maoxiangTerminal/isFinished **一次性**
+            //   终局守卫——每笔前调一次，后续请求的终局就再也写不出来。
+            // ⇒ 宿主不替插件做终局，只负责释放已经没人要的流。
+            val serial = isSerialPlugin(source)
+            if (serial) abandonOpenStreams()
+            val ins = engine?.getAudio(
                 text = params.text,
                 locale = source.locale,
                 voice = source.voice,
@@ -98,6 +120,7 @@ open class PluginTtsProvider(
                 source = source,
                 timeoutMs = params.requestTimeout
             ) ?: throw IllegalStateException("Engine not initialized: ${plugin.pluginId}")
+            trackStream(ins, serial)
         } catch (e: CancellationException) {
             // ===== 11-13 晚：取消后「作废引擎 or 保留引擎」折中（用户选定）=====
             //
@@ -133,6 +156,62 @@ open class PluginTtsProvider(
             onDestroy()
             throw e
         }
+    }
+
+    /**
+     * 是否「串行型插件」——判据与掐流门**同源**（`DatabaseManager.isParallelSafePlugin`，
+     * 见 10.3 唯一入口）：串行插件才有顶层共享的 ws/忙标志，也才有「上一笔的流没人读 ⇒
+     * 下一笔撞锁」这回事。池化插件每请求自建连接，替我关流会误伤别路。
+     * 判不出来（DB/对象异常）时按「不是串行」处理 = 不动它。
+     */
+    private fun isSerialPlugin(source: PluginTtsSource): Boolean = runCatching {
+        !DatabaseManager.isParallelSafePlugin(source.pluginId, plugin.allowParallel)
+    }.getOrDefault(false)
+
+    /**
+     * 本 provider 已交出、还没被读完/关闭的流（12-11）。
+     * 正常流程里同时只有一个；被取消/被新试听顶替的那笔会漏下来。
+     */
+    private val openStreams = java.util.concurrent.ConcurrentHashMap.newKeySet<InputStream>()
+
+    /** 新请求来了：把上一笔没人要的流关掉，逼插件释放单飞锁。 */
+    private fun abandonOpenStreams() {
+        if (openStreams.isEmpty()) return
+        val stale = openStreams.toList()
+        openStreams.clear()
+        for (s in stale) runCatching { s.close() }
+        logger.debug {
+            "abandoned ${stale.size} unread stream(s) before new request: ${plugin.pluginId}"
+        }
+    }
+
+    /**
+     * 登记交给调用方的流：读完（EOF）或关闭时自动注销。
+     * 非串行插件原样返回，不登记（它们并发合法，关流会误伤别路）。
+     */
+    private fun trackStream(ins: InputStream, serial: Boolean): InputStream {
+        if (!serial) return ins
+        val tracked = object : java.io.FilterInputStream(ins) {
+            private val done = java.util.concurrent.atomic.AtomicBoolean(false)
+            private fun finish() {
+                if (done.compareAndSet(false, true)) openStreams.remove(this)
+            }
+
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    finish()
+                }
+            }
+
+            override fun read(): Int = super.read().also { if (it < 0) finish() }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                super.read(b, off, len).also { if (it < 0) finish() }
+        }
+        openStreams.add(tracked)
+        return tracked
     }
 
     override suspend fun onInit() {
