@@ -1849,9 +1849,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             }
 
             is ErrorEvent.DirectPlay -> logE(getString(R.string.systts_log_direct_play, e.cause))
-            is ErrorEvent.ResultProcessor -> e.error.let { processor ->
+            is ErrorEvent.ResultProcessor -> withRequestMdc(e.request) {
                 // 12-06：解码/音频源失败也是终点，摘出在途表（理由同 ErrorEvent.Request）。
+                // 12-11：**这里必须压 MDC**。AudioSource 这段就是日志页那张「源错误」卡的文字来源
+                //（processor.error + "<br>" + 请求全文 + 发音人信息）。原来这段没包 withRequestMdc，
+                // 落盘时 reqId/configId/段号全空：LogScreen 把失败原因挂回请求卡（absorbError）的唯一
+                // 凭据是「reqId 相等且非空」，reqId 空 ⇒ 挂不回去 ⇒ 只能另开一张卡，于是和前面那张
+                //「请求卡(失败+成功丸)」拆成两张（真机 02:50:54 那张就是这个）。补上后与 Request /
+                // RequestTimeout 同口径，归组自动合成一张：时间取请求行、丸按时间「失败→成功」。
                 untrackInflight(e.request.reqId)
+                val processor = e.error
                 when (processor) {
                     is StreamProcessorError.AudioDecoding -> logE(
                         getString(
