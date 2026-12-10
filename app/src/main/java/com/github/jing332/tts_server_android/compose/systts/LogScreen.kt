@@ -991,6 +991,15 @@ internal class LogGroups(
             // 失败组头行标记（10-10 行级丸配套）：请求行本身是 INFO，失败丸（失败）的依据
             // 是「该组以失败收场」——ERROR 子行/主行收卡时把 head 记进来，渲染侧查此表
             val failedHeads = HashSet<Int>()
+            /**
+             * 12-10 夜：**先到、卡还没出现的兜底/占位过程行**（reqId → 行下标）。
+             *
+             * 兜底事件是同一笔链内发出的，但它落盘时该笔的请求行/失败行可能还没到
+             *（真机 23:16:14.681 那条比失败行早 19 秒）。旧实现这时只能自己开一张卡，
+             * 卡头永远挂「请求中」。这里先暂存，等 openCard / 续卡时补挂进成员区；
+             * 整轮 build 结束仍无人认领的，最后落成裸行（不凭空吞掉）。
+             */
+            val pendingStandby = HashMap<String, Int>()
             var groupFailed = false
             // 连续同文源错误去重（10-11 老版式定稿配套）：记住上一条 ERROR 子行去 HTML
             // 后的全文，重试风暴同文即丢；跨请求/文案变化重置
@@ -1077,6 +1086,14 @@ internal class LogGroups(
                 //     否则老日志会被整批拆成一张张孤卡；
                 //   · 两边都有 id 且不同 ⇒ 换音色，不续卡（另起一张，由 standbyPill 标「兜底」）；
                 //     角色（旁白/对话）不参与判据：见下方说明。
+                // ===== 12-10 夜（用户实报「兜底那一笔又单独成了一张卡」）=====
+                // 兜底请求**本来就是同一 reqId 链内的第二笔**（见 AbstractMixSynthesizer.retry()：
+                // 它沿用 request.reqId 递归调用），只是音色换了 ⇒ configId 必然不同。
+                // 这里**不**给兜底开续卡的绿灯：用户定稿的形态是「兜底那一笔当卡头」
+                //（卡头显示的发音人必须是真正念出来的那个），所以让它照旧被这道闸拦下、
+                // 走到 openCard，由那里把上一张失败卡**吸收**成成员（见 openCard 吸收段）。
+                // 若在这里续卡，卡头会保留原音色，卡上写着「失败×1 / 兜底 / 成功」
+                // 却在头行显示猫箱、实际却是豆包念的——表里不一。
                 if (h.configId != 0L && e.configId != 0L) {
                     if (h.configId != e.configId) return false
                     // 角色同配置不同时**不另判**：一段里的旁白/对话本来就是分开的请求、
@@ -1107,6 +1124,13 @@ internal class LogGroups(
                 groupFailed = false
                 errMemberIdx = -1
                 lastErrorStripped = null
+                // 12-10 夜：续卡时同样补挂早到的兜底/占位过程行（见 pendingStandby）。
+                if (e.reqId.isNotEmpty()) {
+                    pendingStandby.remove(e.reqId)?.let {
+                        members.add(it)
+                        groupHasStandby = true
+                    }
+                }
                 return true
             }
 
@@ -1210,38 +1234,86 @@ internal class LogGroups(
                 // 否则用户看到「失败卡上标兜底、真正念出来的那张没有标」。
                 // 迁卡凭据不是 id，而是**上一张卡上确实挂过「使用兜底发音人」过程行**
                 //（last.standby 由 attachProcessRow 置位）——这才是「专门指定的兜底发音人」。
-                val startsAsStandby = run {
-                    val last = raw.lastOrNull() as? Item.Group ?: return@run false
-                    // 12-09 复核修：兜底**不一定伴随失败**——`toggleTry` 设得低时第 1 次
-                    // 失败就切，上一张卡不是失败组。原来先卡 failedHeads 再判 last.standby，
-                    // 那种场景新开的兜底卡永远拿不到琥珀丸（与本函数上方迁卡注释矛盾）。
-                    if (!last.standby) return@run false
-                    val h = list.getOrNull(last.head) ?: return@run false
+                // ===== 12-10 夜（并发安全）：从后往前找**同 reqId 且带兜底标记**的组 =====
+                // 原来是 `raw.lastOrNull()`。并发下兜底请求行到达时，raw 末项完全可能是
+                // 别的段的卡（真机 23:16 场次段1/段2 交错落盘），于是兜底丸与吸收双双落空，
+                // 兜底那一笔又变成一张没有兜底标记的新卡。现在按 reqId 精确回溯，
+                // 并返回该组在 raw 里的**下标**——下面的吸收要用它精确摘卡，不能靠 lastOrNull。
+                val standbyPrevIdx = run {
                     val e = list[requestIdx]
-                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
-                    val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
-                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                    // ===== 12-10（用户实报「重新朗读后，原音色的卡也标了兜底」）=====
-                    // 兜底请求是由 retry() 在**原 reqId 链内**发出的 ⇒ reqId 必然与上一张相同；
-                    // 而「空音频跳过 / 重启阅读后重新朗读」是**全新一次 synthesize**，reqId 是新的
-                    // ——它用的是原音色，绝不是兜底。旧判据只比「同段同文 + 120 秒」，
-                    // 于是 56 秒后重读同段时，把上一张的兜底丸错误地继承了过来。
-                    // 现在：本笔带 reqId 时，必须同 reqId 才允许继承；
-                    // 只有旧日志（reqId 为空）才退回「同段」判据。
-                    if (e.reqId.isNotEmpty()) {
-                        if (!sameReq) return@run false
-                    } else {
-                        if (!sameSeg) return@run false
+                    for (k in raw.indices.reversed()) {
+                        val g = raw[k] as? Item.Group ?: continue
+                        // 12-09 复核修：兜底**不一定伴随失败**——`toggleTry` 设得低时第 1 次
+                        // 失败就切，上一张卡不是失败组。原来先卡 failedHeads 再判 standby，
+                        // 那种场景新开的兜底卡永远拿不到琥珀丸。所以这里只看 standby 标记。
+                        if (!g.standby) continue
+                        val h = list.getOrNull(g.head) ?: continue
+                        if (!withinSeconds(h.time, e.time, 120)) continue
+                        // ===== 12-10（用户实报「重新朗读后，原音色的卡也标了兜底」）=====
+                        // 兜底请求由 retry() 在**原 reqId 链内**发出 ⇒ reqId 必然相同；
+                        // 而「空音频跳过 / 重启后重读」是全新一次 synthesize，reqId 是新的，
+                        // 它用原音色，绝不是兜底。所以本笔带 reqId 时只认同 reqId；
+                        // 只有旧日志（reqId 为空）才退回「同书章段号」判据。
+                        val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                        val sameSeg = e.reqId.isEmpty() && e.paraIndex >= 0 &&
+                            h.paraIndex == e.paraIndex &&
+                            h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                        if (!sameReq && !sameSeg) continue
+                        // 同一句话的兜底链才迁卡；同段另一笔（旁白/对话）不许蹭这枚丸
+                        val hText = boldBodyOf(h)
+                        val eText = boldBodyOf(e)
+                        if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) continue
+                        return@run k
                     }
-                    // 同一句话的兜底链才迁卡；同段另一笔（旁白/对话）不许蹭这枚丸
-                    val hText = boldBodyOf(h)
-                    val eText = boldBodyOf(e)
-                    if (hText.isNotEmpty() && eText.isNotEmpty() && hText != eText) return@run false
-                    withinSeconds(h.time, e.time, 120)
+                    -1
                 }
+                val startsAsStandby = standbyPrevIdx >= 0
                 closeCard()
+                // ===== 12-10 夜（用户定稿「兜底那一笔当卡头」）=====
+                // 兜底请求行因 configId 变化被 reopenSameSegmentCard 拒掉，走到这里开新卡。
+                // 此时上一张（原音色的失败卡）已经由 closeCard 收进 raw 末尾，把它**吸收**：
+                //   · 只搬成员行与失败主体（【不搬旧请求行】——用户要的就是一行请求音频）；
+                //   · 卡头随之变成兜底音色，成员区按真实顺序显示「第1次 超时 → 使用兜底发音人」；
+                //   · 失败丸靠 members 里的 ERROR 行重新算出来（failIdxList 只认 members/absorbError）。
+                // 判据：上一张确实挂着兜底标记（startsAsStandby）、且时间窗内——否则不吸收，
+                // 退化成「两张卡」也比把无关卡吞掉好。
+                var absorbedMembers: List<Int> = emptyList()
+                var absorbedFailed = false
+                if (startsAsStandby) {
+                    // 精确摘上面找到的那一张（不能 indexOfLast，并发下末项可能不是它）
+                    val prevIdx = standbyPrevIdx
+                    if (prevIdx in raw.indices) {
+                        // standbyPrevIdx 只可能是 Group 的下标（上面回溯时已 as? 过滤）
+                        val prev = raw[prevIdx] as Item.Group
+                        val ph = list.getOrNull(prev.head)
+                        if (ph != null && withinSeconds(ph.time, list[requestIdx].time, 120)) {
+                            absorbedFailed = failedHeads.contains(prev.head)
+                            raw.removeAt(prevIdx)
+                            failedHeads.remove(prev.head)
+                            absorbedMembers = (prev.members +
+                                (if (prev.absorbError >= 0) listOf(prev.absorbError)
+                                else emptyList()))
+                                // 按**条目下标**排序 = 按日志真实先后排序。
+                                // 必须排：失败主体原本在 absorbError（不跟 members 一起走），
+                                // 直接拼接会让「使用兜底发音人」排在「第1次 超时」前面，
+                                // 而真实顺序是「先超时、才切兜底」（用户明确要求顺序要对）。
+                                .sorted()
+                        }
+                    }
+                }
                 groupHasStandby = startsAsStandby
                 head = requestIdx
+                if (absorbedMembers.isNotEmpty()) members = ArrayList(absorbedMembers)
+                if (absorbedFailed) groupFailed = true
+                // 12-10 夜：本笔之前先落盘的兜底/占位过程行补进成员区（见 pendingStandby）。
+                // 顺序仍对：它们比请求行早，但渲染在成员区里，读起来就是「这笔换过音色」。
+                val newReqId = list[requestIdx].reqId
+                if (newReqId.isNotEmpty()) {
+                    pendingStandby.remove(newReqId)?.let {
+                        members.add(it)
+                        groupHasStandby = true
+                    }
+                }
             }
 
             /**
@@ -1316,47 +1388,43 @@ internal class LogGroups(
                     if (isSkip) groupFailed = true
                     return true
                 }
+                // ===== 12-10 夜（用户实报「兜底行挂到了上一段/上一笔的卡上」）=====
+                // 这些过程行的归属**只认 reqId**。
+                // 旧实现有三条判据：同 reqId / 同段号 / 同书章+120 秒。后两条是当年
+                // 「兜底行落盘时 MDC 全空」的补救（12-08 12:04:19 那条 `| | | | | | |`）。
+                // 但 a40ce8f6 已给兜底行压了完整 MDC，reqId 一直在，那两条补救于是只剩
+                // 副作用：**同段**会把兜底行挂到同段另一笔（旁白/对话）的卡上；
+                // **同书章**更是把整段几十条行按「最近的卡」乱认领——真机 21:43:15 的
+                // `女青年01 → duihuaB` 就是这么挂到 2/75（它其实属于 3/75）。
+                // 现在：有 reqId 就只认同 reqId；只有旧日志（reqId 为空）才退回同段判据。
+                // 也不再区分「失败组优先」——同 reqId 就是同一条链，挂哪组都对。
                 for (k in raw.indices.reversed()) {
                     val g = raw[k] as? Item.Group ?: continue
                     val h = list.getOrNull(g.head) ?: continue
-                    // 12-09：**失败组优先**（重试链的老路径）。
-                    // 但兜底并不一定伴随失败：`toggleTry` 设得低时第 1 次失败就切，
-                    // 甚至规则直接投给兜底标签，此时前面根本没有失败卡。原来只找失败组，
-                    // 这类过程行就找不到落点 → 掉到下面的 openCard 单独成卡
-                    //（正是「切兜底又单独一行」的老毛病）。所以第二遍放宽到「最近一张同 reqId
-                    // 或同段的卡」，不限失败组——挂错的风险由 reqId/段号/120 秒三重判据兜住。
-                    if (!failedHeads.contains(g.head)) {
-                        val sameReq2 = e.reqId.isNotEmpty() && h.reqId == e.reqId
-                        val sameSeg2 = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
-                            h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                        if ((sameReq2 || sameSeg2) && withinSeconds(h.time, e.time, 120)) {
-                            raw[k] = Item.Group(
-                                g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
-                                // 12-09 复核修：位置参数只到 pending，dupCount 会被丢回默认 1
-                                //（本文件 :1423、:1856 两处都批注过这个坑，这是第三次）
-                                dupCount = g.dupCount,
-                                isPreload = g.isPreload, standby = g.standby || isStandby,
-                            )
-                            return true
-                        }
-                        continue
-                    }
-                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
-                    val sameSeg = e.paraIndex >= 0 && h.paraIndex == e.paraIndex &&
-                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                    // 第三判据（真机必需）：「使用兜底发音人」/「空音频占位」这两行落盘时
-                    // **书章段号 reqId 全空**（12-08 12:04:19 那条就是 `| | | | | | |`），
-                    // 上面两条都不会命中。书章由排序段写回（keys.map），所以还有书章可比：
-                    // 同书 + 同章 + 120 秒内 + 最近那张失败卡 ⇒ 认作它的过程行。
-                    val sameBookChapter = e.paraIndex < 0 && h.bookName.isNotBlank() &&
-                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
-                    if (!sameReq && !sameSeg && !sameBookChapter) continue
                     if (!withinSeconds(h.time, e.time, 120)) continue
+                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                    // 旧日志退化（兜底行无 MDC）：只认同段号，不再用「同书章」猜。
+                    val sameSegLegacy = e.reqId.isEmpty() && e.paraIndex >= 0 &&
+                        h.paraIndex == e.paraIndex &&
+                        h.bookName == e.bookName && h.chapterTitle == e.chapterTitle
+                    if (!sameReq && !sameSegLegacy) continue
                     raw[k] = Item.Group(
                         g.head, g.members + idx, g.absorbError, g.retryCount, g.pending,
+                        // 12-09 复核修：位置参数只到 pending，dupCount 会被丢回默认 1
                         dupCount = g.dupCount,
                         isPreload = g.isPreload, standby = g.standby || isStandby,
                     )
+                    return true
+                }
+                // ===== 12-10 夜：卡还没出现（过程行先于请求行落盘）=====
+                // 兜底事件原来绕过段序闸门直发，会比同笔的失败行/请求行早落盘几秒到十几秒
+                //（真机 23:16:14.681 那条比失败行早 19 秒）。那一刻这张卡还不存在，
+                // 旧实现只能 `return false` 交给下面 openCard **自己开一张卡**
+                // ⇒ 卡头挂「请求中」、永等不到结局，正是用户实报的那一行。
+                // 现在：暂存起来，等同 reqId 的卡出现时补挂（openCard / 续卡各补一次），
+                // build 结束仍未认领的才落成裸行（不让它凭空消失）。
+                if (e.reqId.isNotEmpty()) {
+                    pendingStandby[e.reqId] = idx
                     return true
                 }
                 return false
@@ -1708,6 +1776,11 @@ internal class LogGroups(
                 }
             }
             closeCard()
+            // 12-10 夜：整轮 build 结束仍没等到卡的过程行（旧日志/被筛掉请求行），
+            // 落成裸行——宁可多一行，也不静默吞掉用户看得见的那条日志。
+            if (pendingStandby.isNotEmpty()) {
+                pendingStandby.values.sorted().forEach { raw.add(Item.Bare(it)) }
+            }
 
             // ===== 11-13 晚：无结局的孤儿卡、且同文随后重发成功 → 按取消丢弃 =====
             //

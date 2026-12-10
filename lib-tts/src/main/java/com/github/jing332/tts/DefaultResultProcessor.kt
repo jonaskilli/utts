@@ -97,6 +97,19 @@ internal class DefaultResultProcessor(
          */
         private const val HOLD_SUSPECT_MS = 8_000L
 
+        /**
+         * 12-10 夜：**读流**独立超时相对「设置页请求超时」的让位量（毫秒）。
+         *
+         * 读流（`ins.readBytes()`）是阻塞读，插件不写字节时无人能打断它——原来只有外层
+         * `withTimeout(本笔预算)` 能收场，而那已经到点了，retry/兜底一次都轮不到。
+         * 真机两笔 0 字节（19984ms / 19843ms）就是这样白等满 20 秒的。
+         * 让出 5 秒后：读流先超时 → 干净失败 → 外层还有余量跑重试/兜底。
+         */
+        private const val READ_TIMEOUT_RESERVE_MS = 5_000L
+
+        /** 读流超时的下限（毫秒）：设置页超时调得很小时，别把正常慢链路砍死。 */
+        private const val MIN_READ_TIMEOUT_MS = 8_000L
+
     }
 
     /** 当前持锁方从何时开始持有（elapsedRealtime；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
@@ -728,8 +741,49 @@ internal class DefaultResultProcessor(
                 // 12-10 晚取证：begin 有、done 没有 = 卡在阻塞读本身（见 processStream 里的判据说明）。
                 // 这两行只在非流式模式打，量很小（每笔两条），不影响日志体积判断。
                 logger.debug { "readBytes begin: kind=${ins.javaClass.simpleName}" }
-                val bytes: ByteArray
-                val cost = measureTimeMillis { bytes = it.readBytes() }
+                // ===== 12-10 夜（用户实报「等满 20 秒才失败，白等一次重试」）=====
+                // 读流原来**没有任何独立超时**：`ins.readBytes()` 是阻塞读，
+                // 插件不写字节就一直挂着，唯一能打断它的是外层 `withTimeout(fetchBudgetMs)`。
+                // 而外层判的是「本笔总预算」（设置页 20s），到点直接整笔判死 ⇒
+                // retry()/兜底分支还没轮到就被取消。真机铁证（12-10 23:16 场次两笔）：
+                //   readBytes done: size=0, cost=19984ms   ← 等了整整 20 秒，一个字节都没来
+                //   readBytes done: size=0, cost=19843ms
+                // 两笔都是「插件侧不产出」，却各自白烧 20 秒，随后才切兜底。
+                //
+                // 现在给读流单独一层更短的超时：它先到点、干净地关流返回失败，
+                // 于是外层还有余量去跑 retry/兜底（这正是 a40ce8f6 给引擎侧让 5s 的同一思路，
+                // 只是那次让的是 JS 调用，让不到这个阻塞读上）。
+                // 取值：设置页超时 − 5s（默认 20s ⇒ 15s），下限 8s。
+                // 实测背书（本文件上方注释记录的 148 笔成功读流）：最长 5780ms、中位 1339ms，
+                // 15s 是 2.6 倍余量；下限 8s 也仍有 1.4 倍。
+                val readBudgetMs =
+                    (request.params.requestTimeout - READ_TIMEOUT_RESERVE_MS)
+                        .coerceAtLeast(MIN_READ_TIMEOUT_MS)
+                var readResult: ByteArray? = null
+                val cost = measureTimeMillis {
+                    readResult = withTimeoutOrNull(readBudgetMs) { it.readBytes() }
+                }
+                val bytes = readResult
+                if (bytes == null) {
+                    // 超时 = 插件在这段时间里一个字节都没给。如实报「读流超时」，
+                    // 与「引擎合成慢」区分开——这句话直接指向插件/网络，不是解码问题。
+                    //
+                    // ⚠️ 这里**不发** ReadAllFromStream：那条事件在服务层的语义是
+                    // 「本笔读到了 N 字节」并会落一行「获取成功：0 字节」成功子行，
+                    // 而本笔其实要判失败——把失败笔记成成功正是 12-08 修过的老毛病。
+                    // 失败由上层 processResult.onFailure → ErrorEvent.ResultProcessor 如实报出。
+                    logger.error {
+                        "readBytes 超时 ${readBudgetMs}ms（插件未返回任何数据）: " +
+                            request.text.take(30)
+                    }
+                    return Err(
+                        StreamProcessorError.AudioSource(
+                            java.io.IOException(
+                                "read timeout ${readBudgetMs}ms (plugin returned no data)"
+                            )
+                        )
+                    )
+                }
                 logger.debug { "readBytes done: size=${bytes.size}, cost=${cost}ms" }
                 // 请求段(插件内部下载) + 读流段(body下载) 相加：
                 // ByteArray型插件前段为主、流式插件后段为主，两种形态都得到完整真实耗时

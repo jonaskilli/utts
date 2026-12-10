@@ -426,13 +426,20 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 val fromTag = config.speechInfo.tag
                 val toTag = standby.speechInfo.tag
                 logger.info { "standby triggered: toggleTry=$toggleTryValue, retries=$retries, fromTag=$fromTag, toTag=$toTag" }
+                // ===== 12-10 夜（用户实报「还没失败就先出兜底行」）=====
+                // 这条事件原来**没传 request** ⇒ `event()` 里 eventGate 取不到 ⇒ 直发落盘，
+                // 绕过了段序闸门。而同一笔的失败行（ErrorEvent.RequestTimeout）是带 request
+                // 走闸门的，要等该段按序回填才放行 ⇒ 真机 23:16 场次里兜底行 14.681 先落、
+                // 失败行 33.189 后落，「先兜底后失败」纯粹是**落盘次序**颠倒，
+                // 不是逻辑上没失败就兜底（原音色在 13.672 读完 0 字节那一刻就已判失败）。
+                // 传 request 后两者同队列同 segmentKey，放行顺序 = push 顺序 = 真实先后。
                 event(NormalEvent.StandbyTts(
                     request.copy(config = standby),
                     fromTag = fromTag,
                     toTag = toTag,
                     reason = "retry",
                     isFallback = config.standbyIsFallback,
-                ))
+                ), request)
                 // 带上「从哪个标签转来」：切换后的请求已被上面一条日志说明了来路，
                 // 服务层不能再把它当成「规则分析失败降级」重复报一次。
                 //
