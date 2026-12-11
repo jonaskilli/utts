@@ -133,6 +133,15 @@ open class PluginTtsProvider(
             //
             // 想恢复旧行为（一律作废）：删掉下面的 isTimeout 判断，回到无条件 removeEngine。
             val isTimeout = e is TimeoutCancellationException
+            // 12-11 复核 P5：本 provider 只会在「内层（引擎/插件）自己超时」时收到
+            // TimeoutCancellationException；若**外层**预算先到（段尾那种 outer<3s 的笔），
+            // 传进来的是普通取消 ⇒ 原来那行 WARN 不会打，debug.log 里就没有配对数值。
+            // 这里补一行 DEBUG（不打 WARN，避免把「外层收尾」误报成插件超时）。
+            if (!isTimeout) logger.debug {
+                "getAudio 被取消 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                    "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
+                    "plugin=${plugin.pluginId}）"
+            }
             // 12-11 观测：这一笔到底等了多久才被判死（与上面完成行同一口径，直接可比）。
             if (isTimeout) logger.warn {
                 "getAudio 超时 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
