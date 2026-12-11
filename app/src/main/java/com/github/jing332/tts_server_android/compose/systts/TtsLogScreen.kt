@@ -174,6 +174,15 @@ private const val RECEIPT_TIMEOUT_MS = 2_500L
  */
 private const val LOG_UI_BATCH_MS = 250L
 
+/**
+ * 12-11 晚复核修：进度行「有 → 无」时的**保持窗口**。
+ *
+ * 一开始按「两次写的间隔几十毫秒」定成 250ms，泵不住跨章起读（要等 U阅 排版，
+ * 全量远晚）。窗口到点仍读到瘦身值就会照样收行 ⇒ 46ms 的闪变成 ≥250ms 的空洞 + 两次位移。
+ * 1s 足够覆盖排版，真停读晚 1s 收行没人看得出。
+ */
+private const val PROGRESS_ROW_HOLD_MS = 1_000L
+
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
 //
@@ -402,16 +411,36 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 搜索词一变就立刻放行（打字要跟手），其余按 LOG_UI_BATCH_MS 合批。
     var displayLogs by remember(vm) { mutableStateOf(rawDisplayLogs) }
     LaunchedEffect(vm) {
-        var lastQuery = searchQuery
+        // ⚠️ 12-11 晚复核修：合批是**协程里每 250ms 读一次** rawDisplayLogs，而
+        // derivedStateOf 跨快照后每次读都可能产出新 List 实例 ⇒ 只靠引用判等挡不住，
+        // 静置（没有任何新日志）也会 4 次/秒换掉 displayLogs，把 logGroups 的
+        // `remember(displayLogs, …)` key 打穿 —— 优化白做，还可能微抖。
+        // 所以先看一个便宜的变化键：只有上游真的变了才去重算、才发新列表。
+        var lastKey: String? = null
         while (true) {
             delay(LOG_UI_BATCH_MS)
-            val q = searchQuery
-            val src = rawDisplayLogs
-            if (src !== displayLogs || q != lastQuery) {
-                displayLogs = src
-                lastQuery = q
+            val key = listOf(
+                vm.logs.size, vm.logs.lastOrNull()?.time,
+                vm.pluginLogs.size, vm.speechRuleLogs.size,
+                searchQuery.trim(),
+                vm.scopeBook.value, vm.scopeChapter.value,
+                vm.showPluginLogs.value, vm.showSpeechRuleLogs.value,
+                vm.showDebugLogs.value, vm.selectedLevels.joinToString(","),
+            )
+            if (key != lastKey) {
+                lastKey = key
+                val src = rawDisplayLogs
+                if (src !== displayLogs) displayLogs = src
             }
         }
+    }
+
+    // 搜索词一变**立刻**放行（打字要跟手）：合批循环最快也要等 250ms 才轮到下一拍，
+    // 单靠它打字会有顿挫。这里给一个不走节流的直通道，等价于「搜索例外」。
+    // ⚠️ 12-11 晚复核修：原先靠循环里比 searchQuery 实现「立即」，实际最迟仍等 250ms。
+    LaunchedEffect(searchQuery) {
+        val src = rawDisplayLogs
+        if (src !== displayLogs) displayLogs = src
     }
 
     // 匹配统计(控制行展示用)
@@ -493,20 +522,24 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             // readProgress.json（只有 playing/at —— 本机 07:46 实测就是
             // `{"playing":false,"at":…}`，合成字段全无），紧接着 playFrom 才写全量。
             // 两次写只隔几十毫秒，而本侧是 FileObserver 事件驱动 ⇒ 中间那一笔必被读到
-            // ⇒ hasSynthLine=false ⇒ 整行不渲染。
-            // 治法（只削瞬时，不改语义）：**从「有」掉到「没有」时先挂 250ms**，期间每
-            // ~80ms 重读一次；等来全量就当没发生过；确实没来才真收。用户口径「这行本来
-            // 只在朗读中才有」照旧成立——真停读仍会收，只是不再闪。
+            // ⇒ 判据(hasProgressRow)=false ⇒ 整行不渲染。
+            // 治法（只削瞬时，不改语义）：**从「有」掉到「没有」时先挂 PROGRESS_ROW_HOLD_MS
+            //（1000ms）**，期间每 ~80ms 重读一次；等来全量就当没发生过；确实没来才真收。
+            // 用户口径「这行本来只在朗读中才有」照旧成立——真停读仍会收，只是不再闪。
             while (true) {
                 // 同 playingSnap：外部存储 stat 一律走 IO 线程（11-15 晚修）。
                 var next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.readRaw()
                 }
-                // 只在「当前显示着 → 读到没合成数据」这一次跳变上做迟滞（已隐藏时就别空转）
-                val dropping = (next == null || !hasSynthLine(next)) &&
-                    (value?.let { hasSynthLine(it) } == true)
+                // 只在「当前显示着 → 读到没有」这一次跳变上做迟滞（已隐藏时就别空转）。
+                // 判据=hasProgressRow（与渲染同一份），见该函数注释。
+                val dropping = !hasProgressRow(next) && hasProgressRow(value)
                 if (dropping) {
-                    val deadline = android.os.SystemClock.uptimeMillis() + 250L
+                    // ⚠️ 窗口=1000ms，不是 250ms（12-11 晚复核修）：两次写之间隔着多久不确定，
+                    // 跨章起读要等 U阅 排版，全量可能远晚于「几十毫秒」。窗口太短会出现
+                    // 「到点仍读到瘦身值 ⇒ 照样收行 ⇒ 250ms 空洞 + 两次位移」，比原来更扎眼。
+                    // 真停读晚 1s 才收这一行，用户感知不到；换来的是「只跳一次」。
+                    val deadline = android.os.SystemClock.uptimeMillis() + PROGRESS_ROW_HOLD_MS
                     while (android.os.SystemClock.uptimeMillis() < deadline) {
                         kotlinx.coroutines.withTimeoutOrNull(80) {
                             com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.changes.first()
@@ -514,7 +547,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         val again = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.readRaw()
                         }
-                        if (again != null && hasSynthLine(again)) {
+                        if (hasProgressRow(again)) {
                             next = again
                             break
                         }
@@ -645,7 +678,18 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
             )
             // 状态更新后重组出完整列表再滚：等一帧让 displayLogs 生效
+            // ⚠️ 12-11 晚复核修：displayLogs 现在走 250ms 合批，**一帧不够**——
+            // 这一帧里 LazyColumn 渲染的还是旧的收窄列表，拿全量组算出的 target 去滚它
+            // （下标远超其项数）会滚到列表尾部，而后面那 2 帧校正（≈32ms）也早已跑完，
+            // 250ms 后列表才换成全量、滚动位置不再重算 ⇒ 正是 11-16「回不到原位」的复现。
+            // 修法：等 displayLogs 真追上全量再滚，最多等 600ms（合批 250ms 的两倍余量）。
             withFrameNanos { }
+            runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(600) {
+                    androidx.compose.runtime.snapshotFlow { displayLogs.size }
+                        .first { it >= fullList.size }
+                }
+            }
             // ===== 11-28（用户实报「搜索正文后点回原位回不到原位」）=====
             //
             // ## 根因：idx 与 entryToList 处在**两个不同的下标空间**
@@ -1136,7 +1180,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 )
                 // 11-16 用户令：「如果没有后台合成那一行文字，吸顶区下方那条分隔线也不要，
                 // 书名框和章节框的描边就能代替」。
-                // 所以这条线的存在性=**合成进度行是否会渲染**（同一判据，抽成 hasSynthLine）。
+                // 所以这条线的存在性=**合成进度行是否会渲染**（同一判据 hasProgressRow）。
                 // ⚠️ 12-11 晚：这条线已搬进合成进度行内部（见 PinnedLogHeader 第三行的末尾），
                 // 跟那行一起出现/消失，判据只剩一份，不会再出现"线在、行不在"的错位。
             }
@@ -1998,14 +2042,25 @@ private fun BookPickRow(
 /** 按范围清日志的目标：chapter=null 表示清整本书（11-15 晚红叉用）。 */
 internal data class ClearScope(val book: String, val chapter: String?)
 
-/** 吸顶区③-b「合成进度行」是否会出现——吸顶区分隔线的存在性跟它走（11-16 用户令）。 */
-private fun hasSynthLine(
+/**
+ * 吸顶区③-b「合成进度行」是否会出现——**唯一判据**。
+ *
+ * ⚠️ 12-11 晚复核修：原来这里只认**合成侧**字段（synthTotal/synthChapter/synthIndex），
+ * 而真正决定这行画不画的是渲染处那句
+ * `showProgLine = synthTotal > 0 || synthNameOrNum.isNotBlank() || playTotal > 0`——
+ * 多一个 `playTotal`（播放侧章总段数）。两套判据就必然分家：一旦出现「播放侧有数、
+ * 合成侧空」的快照（本章已备完 / 刚停读），迟滞门控 false、渲染却亮着，
+ * 那 1~2 帧的闪在这一状态下**根本没修**。故合并成一份，两处都读它。
+ */
+private fun hasProgressRow(
     snap: com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?
 ): Boolean {
     val s = snap ?: return false
     if (s.synthTotalSegs > 0) return true
     if (shortChapterLabel(s.synthChapterTitle).isNotBlank()) return true
-    return s.synthChapterIndex >= 0
+    if (s.synthChapterIndex >= 0) return true
+    // 播放侧字段：本章总段数有值就说明这行有东西可画（渲染处第三项同源）
+    return s.totalSegs > 0
 }
 
 // ===================== 日志吸顶区（11-11 用户令「书名和章节名一直置顶」）=====================
@@ -2966,7 +3021,8 @@ private fun PinnedLogHeader(
             else Color(0xFF2F3B39)
             val progScoreDimColor = if (darkTheme) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.40f)
             else Color(0xFF2F3B39).copy(alpha = 0.40f)
-            val showProgLine = synthTotal > 0 || synthNameOrNum.isNotBlank() || playTotal > 0
+            // 判据必须与迟滞那段共用一份（hasProgressRow），别再各写一套
+            val showProgLine = hasProgressRow(snap)
             if (showProgLine) {
             Row(
                 modifier = Modifier
@@ -3136,7 +3192,10 @@ private fun PinnedLogHeader(
 
                 Spacer(Modifier.height(7.dp))
                 // 11-16 那条「控件带 / 日志流」分隔线搬到这里：跟着本行一起画，
-                // 不再占 topBar 的布局高度（见 TtsLogScreen 里原位置的注释）
+                // 与进度行**同生同灭**——判据只剩 hasProgressRow 一份，不会再出现
+                // 「线在、行不在」的错位（原先它挂在 topBar 里，要各自判一次存在性）。
+                // ⚠️ 它仍在 PinnedLogHeader 的 Column 里，照常占布局高度（1dp），
+                // 这点原注释写错成「不占高度」，12-11 复核指出后改准。
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                 )
