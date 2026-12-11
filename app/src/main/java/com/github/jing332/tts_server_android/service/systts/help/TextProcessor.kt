@@ -155,6 +155,9 @@ class TextProcessor : ITextProcessor {
         // ⚠️ override 不能带默认值（Kotlin 规则，CI 实锤 120:26），默认值由接口声明。
         paraIndex: Int,
         paraTotal: Int,
+        // 12-11（根治串书第 1 步）：本笔书名，透传给朗读规则
+        //（规则据此决定角色表槽位与落盘文件，不再读共享 data.json 判「当前书」）。
+        bookName: String,
     ): Result<List<TextSegment>, TextProcessorError> {
         val resultList = mutableListOf<TextSegment>()
         val replacedText = replace(text, ReplaceExecution.BEFORE)
@@ -203,7 +206,7 @@ class TextProcessor : ITextProcessor {
                 splitAndAdd(replacedText, presetConfig)
             } else if (isMultiVoice) {
                 // 加赛（慢钥不硬切）对播放请求一律开启——预热已删，不存在「后台备货」口径
-                val fragments = engine.handleText(replacedText, speechRules)
+                val fragments = engine.handleText(replacedText, speechRules, bookName = bookName)
 
                 fragments.forEach { txtWithTag ->
                     if (txtWithTag.text.isNotBlank()) {

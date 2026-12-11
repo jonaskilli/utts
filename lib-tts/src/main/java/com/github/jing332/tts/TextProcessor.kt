@@ -26,6 +26,7 @@ internal class TextProcessor(val context: SynthesizerContext) : ITextProcessor {
         // 原样挂到每个分句上，保持链路一致。
         paraIndex: Int,
         paraTotal: Int,
+        bookName: String,
     ): Result<List<TextSegment>, TextProcessorError> {
         val parts = StringUtils.splitSentences(text)
         // 12-10：本段切成了几笔、每笔是第几笔，**只在这里知道**，故在此打上 paraSeq。

@@ -31,11 +31,11 @@ sealed class ErrorEvent(open val cause: Throwable? = null) : Event {
         val request: RequestPayload,
         /** 被超时阶段的真实用时（毫秒）：取流=取流耗时；解码=解码耗时 */
         val elapsedMs: Long = 0,
-        /** 当时**实际传给 withTimeout** 的那份预算（毫秒）。
-         *  取流 = penBudgetMs（min(笔公式预算, 段剩余)）；
+        /** **真正判死的那道闸**（毫秒）。
+         *  取流 = engineTimeoutMs（引擎单次上限 = min(attemptBudgetMs(字数), 外层预算−5s)）；
          *  解码 = attemptLeftMs（含 DECODE_FLOOR_MS 下限）。
-         *  ⚠️ 别填公式预算：段 deadline 将尽时公式预算远大于实际生效值，
-         *  日志会印出「预算 20s」而实际只给 3s，对不上。 */
+         *  ⚠️ 别填外层笔预算：12-11 起两者不再同值（前者按字数放宽，后者含重试链），
+         *  填错会印出「超时 31.2s（上限 60s）」这种自相矛盾（12-10 用户已为同类矛盾问过一次）。 */
         val budgetMs: Long = 0,
         /** ===== 12-10（用户实问「20.1 秒超时了，但预算说是 58 秒，这是怎么回事」）=====
          *  超时那一刻**整段预算还剩多少**（毫秒），0 表示调用方没给段上下文。

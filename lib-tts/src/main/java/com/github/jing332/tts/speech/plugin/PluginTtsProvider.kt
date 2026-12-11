@@ -86,6 +86,12 @@ open class PluginTtsProvider(
         // source.data mapping to ttsrv.tts.data for javascript：
         // 2026-11-15（引擎实例池）改为随 getAudio 传入、在引擎锁内赋值。
         // 原来在这里（锁外）赋值，池化后同一实例被不同音色复用时会被后一路覆盖 → 串音。
+        // ===== 12-11 观测（用户授权「想加观测日志可以加」）=====
+        // 插件取音频到底花了多久、闸是多少、文本多长——这三项以前只能靠 debug.log
+        // 里「start request」与「fetch begin」两行**跨线程对时间**去推，配对还容易错。
+        // 现在这两行由本 provider 自己打：完成一笔一行 DEBUG（debug.log，不上日志页），
+        // 超时一笔一行 WARN（含实际等待）——C 类「短段整笔卡死」下次可直接看数值。
+        val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val engine = ensureUsableEngine()
             engine?.getAudio(
@@ -97,7 +103,13 @@ open class PluginTtsProvider(
                 pitch = pitch,
                 source = source,
                 timeoutMs = params.requestTimeout
-            ) ?: throw IllegalStateException("Engine not initialized: ${plugin.pluginId}")
+            )?.also {
+                logger.debug {
+                    "getAudio 完成 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                        "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
+                        "plugin=${plugin.pluginId}, voice=${source.voice}）"
+                }
+            } ?: throw IllegalStateException("Engine not initialized: ${plugin.pluginId}")
         } catch (e: CancellationException) {
             // ===== 11-13 晚：取消后「作废引擎 or 保留引擎」折中（用户选定）=====
             //
@@ -121,6 +133,12 @@ open class PluginTtsProvider(
             //
             // 想恢复旧行为（一律作废）：删掉下面的 isTimeout 判断，回到无条件 removeEngine。
             val isTimeout = e is TimeoutCancellationException
+            // 12-11 观测：这一笔到底等了多久才被判死（与上面完成行同一口径，直接可比）。
+            if (isTimeout) logger.warn {
+                "getAudio 超时 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                    "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
+                    "plugin=${plugin.pluginId}, voice=${source.voice}）"
+            }
             state = EngineState.Uninitialized()
             if (isTimeout) {
                 runCatching { CachedEngineManager.removeEngine(source) }

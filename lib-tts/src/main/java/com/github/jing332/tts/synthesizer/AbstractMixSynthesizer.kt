@@ -232,7 +232,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 val segmentIndex = if (segment.paraIndex >= 0) segment.paraIndex else paraIndex
                 var failure: SynthesisError? = null
                 textProcessor
-                    .process(segment.text, presetConfig, segmentIndex, paraTotal)
+                    .process(
+                        segment.text, presetConfig, segmentIndex, paraTotal,
+                        bookName = params.bookName,
+                    )
                     .onSuccess { list ->
                         // 11-17 用户令：不再过滤纯符号段——正文里是什么就发什么，
                         // 「“……”」这类段原样进请求、原样进日志（引擎念出来是静音/停顿，
@@ -254,7 +257,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         }
 
         textProcessor
-            .process(params.text, presetConfig, paraIndex, paraTotal)
+            .process(
+                params.text, presetConfig, paraIndex, paraTotal,
+                bookName = params.bookName,
+            )
             // 11-17 用户令：同批量路径，只滤纯空白，纯符号段原样保留（正文=TTS 文本）。
             .onSuccess { list -> return Ok(list.filterNot { it.text.isBlank() }) }
             .onFailure { err: TextProcessorError ->
@@ -294,8 +300,26 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 最长 5780ms、中位 1339ms，无一条 ≥10s（余量 2.6 倍）。
         // 下限 3000ms 是给「段尾 200ms 救援窗」这类极小预算兜底：宁可外层先到，
         // 也不能把引擎超时压成 0 或负数。
+        // ===== 12-11 夜（用户令「先把能避免的错误给避免掉」）=====
+        // 原写法第一个参数取 `request.params.requestTimeout`（= 设置页「请求超时」，缺省 20s），
+        // 于是「按字数放宽」那条公式（attemptBudgetMs = max(设置值, 3s + 250ms×字数)）
+        // **在真正设超时的地方从未生效** —— 长段照样被 20s 硬砍。
+        //
+        // 真机数据（12-11，旁白女声-超拟人(Pro) 596 笔成功样本）：
+        //   1–20 字中位 1.7s / 60–80 字 9.3s / 80–120 字 14.7s（p90 20.5s，最大 21.1s）
+        // 当天 7 条错误里有 6 条超时，其中 4 条是 92–142 字的长段：按公式本该拿
+        // 26–38.5s，实际只给 20s ⇒ 到点被砍；而它们的重试都在 14–20.5s 内成功了。
+        //
+        // 现在改用 attemptBudgetMs(本笔字数)：短笔仍取设置值（20s，不放松），
+        // 长笔按字数放宽、封顶 50s，与设置页文案「3 秒 + 250 毫秒 × 字数」对齐。
+        //
+        // 顺带修好读流预算：DefaultResultProcessor 的读流预算以本值为上限代理
+        //（requestTimeout − 取流耗时 − 宽限），放宽后「取流已经吃掉大半预算」的长笔
+        // 不再只剩 1.5s 地板 —— 12-11 18:20:29 那条
+        // 「源错误：read timeout 1500ms (plugin returned no data)」正是这么来的
+        //（取流 18.8s + 地板 1.5s；按 113 字算应给 31.2s，读流可得约 11s）。
         val engineTimeoutMs = minOf(
-            request.params.requestTimeout,
+            attemptBudgetMs(request.text.length),
             (fetchBudgetMs - ENGINE_TIMEOUT_RESERVE_MS).coerceAtLeast(MIN_ENGINE_TIMEOUT_MS)
         )
         val result = try {
@@ -312,8 +336,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 ErrorEvent.RequestTimeout(
                     request,
                     elapsedMs = SystemClock.elapsedRealtime() - fetchStartMs,
-                    budgetMs = fetchBudgetMs,
-                    // 12-10：整段总闸还剩多少（与上面「本笔上限」是两个口径，见 ErrorEvent 注释）
+                    // 12-11：填**真正判死的那道闸**（引擎单次上限），不是外层笔预算。
+                    // 两者不再同值后，填外层会印出「超时 31.2s（上限 60s）」这种自相矛盾
+                    //（用户 12-10 就为这类矛盾问过一次：「20.1s 超时了，预算却说 58 秒」）。
+                    budgetMs = engineTimeoutMs,
+                    // 12-10：整段总闸还剩多少（与上面「单次上限」是两个口径，见 ErrorEvent 注释）
                     segmentLeftMs =
                         if (segmentDeadlineMs > 0)
                             (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)
@@ -703,7 +730,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 段 deadline 将尽时会印出「用时 15.1s（预算 20s）」而实际只给了 1s。
                     elapsedMs = SystemClock.elapsedRealtime() - decodeStartMs,
                     budgetMs = attemptLeftMs,
-                    // 12-10：整段总闸还剩多少（与上面「本笔上限」是两个口径，见 ErrorEvent 注释）
+                    // 12-10：整段总闸还剩多少（与上面「单次上限」是两个口径，见 ErrorEvent 注释）
                     segmentLeftMs =
                         if (segmentDeadlineMs > 0)
                             (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)

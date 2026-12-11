@@ -1813,16 +1813,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // elapsed/budget 均为 0 的老事件（旧调用方/无上下文）退回旧写法，行为不变。
                 val timeoutHead =
                     if (e.elapsedMs > 0 && e.budgetMs > 0) {
-                        // ===== 12-10（用户实问「20.1s 超时了，但预算说是 58 秒」）=====
-                        // 旧写法只印 budgetMs。可「预算」有两个口径，只印一个必被误读：
-                        //   · 本笔上限（单次 deadline，默认 20s）——这次就是被它卡死的；
-                        //   · 整段总闸只剩多少（段预算 60s）——用户截图里那个 59s 是它。
-                        // 真机上「超时：20.1s（预算 59s）」读起来像「说好 59s、20s 就砍了」，
-                        // 其实是两码事。现在两个都印：本笔上限在前（它是判死依据），
-                        // 整段剩余在后（0 表示无段上下文，不印）。
+                        // ===== 12-11（用户令：印真正砍它的那个值）=====
+                        // 12-10 印的是「本笔上限」= 外层笔预算（含重试/兜底链，60s），
+                        // 可真正判死的从来不是它：插件出来的流有个更早的单次闸
+                        //（engineTimeoutMs）。12-11 实测那条「超时：20.1s（本笔上限 60s）」
+                        // 就是 20s 的引擎闸砍的，60s 一次都没用上——用户直接问「20.1s 超时，
+                        // 怎么写着 60s」。现在 budgetMs 填的就是那道闸，标签随之改成「单次上限」。
+                        // 整段剩余仍印在后面（0 = 无段上下文，不印），两个数都是实际值。
                         val head = "超时：" +
                             String.format(java.util.Locale.US, "%.1fs", e.elapsedMs / 1000.0) +
-                            "（本笔上限 " +
+                            "（单次上限 " +
                             String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0)
                         if (e.segmentLeftMs > 0) {
                             head + " / 整段剩 " +
