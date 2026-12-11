@@ -416,10 +416,10 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         // 静置（没有任何新日志）也会 4 次/秒换掉 displayLogs，把 logGroups 的
         // `remember(displayLogs, …)` key 打穿 —— 优化白做，还可能微抖。
         // 所以先看一个便宜的变化键：只有上游真的变了才去重算、才发新列表。
-        var lastKey: String? = null
+        var lastKey: List<Any?>? = null
         while (true) {
             delay(LOG_UI_BATCH_MS)
-            val key = listOf(
+            val key: List<Any?> = listOf(
                 vm.logs.size, vm.logs.lastOrNull()?.time,
                 vm.pluginLogs.size, vm.speechRuleLogs.size,
                 searchQuery.trim(),
