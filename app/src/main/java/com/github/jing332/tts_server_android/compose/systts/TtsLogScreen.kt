@@ -160,6 +160,20 @@ private val RE_HTML_TAG_DOTALL = Regex("(?s)<[^>]*>")
  */
 private const val RECEIPT_TIMEOUT_MS = 2_500L
 
+/**
+ * 12-11 晚：日志列表上屏的**合批间隔**。
+ *
+ * 朗读中每合成/播放一笔就落 3 行左右日志，而列表的数据链是
+ * `filteredLogs`（合并+排序+整卡归组）→ `displayLogs`（书/章/搜过滤）→ `LogGroups.build`
+ *（再全量归组+排序）。链条是纯派生的，每来一行新日志就整条重算一遍，主日志窗口上限
+ * 40000 行 ⇒ 一次重建十几~几十毫秒，每秒被切掉十几几十毫秒的帧，手指上就是「滑不动」；
+ * 停读后没有新日志 ⇒ 顺滑。这是用户实报那对现象的分水岭。
+ *
+ * 治法：界面最多每 250ms 认一次最新列表。代价只是「新日志出现最多晚 250ms」——
+ * 朗读刷屏本来就快，肉眼无感；收益是重建频率从「每行一次」降到「每秒 4 次」。
+ */
+private const val LOG_UI_BATCH_MS = 250L
+
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
 //
@@ -351,7 +365,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
 
     // 基础列表 = 等级/插件筛选结果 → 书/章收窄（11-10）→ 搜索词实时过滤。
     // 书/章收窄放在搜索之前：搜索是在「选定范围内」找词，符合直觉
-    val displayLogs by remember(vm) {
+    // 12-11 晚：更名 rawDisplayLogs —— 它仍是「最新」结果，但界面上游要过一道合批
+    //（见下面的 displayLogs），否则朗读中每落一行就整条链重算，见 LOG_UI_BATCH_MS 注释。
+    val rawDisplayLogs by remember(vm) {
         derivedStateOf {
             val q = searchQuery.trim()
             val base = vm.filteredLogs
@@ -377,6 +393,24 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             // 详情与「不要再加回来」的前提见文件末尾 PRELOAD 分区撤销注。
             val filtered = if (q.isNotEmpty()) base.filter { it.matchesQuery(q) } else base
             filtered
+        }
+    }
+
+    // ===== 12-11 晚：上屏合批（治「朗读中滑不动、停读后顺滑」）=====
+    // 只在上游截流一次，下游（logGroups / 列表 / matchCount / 定位）全部读这份合批结果，
+    // 保证它们处在同一个下标空间——绝不能一半用新列表、一半用旧列表。
+    // 搜索词一变就立刻放行（打字要跟手），其余按 LOG_UI_BATCH_MS 合批。
+    var displayLogs by remember(vm) { mutableStateOf(rawDisplayLogs) }
+    LaunchedEffect(vm) {
+        var lastQuery = searchQuery
+        while (true) {
+            delay(LOG_UI_BATCH_MS)
+            val q = searchQuery
+            val src = rawDisplayLogs
+            if (src !== displayLogs || q != lastQuery) {
+                displayLogs = src
+                lastQuery = q
+            }
         }
     }
 
@@ -452,10 +486,39 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     val progressSnap by produceState<com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?>(
         initialValue = null,
         producer = {
+            // ===== 12-11 晚（用户录屏实拍，逐帧核过）：治「朗读中整行闪一下」=====
+            // 现场：07:18:18 / 07:18:19 两次点 ▶，吸顶进度行各消失 1~2 帧（46ms），
+            // 帧差量到下面日志整体位移 128px（逐帧核过「成功」绿标：187→155→155→187 行）。
+            // 来源不是 UI：U阅 收到 act=stop 时 `ReadProgressFile.clear()` 先写一份**瘦身**
+            // readProgress.json（只有 playing/at —— 本机 07:46 实测就是
+            // `{"playing":false,"at":…}`，合成字段全无），紧接着 playFrom 才写全量。
+            // 两次写只隔几十毫秒，而本侧是 FileObserver 事件驱动 ⇒ 中间那一笔必被读到
+            // ⇒ hasSynthLine=false ⇒ 整行不渲染。
+            // 治法（只削瞬时，不改语义）：**从「有」掉到「没有」时先挂 250ms**，期间每
+            // ~80ms 重读一次；等来全量就当没发生过；确实没来才真收。用户口径「这行本来
+            // 只在朗读中才有」照旧成立——真停读仍会收，只是不再闪。
             while (true) {
                 // 同 playingSnap：外部存储 stat 一律走 IO 线程（11-15 晚修）。
-                val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                var next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.readRaw()
+                }
+                // 只在「当前显示着 → 读到没合成数据」这一次跳变上做迟滞（已隐藏时就别空转）
+                val dropping = (next == null || !hasSynthLine(next)) &&
+                    (value?.let { hasSynthLine(it) } == true)
+                if (dropping) {
+                    val deadline = android.os.SystemClock.uptimeMillis() + 250L
+                    while (android.os.SystemClock.uptimeMillis() < deadline) {
+                        kotlinx.coroutines.withTimeoutOrNull(80) {
+                            com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.changes.first()
+                        }
+                        val again = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.readRaw()
+                        }
+                        if (again != null && hasSynthLine(again)) {
+                            next = again
+                            break
+                        }
+                    }
                 }
                 // 12-11：同上，心跳不算变化（进度行的合成前沿字段照常即时刷新）
                 if (!sameSnapshotIgnoringHeartbeat(next, value)) value = next
@@ -1073,13 +1136,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 )
                 // 11-16 用户令：「如果没有后台合成那一行文字，吸顶区下方那条分隔线也不要，
                 // 书名框和章节框的描边就能代替」。
-                // 所以这条线的存在性=**合成进度行是否会渲染**（同一判据，抽成 hasSynthLine，
-                // 免得两处各写一份又走样）。有进度行时它把"控件带"和"日志流"分开；
-                // 没进度行时，书框/章框那圈描边本身就是边界，再多一条线是重复。
-                if (vm.logs.isNotEmpty() && hasSynthLine(progressSnap))
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                )
+                // 所以这条线的存在性=**合成进度行是否会渲染**（同一判据，抽成 hasSynthLine）。
+                // ⚠️ 12-11 晚：这条线已搬进合成进度行内部（见 PinnedLogHeader 第三行的末尾），
+                // 跟那行一起出现/消失，判据只剩一份，不会再出现"线在、行不在"的错位。
             }
         }
     ) { paddingValues ->
@@ -2673,6 +2732,14 @@ private fun PinnedLogHeader(
         // 数据：章名与段号来自快照（U阅 写的合成侧信息——注：快照是播放侧，
         // 合成侧章/段由 UTTS 自己从 in-flight 请求行提取，见 synthesizedAhead 计算）。
         // 没在朗读整行隐藏。
+        // ===== 12-11 晚 22:5x（用户当场否掉我的"零高度叠加"版）=====
+        // 上一版让它报 0 高度、压在日志区上，用户一眼指出：「叠加层处理应该不对，朗读的
+        // 时候，第一行就被这行挡住了吧」——说得对：不占位就得遮住列表第一行，等于拿一个
+        // 缺陷换另一个，撤。
+        // ⇒ 回**正常占位**（不包 Box、不铺底色），它谁也不挡。
+        //   而"不跳"由数据侧保证：progressSnap 那段迟滞（读到瘦身快照先挂 250ms 等全量），
+        //   朗读期间行确实常在 ⇒ 位置恒定、不闪。只有真停读/真开始朗读才收起/出现一次，
+        //   那时日志已停/未起，和滚动没有冲突。
         playingSnap?.let { snap ->
             // 用户定稿格式（融合旧 1/32 与章名双信息）：
             //   跨章预取（合成章≠播放章）：「后台合成 第6章 1/35（当前：第5章3/25）」
@@ -3068,6 +3135,11 @@ private fun PinnedLogHeader(
             }
 
                 Spacer(Modifier.height(7.dp))
+                // 11-16 那条「控件带 / 日志流」分隔线搬到这里：跟着本行一起画，
+                // 不再占 topBar 的布局高度（见 TtsLogScreen 里原位置的注释）
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                )
             }
         }
 

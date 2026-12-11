@@ -1,6 +1,7 @@
 package com.github.jing332.tts_server_android.compose.systts
 
 import android.util.Log
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
@@ -295,7 +296,20 @@ class TtsLogViewModel : ViewModel() {
         java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
 
     val filteredLogs: List<LogEntry>
-        get() {
+        get() = filteredLogsCache.value
+
+    // ===== 12-11 晚（用户实报「朗读中上下滑卡顿，停读后顺滑」）=====
+    // 这份列表原先是个纯 getter：朗读中每落一行日志，界面上好几处 derivedStateOf
+    //（displayLogs / matchCount / bodyMatchCount …）各调它一次，每次都要从头跑
+    //「合并 + sortedBy + 整卡归组」（主日志上限 40000 行）。合成每一笔落 3 行左右，
+    // 于是同一份结果每秒被重算十几次，主线程被吃掉几十毫秒 ⇒ 手指上就是「滑不动」。
+    // 用 derivedStateOf 缓存：依赖的 state（logs / 开关 / 级别）没变就只算一次，
+    // 谁读都拿同一份 —— 语义完全不变，只是不再重复劳动。
+    // by lazy：等下面那些 mutableStateOf 都初始化完，第一次被读时才建。
+    private val filteredLogsCache by lazy { derivedStateOf { computeFilteredLogs() } }
+
+    /** 原 filteredLogs 的 getter 体，原样搬到这里（返回值语义一字未改）。 */
+    private fun computeFilteredLogs(): List<LogEntry> {
             // 勾选=全量混排（用户 09-09）：主列表与勾选的辅助缓冲按时间戳合并。
             // 不勾选=不混入（用户 10-03 拍板，推翻 09-09 的 ERROR/WARN 旁路放行）：
             // 插件/规则的黄警红错常年混在主时间流里搅乱主日志。唯一例外=朗读规则的
@@ -349,7 +363,7 @@ class TtsLogViewModel : ViewModel() {
             return inheritMissingBookChapter(merged.filter { keep(it) })
             // 注：搜索词不做过滤——搜索是定位(跳转+高亮)，由 TtsLogScreen/LogScreen 处理，
             // 保留完整列表便于查看匹配项的前后文
-        }
+    }
 
     /** 是否处于「只看错误」态（ERROR+WARN 两档同选，与 isErrorsOnly() 同源） */
     private fun isErrorsOnlyView(levels: List<Int>): Boolean =
