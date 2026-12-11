@@ -808,10 +808,18 @@ internal class DefaultResultProcessor(
                 // 用 requestTimeout 当「本笔预算」的代理是**保守**的：长句时
                 // attemptBudgetMs 会比它更大（3s+250ms/字），代理只会让内层更早到点，
                 // 不会晚于外层——正是我们要的方向。
+                // 12-11（复核 P1 修）：本笔预算必须与主链路**同一个公式**。
+                // 原来这里直接拿 `request.params.requestTimeout`（＝设置值 20s）当代理，
+                // 而主链路已按字数放宽到 26–38.5s ⇒ 两处口径分家：取流花掉 18.8s 时
+                // 这里只剩 1s、被夹到 1.5s 地板，一个字节没等到就判死
+                //（12-11 18:20:29 那条「源错误 read timeout 1500ms」）。
+                // 现在两侧都走 com.github.jing332.tts.synthesizer.AttemptBudget。
+                val attemptMs = com.github.jing332.tts.synthesizer.AttemptBudget
+                    .of(request.params.requestTimeout, request.text.length)
                 val readBudgetMs = minOf(
-                    (request.params.requestTimeout - READ_TIMEOUT_RESERVE_MS)
+                    (attemptMs - READ_TIMEOUT_RESERVE_MS)
                         .coerceAtLeast(MIN_READ_TIMEOUT_MS),
-                    (request.params.requestTimeout - requestCostMs
+                    (attemptMs - requestCostMs
                         - READ_TIMEOUT_GRACE_MS - 200L)
                         .coerceAtLeast(MIN_READ_TIMEOUT_FLOOR_MS),
                 )

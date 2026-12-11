@@ -295,6 +295,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // **两层同值 ⇒ 外层永远先到，内层那次"自己判死→retry→兜底"永远轮不到**，
         // 用户听到的就是「每笔先空等满 20 秒才换音色」。同一坑在解码锁那边已经写过一次
         //（见 DefaultResultProcessor 关于「两层同值，自愈分支从来没机会执行」的注释）。
+        // ⚠️ 12-11 复核补：「5 秒让位」是**计时口径**上的让位，引擎自己还要先花时间重建
+        //（ensureUsableEngine 实测 1~4s），那部分不计入引擎 withTimeout 的起点 ⇒
+        // 极端情况余量只剩 1s 甚至被反超。属既有风险、本次未加剧，调参时别把它当保证。
+        //
         // 现在给引擎留出 5 秒让位：引擎先自己超时（0 字节返回 = 一次干净的失败），
         // 外层还有时间跑 retry/兜底。15000ms 的安全性有实测背书：真机 148 笔成功读流
         // 最长 5780ms、中位 1339ms，无一条 ≥10s（余量 2.6 倍）。
@@ -313,11 +317,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 现在改用 attemptBudgetMs(本笔字数)：短笔仍取设置值（20s，不放松），
         // 长笔按字数放宽、封顶 50s，与设置页文案「3 秒 + 250 毫秒 × 字数」对齐。
         //
-        // 顺带修好读流预算：DefaultResultProcessor 的读流预算以本值为上限代理
-        //（requestTimeout − 取流耗时 − 宽限），放宽后「取流已经吃掉大半预算」的长笔
-        // 不再只剩 1.5s 地板 —— 12-11 18:20:29 那条
-        // 「源错误：read timeout 1500ms (plugin returned no data)」正是这么来的
-        //（取流 18.8s + 地板 1.5s；按 113 字算应给 31.2s，读流可得约 11s）。
+        // ⚠️ 12-11 复核纠错（原注释写「顺带修好读流预算」是**假的**）：放宽后的值只进了
+        // 交给插件的**副本**（params.copy(requestTimeout = engineTimeoutMs)），而读流阶段
+        // 用的还是原始 request ⇒ 读流预算仍锚设置值 20s，18:20:29 那条
+        // 「源错误：read timeout 1500ms」照旧复现。
+        // 真修法：读流预算改成调同一个公式（见 DefaultResultProcessor 里对 AttemptBudget 的用法，
+        // 以及 12-11 复核 P1）。两处口径现在都走 AttemptBudget.of(设置值, 字数)。
         val engineTimeoutMs = minOf(
             attemptBudgetMs(request.text.length),
             (fetchBudgetMs - ENGINE_TIMEOUT_RESERVE_MS).coerceAtLeast(MIN_ENGINE_TIMEOUT_MS)
@@ -339,7 +344,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 12-11：填**真正判死的那道闸**（引擎单次上限），不是外层笔预算。
                     // 两者不再同值后，填外层会印出「超时 31.2s（上限 60s）」这种自相矛盾
                     //（用户 12-10 就为这类矛盾问过一次：「20.1s 超时了，预算却说 58 秒」）。
-                    budgetMs = engineTimeoutMs,
+                    budgetMs = minOf(engineTimeoutMs, fetchBudgetMs),
                     // 12-10：整段总闸还剩多少（与上面「单次上限」是两个口径，见 ErrorEvent 注释）
                     segmentLeftMs =
                         if (segmentDeadlineMs > 0)
@@ -1174,8 +1179,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      *     ⚠️ 12-09 复核订正：此处原写 30/35/40；现口径 单次 50 / 整段 60 / 保险丝 65。
      */
     private fun attemptBudgetMs(textLength: Int): Long =
-        maxOf(context.cfg.requestTimeout(), 3_000L + textLength * 250L)
-            .coerceAtMost(ATTEMPT_BUDGET_CEIL_MS)
+        // 12-11：公式抽到 AttemptBudget（读流看门狗也要用它，否则两处口径分家——
+        // 那条「源错误 read timeout 1500ms」就是因为它只锚设置值 20s 才落 1.5s 地板）。
+        AttemptBudget.of(context.cfg.requestTimeout(), textLength)
 
     /**
      * 段预算 = **整段**的总时限（12-09 复核改：原先按「笔」各算一份）。
