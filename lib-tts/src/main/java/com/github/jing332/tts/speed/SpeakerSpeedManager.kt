@@ -1064,8 +1064,16 @@ object SpeakerSpeedManager {
             // 12-09：同一 key 被不同发音人名写入 ⇒ 该插件上报的音色标识不唯一，
             // 多个音色的语速会被并成同一条均值（实测火山翻译 4 个音色全报 custom）。
             // 键侧兜底见 [SpeakerKeys]；此处告警用于发现别的插件再坍缩。
+            //
+            // ===== 12-12 修误报（与 SpeakerLoudnessManager 同步）=====
+            // 真实音色 ID 被两份配置共用（显示名「女声/VV」与「Vivi 2.0」）时，
+            // displayName 会在两个名字间来回翻转 ⇒ 每段刷一条 WARN，但那不是坍缩。
+            // 判据必须同时满足「voice 段是不带 # 的退化占位串」才告警。
             val prevName = old?.displayName.orEmpty()
-            if (prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
+            val voicePart = key.substringAfterLast('|', "")
+            if (SpeakerKeys.isDegenerateVoicePart(voicePart) &&
+                prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName
+            ) {
                 logger.warn {
                     "速度key坍缩嫌疑：key=$key 已有发音人=$prevName，本次写入=$displayName"
                 }

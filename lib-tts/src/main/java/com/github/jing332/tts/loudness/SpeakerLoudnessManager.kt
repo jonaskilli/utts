@@ -599,8 +599,20 @@ object SpeakerLoudnessManager {
             // 12-09：同一 key 被不同发音人名写入 ⇒ 说明该插件上报的音色标识不唯一
             // （实测火山翻译全部上报 custom，四个音色抢一条记录，`发音人` 字段被最后写入者覆盖）。
             // 键侧已在 [SpeakerKeys] 对退化 ID 做了兜底；这里留一条告警，防止将来别的插件再坍缩时无人察觉。
+            //
+            // ===== 12-12 修误报：只在「音色标识本身就是退化占位串」时才告警 =====
+            // 用户 12-12 报「才读了几段就一直出」——实测该告警 4 次全部来自同一个 key：
+            //   plugin|maoxiang.catbox.official324.nologin.mix.v1|zh_female_vv_uranus_bigtts
+            // 而 `zh_female_vv_uranus_bigtts` 是**真实且唯一**的音色 ID，不是 custom 一类占位串。
+            // 成因：同一音色被建了两份配置（显示名「女声/VV」与「Vivi 2.0」），
+            // 朗读时两段交替写同一 key，displayName 就在两个名字间来回翻转 ⇒ 每段刷一条 WARN。
+            // 这**不是坍缩**：物理上是同一个声音，响度学习共用一条记录恰恰是对的；
+            // 真正的坍缩（12-09 火山翻译那次）是 voice 退化成 `custom`，四个音色混成一条。
+            // ⇒ 判据必须同时满足「voice 段是占位串」，否则真实 ID 的多配置共用会被误报。
             val prevName = old?.displayName.orEmpty()
-            if (prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
+            val voicePart = key.substringAfterLast('|', "")
+            val degenerate = SpeakerKeys.isDegenerateVoicePart(voicePart)
+            if (degenerate && prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
                 logger.warn {
                     "发音人key坍缩嫌疑：key=$key 已有发音人=$prevName，本次写入=$displayName" +
                         "（该插件的音色标识可能不唯一，请查 SpeakerKeys.DEGENERATE_VOICE_IDS）"

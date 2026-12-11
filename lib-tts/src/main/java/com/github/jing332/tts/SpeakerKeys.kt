@@ -92,4 +92,30 @@ object SpeakerKeys {
         if (idx < 0) return false
         return key.substring(idx + 1).trim().lowercase() in DEGENERATE_VOICE_IDS
     }
+
+    /**
+     * 判断 key 的音色段是否为「**未兜底的**退化占位串」（12-12 加，供坍缩告警用）。
+     *
+     * 为什么要这个单独入口：[isStaleKey] 只认 `plugin|` 前缀（local/tts 的 custom 是正常值），
+     * 但告警侧要判的第一件事是「这个 voice 到底带不带音色信息」，与 key 前缀无关。
+     *
+     * 判据必须**先排除已兜底的形态**：
+     *   退化时 [pluginVoicePart] 会补成 `custom#cfg1794729588382#娜塔莎`——这种 key
+     *   **带 configId/显示名，已经能区分不同配置了**，是兜底生效后的正确形态，不该告警。
+     *   只有**光秃秃的** `custom` / `""` / `unknown`（不含 `#`）才是「多条配置真的混在一条」。
+     *
+     * 例：
+     *   "zh_female_vv_uranus_bigtts"          → false（真实 ID，多配置共用是合法的）
+     *   "custom#cfg1794729588382#娜塔莎"      → false（已兜底，可区分）
+     *   "custom"                              → true （真坍缩：无法区分音色）
+     *   ""                                    → true
+     *
+     * @return true 表示该段是不带音色信息、且未加区分后缀的占位串
+     */
+    fun isDegenerateVoicePart(voicePart: String?): Boolean {
+        val raw = voicePart.orEmpty().trim()
+        // 含 `#` ⇒ pluginVoicePart 已补过 configId/显示名，能区分，不算坍缩
+        if (raw.contains('#')) return false
+        return raw.lowercase() in DEGENERATE_VOICE_IDS
+    }
 }
