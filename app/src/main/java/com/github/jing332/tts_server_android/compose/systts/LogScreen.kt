@@ -2077,6 +2077,21 @@ internal class LogGroups(
                     dropRaw[prev] = true
                     dupCountOf[ri] = dupCountOf[prev] + 1
                     mergeDropTarget[prev] = ri
+                    // 12-12：搬失败行（含链路已搬来的）。prevG.absorbError 那条是
+                    // 「源错误：…<br>正文…」的整条 ERROR 行——搬进成员区后由
+                    // failIdxList 统一渲染，`failReasonOnly` 只取原因、正文不重复。
+                    val ownFails = buildList {
+                        if (prevG.absorbError >= 0 && list[prevG.absorbError].level == LogLevel.ERROR)
+                            add(prevG.absorbError)
+                        prevG.members.forEach { if (list[it].level == LogLevel.ERROR) add(it) }
+                    }
+                    val carried = carryFailsOf[prev]
+                    if (ownFails.isNotEmpty() || !carried.isNullOrEmpty()) {
+                        carryFailsOf.getOrPut(ri) { ArrayList() }.apply {
+                            carried?.let { addAll(it) }
+                            addAll(ownFails)
+                        }
+                    }
                     mergeDropped.add(
                         (listOf(prevG.head) + prevG.members +
                             listOfNotNull(prevG.absorbError.takeIf { it >= 0 })) to ri
@@ -2088,9 +2103,14 @@ internal class LogGroups(
                         if (dropRaw[idx]) return@forEachIndexed
                         val g = item as? Item.Group
                         if (g != null && dupCountOf[idx] > 1) {
+                            // 12-12：把被合并卡的真失败行并进成员区。顺序按条目下标
+                            //（= 日志先后），「第 N 次」编号本来就按清单下标排，不必手动插位。
+                            val carried = carryFailsOf[idx]
+                            val members = if (carried.isNullOrEmpty()) g.members
+                            else (g.members + carried).distinct().sorted()
                             kept.add(
                                 Item.Group(
-                                    g.head, g.members, g.absorbError, g.retryCount,
+                                    g.head, members, g.absorbError, g.retryCount,
                                     g.pending, dupCountOf[idx], isPreload = g.isPreload,
                                     standby = g.standby,
                                 )
