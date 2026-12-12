@@ -29,8 +29,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -122,7 +120,6 @@ import com.github.jing332.common.LogEntry
 import com.github.jing332.common.LogLevel
 import com.github.jing332.common.toLogLevelChar
 import com.github.jing332.compose.ComposeExtensions.toAnnotatedString
-import com.github.jing332.compose.widgets.ControlBottomBarVisibility
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.SysttsLogger
 import com.github.jing332.tts_server_android.compose.systts.role.softContainerColor
@@ -131,7 +128,6 @@ import com.github.jing332.tts_server_android.compose.systts.role.softFillBarColo
 import com.github.jing332.tts_server_android.compose.theme.softFillColor
 import com.github.jing332.tts_server_android.compose.theme.softStructureColor
 import com.github.jing332.tts_server_android.compose.theme.logLevelColor
-import com.github.jing332.tts_server_android.compose.LocalBottomBarBehavior
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -2434,10 +2430,9 @@ internal fun LogScreen(
     // 用户会以为是日志丢了/筛选又坏了。上层按 vm.isErrorsOnly() 传专用文案。
     emptyText: String? = null,
 ) {
-    // showAtBottom=false（11-17）：日志页自绘「已经到底了」边界线当终点；
-    // 底部回显底栏会压住最后一条日志（用户实报「日志被底部挡着」），且造成
-    // 「到底→弹回→遮挡→再滑又藏」震荡。顶部/下滑回看仍照常回显。
-    ControlBottomBarVisibility(listState, LocalBottomBarBehavior.current, showAtBottom = false)
+    // 12-12 晚：底栏改固定，本页不再需要「到底是否回显」的豁免
+    //（11-17 那个 showAtBottom=false 是为了避开「到底→弹回→遮挡最后一条」的震荡，
+    //  底栏不再隐藏后该震荡不存在，ControlBottomBarVisibility 一起退役）。
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val context = LocalContext.current
@@ -2916,14 +2911,12 @@ internal fun LogScreen(
         LaunchedEffect(listState) {
             snapshotFlow { listState.layoutInfo.viewportSize.height }
                 .distinctUntilChanged()
-                // 12-12（用户实报「朗读时上滑底栏一闪一闪」）：取**历史最大视口**当基准。
-                // 原写法「每帧都换成当前视口」，而底栏一藏/一显就改变视口高度 ⇒ 尾白跟着
-                // 变 ⇒ 列表内容总长度变 ⇒ 列表重新布局把首项偏移挪一下 ⇒ 被下面那条
-                // 「向下滚就回显底栏」判据读成用户在回看 ⇒ 底栏弹出 ⇒ 视口又变……
-                // 这是一个**只在朗读时闭合**的反馈环（非朗读态尾白恒 TAIL_BREATH_DP=0，没有环）。
-                // 取最大值即「底栏全藏时看到的视口」，它不随底栏动，环就断了。
-                // 代价：底栏全显时尾白会比按当前视口算得略多一点——只是朗读末尾的留白，无害。
-                .collect { if (it > viewportHeightPx) viewportHeightPx = it }
+                // 12-12 晚（底栏改固定）：这里原本取**历史最大视口**当基准，起因是
+                // 「底栏一藏/一显就改视口 ⇒ 尾白变 ⇒ 内容总长变 ⇒ 列表重排挪首项偏移」
+                // 那条只在朗读时闭合的反馈环。底栏固定后 heightOffset 恒 0、视口不再随
+                // 底栏变，环的输入端没了；于是恢复「直接用当前视口」——旋转/分屏改变视口
+                // 时也能拿到新值，比记住一个过期的最大值更准。
+                .collect { viewportHeightPx = it }
         }
         // 12-12：朗读行的实测行高——**测到过就记住**，不因它暂时滚出视口而退回兜底估算。
         // 换朗读行（listItem 变）时归零，避免拿上一行的高度去量下一行。
@@ -3168,24 +3161,14 @@ internal fun LogScreen(
             // 11-14 晚：朗读行已改为「列表内提为第 0 项」，不再有悬浮副本，
             // 因此顶部**不再需要让出 84dp**——它本身就是首项，自然在最上面。
             //
-            // ===== 11-20 底部动态垫高 =====
-            // 用户实报「全屏看日志离底部太近、信息看不清」：底栏藏满后（heightOffset 走到
-            // -满高），布局裁剪把 80dp+手势条整条让给列表，末行直接压在屏幕物理底边/手势条上。
-            // 垫高 = 底栏「已藏起的部分」中属于手势条的那段——底栏在时垫 0（底栏本体已经
-            // 替列表避了手势条，不破坏「末条与中间条同拍」的定稿）；底栏越藏越垫、藏满时
-            // 恰好垫满手势条高度，末行永远停在手势条上方。heightOffset 为负=隐藏量（px），
-            // 与 MainPager 的 bottomBarHeight 裁剪同源同帧，无自己的动画时序。
+            // ===== 11-20 底部动态垫高 → 12-12 晚删除 =====
+            // 原用途：底栏藏满（heightOffset 走到 -满高）后布局裁剪把 80dp+手势条让给列表，
+            // 末行直接压在物理底边/手势条上；故按「已藏起的部分里属于手势条的那段」动态垫。
+            // 底栏改成固定后 heightOffset 恒 0 ⇒ 垫高恒 0dp，这层换算失去意义且要读一个
+            // 已退役的 CompositionLocal，整段删除；底栏本体本来就在替列表避手势条，
+            // Scaffold 的 bottomPadding 已经把这个避让传下来了（见 MainPager）。
             contentPadding = PaddingValues(
-                start = 0.dp, top = 0.dp, end = 0.dp,
-                bottom = with(LocalDensity.current) {
-                    val hiddenPx = (-LocalBottomBarBehavior.current.state.heightOffset)
-                        .coerceAtLeast(0f)
-                    // 满高=80dp+手势条；已藏部分里只有手势条那段需要列表自己避让
-                    //（80dp 本体那部分是被裁掉的布局空间，列表视口本就不到它）。
-                    // 隐藏量可能超过手势条高度（含 80dp 本体），按手势条高度封顶。
-                    val navInsetPx = WindowInsets.navigationBars.getBottom(this)
-                    (hiddenPx.coerceAtMost(navInsetPx.toFloat())).toDp()
-                }
+                start = 0.dp, top = 0.dp, end = 0.dp, bottom = 0.dp,
             )
         ) {
                 itemsIndexed(
@@ -4176,9 +4159,10 @@ internal fun LogScreen(
                         val itemsAfterPlaying = currentGroups.items.size - playingMatch.listItem
                         // 平均行高：用朗读行**测得过的**布局 size（不可见时退视口 10% 估算）
                         // ⚠️ 12-12（枚举核对指出，已自验）：这里不能用「当前可见的 size」。
-                        // 底栏一藏/一显就改写视口高度，朗读行可能因此掉出可见窗口 ⇒
-                        // size 在「实测值」与「兜底估算」之间来回跳 ⇒ 尾白跟着跳 ⇒
-                        // 又喂回「尾白变→内容变→首项偏移变」那条链。所以记住测到过的值。
+                        // 12-12 晚底栏改固定后，视口不再被底栏改写这条诱因已消失；但朗读行仍会
+                        // 因为自身滚出可见窗口而让「实测值」消失 ⇒ size 在「实测值」与
+                        // 「兜底估算」之间来回跳 ⇒ 尾白跟着跳 ⇒ 又喂回「尾白变→内容变→
+                        // 首项偏移变」那条链（漏一帧就够）。所以记忆化这条**照旧必须保留**。
                         // ⚠️ 已知近似（不是本改动引入，但必须写明误差方向）：拿**朗读行一张**
                         // 的高度去乘它后面所有项。朗读行是请求卡（比裸行高好几倍），后面的
                         // 若多是裸行 ⇒ contentBelow 被**高估** ⇒ gap 变小 ⇒ 尾白偏小 ⇒

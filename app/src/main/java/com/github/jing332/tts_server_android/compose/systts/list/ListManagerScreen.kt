@@ -103,7 +103,6 @@ import com.drake.net.utils.withIO
 import com.github.jing332.common.utils.StringUtils
 import com.github.jing332.common.utils.longToast
 import com.github.jing332.common.utils.toast
-import com.github.jing332.compose.widgets.ControlBottomBarVisibility
 import com.github.jing332.compose.widgets.DraggableVerticalScrollbar
 import com.github.jing332.compose.widgets.LoadingDialog
 import com.github.jing332.compose.widgets.LazyListIndexStateSaver
@@ -135,7 +134,6 @@ import com.github.jing332.tts_server_android.compose.BottomBarHeight
 import com.github.jing332.tts_server_android.compose.AppDefaultProperties
 import com.github.jing332.tts_server_android.compose.systts.list.ui.widgets.isLocalSoundTagName
 import com.github.jing332.tts_server_android.conf.AppConfig
-import com.github.jing332.tts_server_android.compose.LocalBottomBarBehavior
 import com.github.jing332.tts_server_android.compose.LocalNavController
 import com.github.jing332.tts_server_android.compose.SharedViewModel
 import com.github.jing332.tts_server_android.compose.nav.NavRoutes
@@ -3237,7 +3235,7 @@ internal fun ListManagerScreen(
         top = paddingValues.calculateTopPadding(),
         bottom = paddingValues.calculateBottomPadding()
     )) {
-        ControlBottomBarVisibility(listState, LocalBottomBarBehavior.current)
+        // 12-12 晚：底栏改固定，ControlBottomBarVisibility 已退役（隐藏机制与其回显钩子一起删）。
         // 缩短长按超时时间(默认约500ms→300ms)，使拖拽排序和长按菜单响应更快
         val defaultViewConfig = LocalViewConfiguration.current
         val fastLongPressConfig = remember(defaultViewConfig) {

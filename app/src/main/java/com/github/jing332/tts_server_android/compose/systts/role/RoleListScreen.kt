@@ -85,7 +85,6 @@ import com.github.jing332.tts_server_android.compose.theme.softFillColor
 import com.github.jing332.common.ACCENT_GREEN
 import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.tts_server_android.compose.systts.common.PreviewIconButton
-import com.github.jing332.compose.widgets.ControlBottomBarVisibility
 import com.github.jing332.tts_server_android.compose.MultiLineToast
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.SystemTtsV2
@@ -97,7 +96,6 @@ import com.github.jing332.tts.TaggedTtsPreviewPlayer
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.compose.ListGutter
 import com.github.jing332.tts_server_android.compose.TruncatedAnnotatedText
-import com.github.jing332.tts_server_android.compose.LocalBottomBarBehavior
 import com.github.jing332.tts_server_android.compose.systts.common.VoiceOverflowMenu
 import com.github.jing332.tts_server_android.compose.systts.common.VoicePickerDialog
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
@@ -410,14 +408,11 @@ fun RoleListScreen(
         MultiLineToast.show(context, msg)
     }
 
-    // ===== 底栏回显钩子（10-14 用户实报「滑动时有时候底栏出不来」，老大难收口）=====
-    // 病根：本页是全站唯一没挂回显钩子的滚动列表页——日志/系统TTS列表/设置三页都有
-    // ControlBottomBarVisibility，唯独角色管理漏了。底栏隐藏靠滚动位移累积（12-12 起
-    // 是 DirectionalBottomBarBehavior，此前是 M3 exitAlways；两者跟手逻辑同源），
-    // 而位移累积本身不会把底栏拉回来，列表中间轻轻往回滑一点也不出来；
-    // 滑到列表底部继续上滑更不回。挂上同款钩子：往回滑一点、滑到顶、滑到底都立即复位底栏。
+    // ===== 底栏回显钩子（10-14 用户实报「滑动时有时候底栏出不来」，已整条退役）=====
+    // 病根曾是：本页是全站唯一没挂回显钩子的滚动列表页，而滚动隐藏靠位移累积、
+    // 累积本身不会把底栏拉回来。12-12 晚底栏改**固定**后，隐藏机制与其回显钩子一起退役
+    //（DirectionalBottomBarBehavior / ControlBottomBarVisibility 均已删除），本页无需再挂。
     val listState = rememberLazyListState()
-    ControlBottomBarVisibility(listState, LocalBottomBarBehavior.current)
 
     // ===== 搜索 + 多选标记 =====
     var keyword by rememberSaveable { mutableStateOf("") }

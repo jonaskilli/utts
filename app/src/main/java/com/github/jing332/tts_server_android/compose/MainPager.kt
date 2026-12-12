@@ -12,25 +12,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.BottomAppBarScrollBehavior
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.rememberBottomAppBarState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -40,15 +35,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
-import com.github.jing332.compose.widgets.ControlBottomBarVisibility
-import com.github.jing332.compose.widgets.rememberA11TouchEnabled
-import com.github.jing332.compose.widgets.rememberDirectionalBottomBarScrollBehavior
 import com.github.jing332.tts_server_android.compose.settings.SettingsScreen
 import com.github.jing332.tts_server_android.compose.systts.MigrationTips
 import com.github.jing332.tts_server_android.compose.systts.TtsLogScreen
@@ -66,13 +55,13 @@ import kotlinx.coroutines.launch
  *
  * ⚠️ 全仓凡是要「避让底栏」的地方一律引用本常量，不要写 80.dp 字面量
  *（11-15 用户令：上次改高改矮之后到处漏适配，这次必须一次改全）。
- * 目前引用点：MainPager 的 bottomBarHeightPx、ListManagerScreen 的 FAB 底部内距。
+ * 目前引用点：ListManagerScreen 的 FAB 底部内距。
+ *
+ * 12-12 晚用户拍板「底栏直接固定」：本常量此前还兼作「滚动隐藏上限」（heightOffsetLimit），
+ * 现在底栏不再随滚动隐藏，它只剩「内容高度」这一层含义。
  */
 internal val BottomBarHeight = 80.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
-val LocalBottomBarBehavior =
-    compositionLocalOf<BottomAppBarScrollBehavior>() { error("LocalBottomBarBehavior not initialized") }
 val LocalOverlayController =
     compositionLocalOf<OverlayController> { error("LocalOverlayController not initialized") }
 
@@ -97,47 +86,9 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
     val scope = rememberCoroutineScope()
     MigrationTips()
 
-    val a11yTouchEnabled = rememberA11TouchEnabled()
-    val density = LocalDensity.current
-    // 底栏满高 = 官方 NavigationBar 内容 80dp + 手势条 inset（官方组件自带 navigationBarsPadding）。
-    // ⚠️ 三修定稿（10-12 装机二轮回滚/到底不出现）：前两版用 onSizeChanged 实测——但底栏一旦
-    // 开始隐藏，外层 bottomBarHeight 就把可用高度裁到 (满高−已藏)，量到的高度跟着缩水 ⇒
-    // 「越藏越藏不动、回滚也算不对」的反馈环（挂 Surface 或挂 NavigationBar 都不行，两者同受约束）。
-    // 改为确定性计算：WindowInsets.navigationBars 取手势条高度，不加任何测量依赖
-    val navBarInsetPx = WindowInsets.navigationBars.getBottom(density)
-    val bottomBarHeightPx = with(density) { BottomBarHeight.roundToPx() } + navBarInsetPx
-    // 自建 state 把 heightOffsetLimit 设为**满高**（官方 exitAlways 默认 limit=48dp，
-    // 反编译实锤首参可传自建 state 且 limit 可写）：limit=满高后隐藏/回弹/出现全走
-    // 官方的位移累积逻辑（本页用的是 DirectionalBottomBarBehavior，除松手吸附外同源）。
-    val bottomAppBarState = rememberBottomAppBarState(
-        initialHeightOffsetLimit = -bottomBarHeightPx.toFloat(),
-        initialHeightOffset = 0f,
-        initialContentOffset = 0f
-    )
-    androidx.compose.runtime.LaunchedEffect(bottomBarHeightPx) {
-        // 手势条高度变化（横竖屏/三键导航切换）时同步 limit
-        bottomAppBarState.heightOffsetLimit = -bottomBarHeightPx.toFloat()
-        // 12-12 复核处置（B 组第 4 条，行号可复现）：只改 limit 不改 heightOffset，
-        // 新 limit 变小时（如横屏→竖屏手势条变高）旧值会停在**比 limit 更负**的非法区间，
-        // 底栏一半在屏幕外、吸附又从非法值起跑。改 limit 后立刻把现有位移夹回来。
-        bottomAppBarState.heightOffset = bottomAppBarState.heightOffset
-            .coerceIn(bottomAppBarState.heightOffsetLimit, 0f)
-    }
-    // 12-12（用户实报「上滑藏一半就回弹」）：换掉官方 exitAlways，改用**按方向吸附**。
-    // 官方的松手判据是「折叠比例过不过半数」——上滑跟手藏得不足 50% 就吸回全显，
-    // 慢速浏览几乎必然落进这个区间，于是「藏一半 → 弹回」反复出现。
-    // 新行为的判据只有方向：上滑（看后面的内容）藏满，下滑（回看）全显，与藏了多少无关。
-    // 跟手位移、limit、无障碍开关语义都与官方一致，见 DirectionalBottomBarBehavior.kt。
-    val scrollBehavior = rememberDirectionalBottomBarScrollBehavior(
-        state = bottomAppBarState,
-        canScroll = { !a11yTouchEnabled }
-    )
-    ControlBottomBarVisibility(a11yTouchEnabled, scrollBehavior)
-
     val overlayController = rememberOverlayController()
 
     CompositionLocalProvider(
-        LocalBottomBarBehavior provides scrollBehavior,
         LocalOverlayController provides overlayController,
     ) {
         Box(Modifier.fillMaxSize()) {
@@ -169,21 +120,24 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
             ) {}
 
             Scaffold(
-                modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
                 bottomBar = {
-                    // 10-10 用户拍板「回 M3 官方 NavigationBar」：自绘微信式 60dp 退役——
-                    // 反正滚动时底栏会藏起来（浏览态不占屏），展开态用官方 80dp 胶囊式
-                    // 白得全套官方视觉/热区/无障碍（选中项图标包 secondaryContainer 胶囊+文字，
-                    // 未选中项只图标——官方原味）。滚动隐藏 v2 布局式裁剪继续适用
-                    // （bottomBarHeight 裁的是整体高度，官方 NavigationBar 当内容装进去即可）。
+                    // 10-10 用户拍板「回 M3 官方 NavigationBar」：自绘微信式 60dp 退役，
+                    // 官方 80dp 胶囊式白得全套官方视觉/热区/无障碍（选中项图标包
+                    // secondaryContainer 胶囊+文字，未选中项只图标——官方原味）。
                     // 手势条区域官方组件自带 navigationBarsPadding 处理，不再自拼 Spacer。
                     // 10-13 深夜用户令「底栏要跟上方空白区域一样的颜色」：底栏=background 页底色，
-                    // 与页底的分界只靠顶缘 1dp outlineVariant 浅线（overlay 画法，不占布局，
-                    // 80dp+inset 的滚动隐藏量法不动）；搜索胶囊仍走 softStructureColor()（0.4f 档）。
+                    // 与页底的分界只靠顶缘 1dp outlineVariant 浅线（overlay 画法，不占布局）；
+                    // 搜索胶囊仍走 softStructureColor()（0.4f 档）。
+                    //
+                    // ===== 12-12 晚用户拍板「底栏直接固定」=====
+                    // 滚动隐藏整条退役（不再有 nestedScroll 连接、不再按 heightOffset 裁高度）。
+                    // 理由不是「bug 修不动」而是三条结构事实：①底栏 11-11 起是**唯一换栏入口**
+                    //（横滑换栏已删），藏起来等于把导航藏了；②底栏高度参与 Scaffold 布局，
+                    // 跟手动画必然改视口，与朗读跟随的尾白构成反馈环；③收益只有滚动中那 ~100dp，
+                    // 代价是 6 轮仍未收敛的方向吸附判据。旧实现见 git 历史
+                    //（DirectionalBottomBarBehavior.kt / ControlBottomBarVisibility.kt，12-12 删除）。
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .bottomBarHeight({ scrollBehavior.state.heightOffset }, bottomBarHeightPx),
+                        modifier = Modifier.fillMaxWidth(),
                         color = MaterialTheme.colorScheme.background
                     ) {
                         Box {
@@ -262,16 +216,3 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
         }
     }
 }
-
-/**
- * 底栏滚动隐藏（布局式裁剪，v4 简化）：按 [heightOffset]（px，负=隐藏量）实时裁底栏高度，
- * Scaffold 槽位随高度同步缩小，滚动内容真的多出空间。
- * 隐藏上限已改在 state 上（自建 BottomAppBarState，limit=实测满高，见上方注释）——
- * offset 天然能走到全藏，本函数回归纯裁剪，不再做任何映射/兜底换算。
- */
-private fun Modifier.bottomBarHeight(heightOffsetState: () -> Float, fullHeightPx: Int): Modifier =
-    layout { measurable, constraints ->
-        val hidden = (-heightOffsetState()).roundToInt().coerceIn(0, fullHeightPx)
-        val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = (fullHeightPx - hidden).coerceAtLeast(0)))
-        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
-    }
