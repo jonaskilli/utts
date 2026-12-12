@@ -85,13 +85,12 @@ private class DirectionalBottomBarScrollBehavior(
             // UserInput 才是现行口径，且同时覆盖拖动与惯性两段。
             if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
                 dragAccum += consumed.y
+                // 12-12 复核补：位置位移只跟手时推，程序滚动（SideEffect）不推。
+                // 原写法 :94 在守卫外，程序滚动也推 heightOffset，SideEffect 不派发
+                // fling ⇒ 底栏逐行沉到半藏、弹不到全藏（朗读一闪一闪的残留路径）。
+                state.heightOffset += consumed.y
             }
-            // 跟手位移：与官方实现一致，拖拽期间底栏随列表走，手感不变。
-            // contentOffset 照官方一样累加但**本行为不读它**（M3 只在 onPostFling 里
-            // 用它做浮点复位，那一步我们没有）——保留写入是为了将来换回官方 behavior
-            // 时字段语义完整，别误以为它是死代码。
             state.contentOffset += consumed.y
-            state.heightOffset = state.heightOffset + consumed.y
             return Offset.Zero
         }
 
