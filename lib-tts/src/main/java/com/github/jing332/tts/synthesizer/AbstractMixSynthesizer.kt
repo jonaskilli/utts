@@ -10,6 +10,7 @@ import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.SynthesizerContext
 import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.error.RequesterError
+import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.SynthesisError
 import com.github.jing332.tts.error.TextProcessorError
 import com.github.jing332.tts.speech.EmptyInputStream
@@ -89,6 +90,38 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
         /** 引擎读流超时的下限：段尾 200ms 救援窗这类极小预算下，绝不把它压成 0/负数。 */
         const val MIN_ENGINE_TIMEOUT_MS: Long = 3_000L
+
+        /**
+         * 12-12（用户令「不能解决也得改善」）：判断一次失败是否属于「内容类拒收」——
+         * 平台明确拒绝这段**文本本身**（不是网络、不是超时、不是本机问题）。
+         *
+         * 为什么值得单独判：这类失败**重发同一句必然还是被拒**，退避重试只是白等。
+         * 真机证据（12-12 08:48 场，猫箱324，4 笔）：拒收 → 退避满 1000ms → 原样重发
+         * → 再次被拒 → 才进兜底。4 笔各白烧 1 秒，且日志多一对「重试」误导。
+         *
+         * 判据取「包含」而不是「等于」：插件把服务端错误原样抛出，前缀常带包装
+         *（真机原文 `org.mozilla.javascript.EvaluatorException: API错误: TTSInvalidText`）。
+         * ⚠️ 只认有真机证据的这一种字面量，**不猜**其它措辞：
+         *   漏判 = 退回今天的行为（多等 1 秒再重试一次），无风险；
+         *   错判 = 把本可成功的重试跳过、直接换音色，是可见的劣化。
+         * 将来若在日志里见到别家平台的内容类拒收原文，再加进来（需带证据）。
+         */
+        fun isContentReject(e: Throwable?): Boolean =
+            messageChainContains(e, "TTSInvalidText")
+
+        /** 沿 cause 链（≤5 层）判断是否有任一层的 message 含任一关键字（忽略大小写）。 */
+        private fun messageChainContains(e: Throwable?, vararg keys: String): Boolean {
+            e ?: return false
+            var cur: Throwable? = e
+            var depth = 0
+            while (cur != null && depth < 5) {
+                val msg = cur.message.orEmpty()
+                if (keys.any { msg.contains(it, ignoreCase = true) }) return true
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
 
         /**
          * 12-09：取流成功后，**解码阶段的最低可用时长**（毫秒）。
@@ -281,6 +314,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 12-09：段级 deadline 必须显式传进来——它是上一层的形参，本函数看不到。
         // （CI 实锤：第一版漏了这一行，229:58 Unresolved reference 'segmentDeadlineMs'。）
         segmentDeadlineMs: Long = 0,
+        // 12-12（用户令「不能解决也得改善」）：把「本次为什么失败」回传给调用方，
+        // 供 retry() 判断是否属于内容类拒收、要不要直接进兜底（见 retry 的 forceStandby）。
+        // ⚠️ 用回调而不是成员字段 / 返回值：fetcher 是多协程并发调本函数的
+        //（见 produceSegments 的 SynthPrefetch #N），成员字段会被别的笔覆写，
+        // 必须是一笔一份的局部量。返回值是 InputStream? 也不能动——
+        // 上游有 `stream is EmptyInputStream` 的直出播放分支依赖它。
+        onFailure: ((Throwable) -> Unit)? = null,
     ): InputStream? {
         // 12-09：记下真实用时与本次预算，供服务层把「超时：20秒」印成实际值
         //（原来只能印设置值，读起来像"等了 20 秒"，与事实不符）。
@@ -366,13 +406,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 return ins
             }
         }.onFailure {
+            // 12-12：把原始异常回传给调用方（retry 判「内容类拒收」用）。
+            // 必须在 when 里各分支之外先回调——RequestError 带原始 Throwable，
+            // StateError 只有文案（包成 IllegalStateException 与下面 event 同口径）。
             when (it) {
                 is RequesterError.RequestError -> {
+                    onFailure?.invoke(it.error)
                     event(ErrorEvent.Request(request, it.error), request)
                 }
 
                 is RequesterError.StateError -> {
-                    event(ErrorEvent.Request(request, IllegalStateException(it.message)), request)
+                    val wrapped = IllegalStateException(it.message)
+                    onFailure?.invoke(wrapped)
+                    event(ErrorEvent.Request(request, wrapped), request)
                 }
             }
 
@@ -455,9 +501,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             eventGate = eventGate,
             segmentKey = segmentKey,
         )
-        suspend fun retry() {
+        // 12-12（用户令「不能解决也得改善」）：[forceStandby] = 内容类拒收（见 isContentReject）。
+        // 这类失败重发同一句必然再被拒，所以不再消耗那一轮重试、直接切兜底。
+        // 真机证据（12-12 08:48 场，猫箱324，4 笔 TTSInvalidText）：
+        //   拒收 → 退避满 1000ms → 原样重发 → 再次被拒 → 才进兜底
+        // 那一整圈（1 秒退避 + 一次往返）纯属白烧；兜底换个发音人，这段照样念出来
+        //（本场 4/4 都生成了完整音频，内容零丢失），所以跳过的只是徒劳重试、不是降级。
+        suspend fun retry(forceStandby: Boolean = false) {
             CachedEngineManager.removeEngine(config.source)
-            delay(context.cfg.retryDelay())
             // ===== 12-09 复核修（兜底可能一次都轮不到）=====
             // 「备用条件」(toggleTry) 与「最大重试」(maxRetries) 互不约束：
             // 旧默认是 最大重试=1 + 备用条件=3，retry() 最多被调用到 retries=1，
@@ -474,7 +525,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             // 12-09：取出局部变量纯粹为好读——下面要在判空与 copy() 两处各用一次
             //（同模块 val 本来就能 smart-cast，不涉及编译要求）。
             val standby = config.standbyConfig
-            return if (standby != null && toggleTryValue <= retries + 1) {
+            // 12-12：forceStandby（内容类拒收）无条件进兜底，不再等 toggleTry 条件。
+            val useStandby = standby != null && (forceStandby || toggleTryValue <= retries + 1)
+            // 12-12：**只有确定要走兜底时才跳退避**。
+            // 为什么跳得：兜底用的是另一个发音人（真机 括号4），原引擎在异步销毁 /
+            //   isRequesting 未复位都影响不到它。
+            // 为什么其余一律照旧等满：撞单飞锁「请等待当前请求完成」看着也像白等，
+            //   但退避那 1 秒正是旧引擎销毁、插件忙标志复位所需的时间；压到 0 会立刻
+            //   拿到同一个脏实例二次撞锁，而 maxRetries=1 已被首撞耗尽 ⇒ 直接掉兜底，
+            //   比现状更糟（依据见 朗读链-撞单飞锁失败与重试等待-20261212.md §七）。
+            //   没配兜底时（useStandby=false）forceStandby 也不起作用，同样必须保留退避，
+            //   否则就是朝注定失败的同一句零延迟连发。
+            if (!(forceStandby && useStandby)) delay(context.cfg.retryDelay())
+            // ⚠️ 条件里必须再写一次 `standby != null`：Kotlin 不会因为布尔中间量
+            // useStandby 为 true 就把 standby 智能转换成非空（下面要读 standby.speechInfo）。
+            return if (standby != null && useStandby) {
                 val fromTag = config.speechInfo.tag
                 val toTag = standby.speechInfo.tag
                 logger.info { "standby triggered: toggleTry=$toggleTryValue, retries=$retries, fromTag=$fromTag, toTag=$toTag" }
@@ -603,17 +668,21 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val reqStart = SystemClock.elapsedRealtime()
         // ⚠️ 具名传参：segmentDeadlineMs 在形参表里排在 playCallback 之后，
         // 按位置传会把它塞进 suspend lambda 的位置（类型不符）。
+        // 12-12：记下本笔取流失败的原因（供下面 retry 判「内容类拒收」直接进兜底）。
+        // 每笔一份局部量，fetcher 并发调 requestInternal 也不会串。
+        var fetchFailure: Throwable? = null
         val stream = prefetchedStream ?: requestInternal(
             request, segmentDeadlineMs = segmentDeadlineMs, playCallback = {
                 logger.debug { "send direct play callback..." }
                 sink.send(ChannelPayload.DirectPlayCallback(request, it))
-            })
+            }, onFailure = { fetchFailure = it })
         val requestCostMs = if (prefetchedStream != null)
             prefetchedCostMs
         else
             SystemClock.elapsedRealtime() - reqStart
 
-        if (stream == null) return retry() // request failed
+        // 12-12：内容类拒收（平台明确不念这段文本）直接切兜底——重发同一句必然再被拒。
+        if (stream == null) return retry(forceStandby = isContentReject(fetchFailure))
         else if (stream is EmptyInputStream) return // direct play
 
         // 流处理（解码/读取）不在 requestInternal 的 withTimeout 范围内，
@@ -757,7 +826,17 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
 
         processResult.onFailure { e ->
             event(ErrorEvent.ResultProcessor(request, e), request)
-            return retry()
+            // 12-12（用户令「不能解决也得改善」）：读流阶段的失败也要分档——
+            // 撞单飞锁「请等待当前请求完成」与内容类拒收都发生在**这里**，不在取流那条路。
+            // 真机（12-12 08:43:51 / 08:44:06）实证：`getAudio 完成 69ms/249ms` 先返回成功，
+            // 随后读流抛 `JsBridgeInputStream - error(请等待当前请求完成)` ⇒ 走到本行。
+            // 只接取流那条路（stream == null）会漏掉这两笔，等于白改。
+            val cause = when (e) {
+                is StreamProcessorError.HandleError -> e.error
+                is StreamProcessorError.AudioSource -> e.error
+                is StreamProcessorError.AudioDecoding -> e.error
+            }
+            return retry(forceStandby = isContentReject(cause))
         }
     }
 
