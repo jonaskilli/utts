@@ -86,7 +86,10 @@ private class DirectionalBottomBarScrollBehavior(
             if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
                 dragAccum += consumed.y
             }
-            // 跟手位移：与官方实现一致，拖拽期间底栏随列表走，手感不变
+            // 跟手位移：与官方实现一致，拖拽期间底栏随列表走，手感不变。
+            // contentOffset 照官方一样累加但**本行为不读它**（M3 只在 onPostFling 里
+            // 用它做浮点复位，那一步我们没有）——保留写入是为了将来换回官方 behavior
+            // 时字段语义完整，别误以为它是死代码。
             state.contentOffset += consumed.y
             state.heightOffset = state.heightOffset + consumed.y
             return Offset.Zero

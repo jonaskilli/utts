@@ -2010,8 +2010,12 @@ internal class LogGroups(
             // ## 与既有语义的边界（改动前逐条核过）
             //   · 缓存命中不出卡：命中路径根本不发事件，这里没有可合并的卡，不受影响；
             //   · 让路不出卡：同上；
-            //   · 失败红行可见：若**最后一次**是失败，保留的正是那张失败卡（红行照旧）；
-            //     中间的失败被合并掉，由灰字「合成 N 次」交代过程；
+            //   · 失败红行可见：**被合并卡里的真失败行（ERROR）搬进保留卡的成员区**，
+            //     卡头因此同时挂「失败 ×N」与最终结果丸（成功/失败），失败原因按
+            //     「第 N 次 …」逐条红字列在请求行上方——先失败后成功的全过程都看得见。
+            //     （12-12 用户定案。此前是「中间失败整卡丢弃、只留灰字『合成 N 次』交代」，
+            //      而那句灰字已于 12-01 按用户令删除 ⇒ 那段历史在正文日志里彻底无痕，
+            //      用户实报「正常日志里错误没显示」。取消行/取消卡仍不搬：取消不是失败。）
             //   · 段号排序（书→章→段）：合并只吃掉同键的重复卡，保留卡位置不变，
             //     排序键不受影响。
             val mergeDropped = ArrayList<Pair<List<Int>, Int>>()  // (被丢卡的全部条目下标, 保留卡在 raw 的下标)
@@ -2020,6 +2024,13 @@ internal class LogGroups(
             if (raw.size > 1) {
                 val lastOfKey = HashMap<String, Int>()            // 合并键 → 上一次同类卡在 raw 的下标
                 val dupCountOf = IntArray(raw.size) { 1 }         // raw 下标 → 该卡累计的合成笔数
+                // ===== 12-12（用户令「肯定要显示全过程啊，不然日志有啥用」）=====
+                // 被丢弃的重复卡里若有**真失败行**（ERROR：源错误/超时/获取失败），
+                // 索引搬进保留卡：卡头「失败 ×N + 成功」双丸，卡内按「第 N 次 …
+                // 原因」逐条红字（渲染在 failIdxList，正文被 failReasonOnly 剥掉，
+                // 不会重复正文）。取消行/取消卡（SUCCESS+〖已取消〗）不搬——取消不是失败。
+                // 链路合并（A→B→C）时 A 的失败行必须随 B 一起带到 C，所以按 raw 下标累积。
+                val carryFailsOf = HashMap<Int, MutableList<Int>>()
                 val dropRaw = BooleanArray(raw.size)
                 for (ri in raw.indices) {
                     val g = raw[ri] as? Item.Group ?: continue
@@ -4148,6 +4159,12 @@ internal fun LogScreen(
                         // 底栏一藏/一显就改写视口高度，朗读行可能因此掉出可见窗口 ⇒
                         // size 在「实测值」与「兜底估算」之间来回跳 ⇒ 尾白跟着跳 ⇒
                         // 又喂回「尾白变→内容变→首项偏移变」那条链。所以记住测到过的值。
+                        // ⚠️ 已知近似（不是本改动引入，但必须写明误差方向）：拿**朗读行一张**
+                        // 的高度去乘它后面所有项。朗读行是请求卡（比裸行高好几倍），后面的
+                        // 若多是裸行 ⇒ contentBelow 被**高估** ⇒ gap 变小 ⇒ 尾白偏小 ⇒
+                        // 朗读行可能差一点顶不到锚线。要精确得取「它后面各项的实际平均高度」，
+                        // 而那些项大多还没布局、拿不到尺寸；宁可偏小（顶不到锚线但绝不虚空），
+                        // 也不要偏大（跟随最新/跳底时下方一大片空白，11-17 用户否过）。
                         val avgItemPx = if (playingItemSizePx > 0) playingItemSizePx
                         else (viewportHeightPx * 0.10f).toInt()
                         val avgItemDp = with(LocalDensity.current) { avgItemPx.toDp() }
