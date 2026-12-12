@@ -70,7 +70,10 @@ class SpeechRuleEditViewModel(val app: Application) : AndroidViewModel(app) {
                             displayName = systts.displayName
                         }
                     }
-                val list = mRuleEngine.handleText(text, rules)
+                // 13-13：试运行传 poolOnly=true——编辑器只要分句/分角色结果，**不该写角色表**。
+                // 复核指出：这里是第三个引擎实例（常驻 mRuleEngine、bookName 为空），
+                // 原来会走完整写路径（含真名扶正直写主表），是"多实例整表覆盖"的残留写方。
+                val list = mRuleEngine.handleText(text, rules, poolOnly = true)
                 try {
                     list.forEach {
                         val texts = mRuleEngine.splitText(it.text)
