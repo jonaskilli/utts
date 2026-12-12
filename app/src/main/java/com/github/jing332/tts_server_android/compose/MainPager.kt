@@ -117,6 +117,11 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
     androidx.compose.runtime.LaunchedEffect(bottomBarHeightPx) {
         // 手势条高度变化（横竖屏/三键导航切换）时同步 limit
         bottomAppBarState.heightOffsetLimit = -bottomBarHeightPx.toFloat()
+        // 12-12 复核处置（B 组第 4 条，行号可复现）：只改 limit 不改 heightOffset，
+        // 新 limit 变小时（如横屏→竖屏手势条变高）旧值会停在**比 limit 更负**的非法区间，
+        // 底栏一半在屏幕外、吸附又从非法值起跑。改 limit 后立刻把现有位移夹回来。
+        bottomAppBarState.heightOffset = bottomAppBarState.heightOffset
+            .coerceIn(bottomAppBarState.heightOffsetLimit, 0f)
     }
     // 12-12（用户实报「上滑藏一半就回弹」）：换掉官方 exitAlways，改用**按方向吸附**。
     // 官方的松手判据是「折叠比例过不过半数」——上滑跟手藏得不足 50% 就吸回全显，

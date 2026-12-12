@@ -10,6 +10,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 
@@ -105,18 +106,25 @@ fun ControlBottomBarVisibility(
     // 程序滚动（跟随朗读/钉底）本来也不该改底栏显隐：那是视图在为内容让路，不是用户在回看。
     // 松手之后的惯性由 DirectionalBottomBarBehavior 的方向吸附接管，不会漏。
     var lastScrollPos by remember { mutableLongStateOf(Long.MAX_VALUE) }
-    val scrollingDown by remember {
+    // ===== 12-12 复核处置（B 组第 6 条，行号可复现）=====
+    // 原写法把基准更新（`lastScrollPos = pos`）写在 `derivedStateOf` **体内**。
+    // derivedStateOf 允许被多次求值（读它的地方每多一处就多算一次），第二次求值时
+    // 基准已被第一次改掉 ⇒ `pos < lastScrollPos` 恒 false ⇒ 「手指下滑该回显」失效。
+    // 而且它写的是 Snapshot 状态，属于在纯计算里做副作用（Compose 反模式）。
+    // 拆成三步：① scrollPos 只读算位置 ② scrollingDown 只做比较 ③ SideEffect 落基准。
+    val scrollPos by remember {
         derivedStateOf {
-            val info = listState.layoutInfo
-            val visible = info.visibleItemsInfo
-            if (visible.isEmpty()) return@derivedStateOf false
-            val pos = visible.first().index.toLong() * 1_000_000L +
+            val visible = listState.layoutInfo.visibleItemsInfo
+            if (visible.isEmpty()) -1L
+            else visible.first().index.toLong() * 1_000_000L +
                 (visible.first().offset.coerceAtLeast(0)).toLong()
-            val down = pos < lastScrollPos
-            lastScrollPos = pos
-            down
         }
     }
+    val scrollingDown by remember {
+        derivedStateOf { scrollPos >= 0L && scrollPos < lastScrollPos }
+    }
+    // 相等赋值不触发重组（mutableLongStateOf 的语义），所以每帧跑无成本
+    SideEffect { if (scrollPos >= 0L) lastScrollPos = scrollPos }
     val userDragging by listState.interactionSource.collectIsDraggedAsState()
     // ⚠️ userDragging 只进判据、**不进 key**：进了 key 就会在手指按下那一帧重启本
     // effect，而那时 scrollingDown 常常还留着上一笔的 true ⇒ 「一按下就弹一下底栏」。

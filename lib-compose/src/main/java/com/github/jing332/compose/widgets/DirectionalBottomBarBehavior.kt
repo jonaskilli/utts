@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.unit.Velocity
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * 底栏「按方向吸附」滚动行为。
@@ -69,6 +70,24 @@ private class DirectionalBottomBarScrollBehavior(
      */
     private var dragAccum = 0f
 
+    /**
+     * 12-12 复核处置（B 组第 3/5 条，均有行号复现）：
+     *
+     * ① 跨手势漂移：`onPostFling` 起手清零（`:103`）只覆盖「有 fling」的收尾。
+     *    用户「慢慢滑到头、停一下再松手」这种零速度收尾走不到 `onPostFling`，
+     *    `dragAccum` 带着上一笔的残值进下一笔 ⇒ 方向判据被污染。
+     *    修法：按**时间间隔**认新手势——两次 UserInput 相隔超过
+     *    [NEW_GESTURE_GAP_MS] 就当作另一笔手势，先清零。
+     *
+     * ② 吸附与新手势无互斥：`onPostFling` 的 `animate`（`:111-118`）每帧写
+     *    `state.heightOffset`，而 `onPostScroll`（`:91`）也在写。用户松手后立刻
+     *    再按，吸附动画会把新手势的跟手位移逐帧覆盖掉（底栏按旧方向自己跑一段）。
+     *    修法：**代号令牌**——UserInput 一到就把 [snapToken] 递增，正在跑的 animate
+     *    回调发现代号变了就抛 `CancellationException` 自我终止。
+     */
+    private var lastUserScrollMs = 0L
+    private var snapToken = 0
+
     override val nestedScrollConnection = object : NestedScrollConnection {
         override fun onPostScroll(
             consumed: Offset,
@@ -84,11 +103,20 @@ private class DirectionalBottomBarScrollBehavior(
             //（javap 里 getDrag/getFling 带 $annotations，即 @Deprecated），
             // UserInput 才是现行口径，且同时覆盖拖动与惯性两段。
             if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
+                val now = System.nanoTime() / 1_000_000L
+                if (now - lastUserScrollMs > NEW_GESTURE_GAP_MS) dragAccum = 0f
+                lastUserScrollMs = now
+                // 12-12 复核处置①：新手势立刻接管，别让上一笔的吸附动画继续写位移
+                snapToken++
                 dragAccum += consumed.y
                 // 12-12 复核补：位置位移只跟手时推，程序滚动（SideEffect）不推。
                 // 原写法 :94 在守卫外，程序滚动也推 heightOffset，SideEffect 不派发
                 // fling ⇒ 底栏逐行沉到半藏、弹不到全藏（朗读一闪一闪的残留路径）。
-                state.heightOffset += consumed.y
+                // 12-12 复核处置②：照官方 `settleAppBarBottom` 原样用
+                // `coerceIn(heightOffsetLimit, 0f)` 夹取——不夹的话快速甩动会让
+                // heightOffset 越界（比 limit 更负），松手吸附时又"弹回"一截。
+                state.heightOffset = (state.heightOffset + consumed.y)
+                    .coerceIn(state.heightOffsetLimit, 0f)
             }
             state.contentOffset += consumed.y
             return Offset.Zero
@@ -109,11 +137,14 @@ private class DirectionalBottomBarScrollBehavior(
             if (direction == 0f) return Velocity.Zero
             val target = if (direction < 0f) state.heightOffsetLimit else 0f
             if (state.heightOffset != target) {
+                val myToken = ++snapToken
                 animate(
                     initialValue = state.heightOffset,
                     targetValue = target,
                     animationSpec = snapAnimationSpec,
                 ) { value, _ ->
+                    // 12-12 复核处置①：期间用户又动了手 ⇒ 本次吸附作废，别再覆盖跟手位移
+                    if (myToken != snapToken) throw CancellationException()
                     state.heightOffset = value
                 }
             }
@@ -121,6 +152,9 @@ private class DirectionalBottomBarScrollBehavior(
         }
     }
 }
+
+/** 两次 `UserInput` 相隔超过这个时长（ms）就当作**另一笔手势**，`dragAccum` 先清零。 */
+private const val NEW_GESTURE_GAP_MS = 250L
 
 /** 净位移小于这个值（px）就当「这一笔没真正移动」，方向交给惯性速度判。 */
 private const val DIRECTION_EPSILON_PX = 2f
