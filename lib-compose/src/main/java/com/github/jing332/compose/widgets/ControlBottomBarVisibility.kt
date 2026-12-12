@@ -56,6 +56,12 @@ fun ControlBottomBarVisibility(
     LaunchedEffect(scrollingDown) {
         if (scrollingDown) animateBottomBarToShow(bottomAppBarState)
     }
+    // ⚠️ 12-12 有意与 LazyListState 重载**不一致**：那一版把「往下滚即回显」收窄到
+    // `userDragging && scrollingDown`，是因为日志页有程序滚动（跟随朗读/钉底）会把位移
+    // 读成用户回看。本重载拿不到 `interactionSource`（ScrollState 不暴露拖拽状态），
+    // 没法用同一判据，所以保持原样。
+    // 风险可控：设置页的滚动值只由用户拖动驱动，没有自动滚动的场景；
+    // 且下面进页强制回显一次，不会带着上一页的隐藏态停留。
     // 刚进入本页（还没滚动）也回显一次，避免带着上一页的隐藏状态停留
     LaunchedEffect(Unit) { animateBottomBarToShow(bottomAppBarState) }
 }

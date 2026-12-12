@@ -2889,10 +2889,20 @@ internal fun LogScreen(
                 // 原写法「每帧都换成当前视口」，而底栏一藏/一显就改变视口高度 ⇒ 尾白跟着
                 // 变 ⇒ 列表内容总长度变 ⇒ 列表重新布局把首项偏移挪一下 ⇒ 被下面那条
                 // 「向下滚就回显底栏」判据读成用户在回看 ⇒ 底栏弹出 ⇒ 视口又变……
-                // 这是一个**只在朗读时闭合**的反馈环（非朗读态尾白恒 8dp，没有环）。
+                // 这是一个**只在朗读时闭合**的反馈环（非朗读态尾白恒 TAIL_BREATH_DP=0，没有环）。
                 // 取最大值即「底栏全藏时看到的视口」，它不随底栏动，环就断了。
                 // 代价：底栏全显时尾白会比按当前视口算得略多一点——只是朗读末尾的留白，无害。
                 .collect { if (it > viewportHeightPx) viewportHeightPx = it }
+        }
+        // 12-12：朗读行的实测行高——**测到过就记住**，不因它暂时滚出视口而退回兜底估算。
+        // 换朗读行（listItem 变）时归零，避免拿上一行的高度去量下一行。
+        var playingItemSizePx by remember { mutableStateOf(0) }
+        LaunchedEffect(listState, playingMatch?.listItem) {
+            playingItemSizePx = 0
+            snapshotFlow {
+                listState.layoutInfo.visibleItemsInfo
+                    .firstOrNull { it.index == playingMatch?.listItem }?.size
+            }.collect { if (it != null && it > 0) playingItemSizePx = it }
         }
         LaunchedEffect(playingMatch?.listItem, playingMatch?.entryIndex, scrollMode, selectionMode) {
             // 11-20 修（用户实报「进了多选，拖动不那么顺畅」）：多选态（含拖选手势中）
@@ -2912,7 +2922,8 @@ internal fun LogScreen(
             val vEnd = info.viewportEndOffset
             val vpH = vEnd - vStart
             if (vpH <= 0) return@LaunchedEffect
-            // 目标锚点：行顶落在视口 5% 处（11-18 用户令「放顶部」＝固定头正下方）
+            // 目标锚点：行顶落在视口 FOLLOW_ANCHOR_RATIO 处（现值 0 ＝贴视口顶边；
+            // 11-18 用户令「放顶部」，11-19 再归零，见常量注释）
             // ⚠️ 锚点是**日志视口**比例：视口不含上方固定头，5% ≈ 整屏 19%。
             // 别再按「整屏观感」直觉调这个数——0.42/0.30 两轮都是被视口口径骗的。
             val anchorPx = (vpH * FOLLOW_ANCHOR_RATIO).toInt()
@@ -4120,10 +4131,10 @@ internal fun LogScreen(
                     // 旧版常驻 0.65 视口尾白有两个毛病：①跟随最新/↓ 跳底把末项顶到视口顶，
                     // 下方全是空白；②朗读行后面明明还有日志（预合成在刷，常态），白填那么多。
                     // 新口径：
-                    //   · 只在**跟随朗读态**补缺口——自然/跟随最新态尾白=8dp，贴底无空白；
+                    //   · 只在**跟随朗读态**补缺口——自然/跟随最新态尾白=TAIL_BREATH_DP（现 0dp），贴底无空白；
                     //   · 缺口 = 视口×(1−锚点)（锚线下方所需，11-18 修正，旧公式少算）
                     //    − 朗读行之后剩余项的估算高度（×朗读行自身行高，主题字号自动校准）；
-                    //    ≤0 时 8dp。
+                    //    ≤0 时 TAIL_BREATH_DP（现 0dp）。
                     //   · 上限 FOLLOW_TAIL_RATIO 兜底（=1−锚点，保锚线必可落位）。
                     // 装机若觉得空太多/太少，只调 FOLLOW_TAIL_RATIO / FOLLOW_ANCHOR_RATIO。
                     val tailHeight = if (playingMatch != null && viewportHeightPx > 0 &&
@@ -4132,11 +4143,13 @@ internal fun LogScreen(
                         val vp = with(LocalDensity.current) { viewportHeightPx.toDp() }
                         // 朗读行之后还有多少列表项（末项本身也要算：末项下面才是空白区）
                         val itemsAfterPlaying = currentGroups.items.size - playingMatch.listItem
-                        // 平均行高：用朗读行当前布局 size（不可见时退视口 10% 估算）
-                        val playingItemInfo = listState.layoutInfo.visibleItemsInfo
-                            .firstOrNull { it.index == playingMatch.listItem }
-                        val avgItemPx = playingItemInfo?.size
-                            ?: (viewportHeightPx * 0.10f).toInt()
+                        // 平均行高：用朗读行**测得过的**布局 size（不可见时退视口 10% 估算）
+                        // ⚠️ 12-12（枚举核对指出，已自验）：这里不能用「当前可见的 size」。
+                        // 底栏一藏/一显就改写视口高度，朗读行可能因此掉出可见窗口 ⇒
+                        // size 在「实测值」与「兜底估算」之间来回跳 ⇒ 尾白跟着跳 ⇒
+                        // 又喂回「尾白变→内容变→首项偏移变」那条链。所以记住测到过的值。
+                        val avgItemPx = if (playingItemSizePx > 0) playingItemSizePx
+                        else (viewportHeightPx * 0.10f).toInt()
                         val avgItemDp = with(LocalDensity.current) { avgItemPx.toDp() }
                         // 剩余内容 ≈ itemsAfterPlaying × 平均行高；打 8 折保守（首末项高矮不一）
                         val contentBelow = avgItemDp * itemsAfterPlaying * 0.8f
@@ -4600,14 +4613,14 @@ enum class ScrollMode { FOLLOW_PLAYING, NATURAL, FOLLOW_LATEST }
  * （用户 11-17 实报「点击最新，下方就变成空白了…看着也不好看」）。
  *
  * 缺口式两原则：
- *   ① 只在**跟随朗读态**生效——跟随最新/自然态尾白回落 8dp（贴底无空白）；
+ *   ① 只在**跟随朗读态**生效——跟随最新/自然态尾白回落 TAIL_BREATH_DP（现 0dp，贴底无空白）；
  *   ② 即使跟随朗读，也只补**锚线减去朗读行下方实际内容**的缺口，上限 FOLLOW_TAIL_RATIO。
- *      朗读行后面还有日志时（预合成在刷，常态），缺口≈0，尾白=8dp，无空白；
+ *      朗读行后面还有日志时（预合成在刷，常态），缺口≈0，尾白=TAIL_BREATH_DP（现 0dp），无空白；
  *      只有朗读行就是列表末条（刚开播第一条）时才补出真实需要的空白。
  * 跟随朗读态的锚线滚动对齐的是**组合结果**（内容+缺口尾白），视觉不变。
  *
- * 11-18：上限必须 ≥ 1−FOLLOW_ANCHOR_RATIO（锚线下方整段都要能填出来），
- * 锚点改 0.05 后这里 0.65→0.95 同步放行，否则缺口被截断、行又顶不上去。
+ * 11-18：上限必须 ≥ 1−FOLLOW_ANCHOR_RATIO（锚线下方整段都要能填出来）。
+ * （历史：锚点 0.30→0.05 那轮把这里 0.65→0.95 同步放行；现锚点已归零，0.95 仍覆盖整段。）
  */
 private const val FOLLOW_TAIL_RATIO = 0.95f
 

@@ -412,8 +412,9 @@ fun RoleListScreen(
 
     // ===== 底栏回显钩子（10-14 用户实报「滑动时有时候底栏出不来」，老大难收口）=====
     // 病根：本页是全站唯一没挂回显钩子的滚动列表页——日志/系统TTS列表/设置三页都有
-    // ControlBottomBarVisibility，唯独角色管理漏了。底栏隐藏靠 M3 exitAlways（列表上滑收起），
-    // 但它的自动回弹阈值=一整条底栏高（80dp），列表中间轻轻往回滑一点不出来；
+    // ControlBottomBarVisibility，唯独角色管理漏了。底栏隐藏靠滚动位移累积（12-12 起
+    // 是 DirectionalBottomBarBehavior，此前是 M3 exitAlways；两者跟手逻辑同源），
+    // 而位移累积本身不会把底栏拉回来，列表中间轻轻往回滑一点也不出来；
     // 滑到列表底部继续上滑更不回。挂上同款钩子：往回滑一点、滑到顶、滑到底都立即复位底栏。
     val listState = rememberLazyListState()
     ControlBottomBarVisibility(listState, LocalBottomBarBehavior.current)
