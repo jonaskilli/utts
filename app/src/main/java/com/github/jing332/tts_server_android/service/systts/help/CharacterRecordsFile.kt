@@ -559,7 +559,16 @@ object CharacterRecordsFile {
      * （插件 saveCharacterData 同口径；落盘内容走 storedRecord 白名单。）
      */
     @Synchronized
-    fun saveRecords(tagRuleId: String, records: List<RoleRecord>): Boolean {
+    fun saveRecords(
+        tagRuleId: String,
+        records: List<RoleRecord>,
+        /**
+         * 允许把表写空。**只有「用户主动删到一条不剩」和「切到没有存档的新书」才该传 true**。
+         * 其余一律 false：那样「0 条覆盖非空」会被拒（防整表被误清空）。
+         * 不加这个参数的话，用户删最后一张卡会删不掉（列出 1 条 → 想清空 → 被闸拦死）。
+         */
+        allowEmpty: Boolean = false,
+    ): Boolean {
         val dir = File(BASE_DIR, tagRuleId)
         if (!dir.exists()) return false
         return try {
@@ -594,14 +603,25 @@ object CharacterRecordsFile {
                     }
                 }
             }.onFailure { Log.w(TAG, "骤降保护检查失败（不影响正常落盘）: ${it.message}") }
-            // 13-13：写空保护——现有主表非空、本次却要写 0 条 → 一律拒绝（防整表被误清空）。
-            // 用户真要清空可逐条删；这里只拦"整表被轰成空"这种不可逆事故。
+            // ===== 13-13：写空保护（清空事故的最后一道闸）=====
+            // 本次要写 0 条，而**主表或本书存档**任一还有卡 → 拒绝覆盖（主表/存档/backup 都不动）。
+            // 为什么两处都看：主表可能已被前一步写成 []，此时只查主表会睡着，下一笔就把
+            // 本书存档和 backup 一起覆盖掉（复核指出的漏判）。
+            // 为什么拒绝时 **return false**：调用方（deleteRecordsBy / mergeCharacters 等）
+            // 靠返回值判断是否落盘成功；返回 true 会让 UI 报「已删除」而磁盘没变（幽灵卡）。
+            // 合法清空必须显式传 allowEmpty=true（用户删到最后一张 / 切到无存档的新书）。
             val __oldMasterCount = runCatching {
                 JSONArray(File(dir, "characterRecords.json").readText()).length()
             }.getOrDefault(0)
-            if (__oldMasterCount > 0 && arr.length() == 0) {
-                fileLogger.warn { "拒绝写空：book=$book 现有 $__oldMasterCount 条、本次 0 条 → 不覆盖主表/存档/backup" }
-                return true
+            val __oldArchiveCount = runCatching {
+                JSONArray(File(dir, "shuming.$book.json").readText()).length()
+            }.getOrDefault(0)
+            if (!allowEmpty && arr.length() == 0 && (__oldMasterCount > 0 || __oldArchiveCount > 0)) {
+                fileLogger.warn {
+                    "拒绝写空：book=$book 本次 0 条，但主表 $__oldMasterCount 条、本书存档 " +
+                        "$__oldArchiveCount 条 → 不覆盖任何文件（如需清空请走删除角色）"
+                }
+                return false
             }
             File(dir, "characterRecords.json").writeText(json)
             File(dir, "shuming.$book.json").writeText(json)
@@ -653,7 +673,7 @@ object CharacterRecordsFile {
             records.removeAt(idx)
             removed++
         }
-        if (removed > 0 && saveRecords(tagRuleId, records)) return removed
+        if (removed > 0 && saveRecords(tagRuleId, records, allowEmpty = true)) return removed
         return 0
     }
 
@@ -1213,7 +1233,8 @@ object CharacterRecordsFile {
             if (rest.size == splitAliases(owner.aliases).size) return false
             owner.obj.put("aliases", rest.joinToString("|"))
         }
-        return saveRecords(tagRuleId, records)
+        // allowEmpty=true：用户主动删名，删到一条不剩也是合法（否则最后一张卡删不掉）
+        return saveRecords(tagRuleId, records, allowEmpty = true)
     }
 
     // ==================== 全量备份/恢复（照插件 backupAllFilesToData / restoreAllFilesFromData）====================
