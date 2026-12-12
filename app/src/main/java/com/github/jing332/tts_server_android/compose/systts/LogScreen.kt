@@ -2885,7 +2885,14 @@ internal fun LogScreen(
         LaunchedEffect(listState) {
             snapshotFlow { listState.layoutInfo.viewportSize.height }
                 .distinctUntilChanged()
-                .collect { if (it > 0) viewportHeightPx = it }
+                // 12-12（用户实报「朗读时上滑底栏一闪一闪」）：取**历史最大视口**当基准。
+                // 原写法「每帧都换成当前视口」，而底栏一藏/一显就改变视口高度 ⇒ 尾白跟着
+                // 变 ⇒ 列表内容总长度变 ⇒ 列表重新布局把首项偏移挪一下 ⇒ 被下面那条
+                // 「向下滚就回显底栏」判据读成用户在回看 ⇒ 底栏弹出 ⇒ 视口又变……
+                // 这是一个**只在朗读时闭合**的反馈环（非朗读态尾白恒 8dp，没有环）。
+                // 取最大值即「底栏全藏时看到的视口」，它不随底栏动，环就断了。
+                // 代价：底栏全显时尾白会比按当前视口算得略多一点——只是朗读末尾的留白，无害。
+                .collect { if (it > viewportHeightPx) viewportHeightPx = it }
         }
         LaunchedEffect(playingMatch?.listItem, playingMatch?.entryIndex, scrollMode, selectionMode) {
             // 11-20 修（用户实报「进了多选，拖动不那么顺畅」）：多选态（含拖选手势中）

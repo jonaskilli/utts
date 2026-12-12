@@ -1,5 +1,6 @@
 package com.github.jing332.compose.widgets
 
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.BottomAppBarScrollBehavior
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,6 +92,12 @@ fun ControlBottomBarVisibility(
         }
     }
     // 向下滚动检测：记录上一帧的（首可见下标，首可见偏移），有减小即向回滚
+    // ⚠️ 12-12（用户实报「朗读时往上滑底栏一闪一闪」）：这条判据原来**不分谁在滚**——
+    // 自动跟随朗读的 animateScrollBy、以及吸顶区高度变化引起的首项偏移改写，都会被
+    // 读成「用户在往下滚」而立刻把底栏弹出来；紧接着 M3 又按上滑位移把它藏下去，
+    // 一显一藏就是用户看到的「闪」。所以下面把触发收窄到**手指真在拖**时。
+    // 程序滚动（跟随朗读/钉底）本来也不该改底栏显隐：那是视图在为内容让路，不是用户在回看。
+    // 松手之后的惯性由 DirectionalBottomBarBehavior 的方向吸附接管，不会漏。
     var lastScrollPos by remember { mutableLongStateOf(Long.MAX_VALUE) }
     val scrollingDown by remember {
         derivedStateOf {
@@ -104,8 +111,12 @@ fun ControlBottomBarVisibility(
             down
         }
     }
+    val userDragging by listState.interactionSource.collectIsDraggedAsState()
+    // ⚠️ userDragging 只进判据、**不进 key**：进了 key 就会在手指按下那一帧重启本
+    // effect，而那时 scrollingDown 常常还留着上一笔的 true ⇒ 「一按下就弹一下底栏」。
+    // 放在体内读，等于「这次位移发生的当帧，手指是否正按着」。
     LaunchedEffect(atTop, atBottom && showAtBottom, scrollingDown) {
-        if (atTop || (atBottom && showAtBottom) || scrollingDown) {
+        if (atTop || (atBottom && showAtBottom) || (userDragging && scrollingDown)) {
             animateBottomBarToShow(bottomAppBarState)
         }
     }

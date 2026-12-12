@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.BottomAppBarDefaults
 import androidx.compose.material3.BottomAppBarScrollBehavior
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import com.github.jing332.compose.widgets.ControlBottomBarVisibility
 import com.github.jing332.compose.widgets.rememberA11TouchEnabled
+import com.github.jing332.compose.widgets.rememberDirectionalBottomBarScrollBehavior
 import com.github.jing332.tts_server_android.compose.settings.SettingsScreen
 import com.github.jing332.tts_server_android.compose.systts.MigrationTips
 import com.github.jing332.tts_server_android.compose.systts.TtsLogScreen
@@ -106,8 +106,9 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
     // 改为确定性计算：WindowInsets.navigationBars 取手势条高度，不加任何测量依赖
     val navBarInsetPx = WindowInsets.navigationBars.getBottom(density)
     val bottomBarHeightPx = with(density) { BottomBarHeight.roundToPx() } + navBarInsetPx
-    // 自建 state 把 heightOffsetLimit 设为**满高**（默认 exitAlways 的 limit=48dp——BottomAppBarDefaults
-    // 反编译实锤，首参可传自建 state 且 limit 可写）：limit=满高后隐藏/回弹/出现全走官方原生逻辑
+    // 自建 state 把 heightOffsetLimit 设为**满高**（官方 exitAlways 默认 limit=48dp，
+    // 反编译实锤首参可传自建 state 且 limit 可写）：limit=满高后隐藏/回弹/出现全走
+    // 官方的位移累积逻辑（本页用的是 DirectionalBottomBarBehavior，除松手吸附外同源）。
     val bottomAppBarState = rememberBottomAppBarState(
         initialHeightOffsetLimit = -bottomBarHeightPx.toFloat(),
         initialHeightOffset = 0f,
@@ -117,7 +118,12 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
         // 手势条高度变化（横竖屏/三键导航切换）时同步 limit
         bottomAppBarState.heightOffsetLimit = -bottomBarHeightPx.toFloat()
     }
-    val scrollBehavior = BottomAppBarDefaults.exitAlwaysScrollBehavior(
+    // 12-12（用户实报「上滑藏一半就回弹」）：换掉官方 exitAlways，改用**按方向吸附**。
+    // 官方的松手判据是「折叠比例过不过半数」——上滑跟手藏得不足 50% 就吸回全显，
+    // 慢速浏览几乎必然落进这个区间，于是「藏一半 → 弹回」反复出现。
+    // 新行为的判据只有方向：上滑（看后面的内容）藏满，下滑（回看）全显，与藏了多少无关。
+    // 跟手位移、limit、无障碍开关语义都与官方一致，见 DirectionalBottomBarBehavior.kt。
+    val scrollBehavior = rememberDirectionalBottomBarScrollBehavior(
         state = bottomAppBarState,
         canScroll = { !a11yTouchEnabled }
     )
