@@ -1533,10 +1533,23 @@ internal class LogGroups(
                     // 修法：ERROR 且含 <br>（老版式失败全文条，判据与 configId==0 那条完全同源）
                     // 且 reqId 就是当前开着的这笔 ⇒ 走失败终点吸收（失败丸 + 红字主体）。
                     // 开卡顺序不动：只吸收「同 reqId」的，别的请求的失败仍照旧走 configId 分支。
+                    // ===== 12-12（用户实拍「同一段同一发音人的两次失败没合并」）=====
+                    // 真机（08:48 第86段）：请求 → 失败① → 重试 → 失败②，两条失败都是
+                    // indent=0 的「源错误：…<br><b>正文</b><br>发音人」全文条。
+                    // 失败①时 head>=0 ⇒ 命中本分支 ⇒ closeCard 收成失败卡，head 复位 -1；
+                    // 失败②时 head=-1，而旧判据第二条硬要求 `head >= 0` ⇒ 两条都不命中 ⇒
+                    // 掉到后面的 `configId != 0 -> openCard`，把同一段劈成**第二张卡**。
+                    // 用户令（12-08 起反复强调）：**同一文本 + 同一发音人的卡必须合并**。
+                    // 现在：head<0 时不再直接排除，改按 reqId 认领——reqId 相同就是同一笔
+                    // 重试链（UTTS 重试沿用同一 reqId），交给下面已有的「按 reqId 找回
+                    // 那张失败组」分支吸收（它自己还会验 failedHeads + 60 秒，防错挂）。
+                    // ⚠️ 判据仍要求带 <br> 的源错误全文条：普通 ERROR 裸行（插件报错等）
+                    // 不能被吸进别人的失败卡。
                     e.level == LogLevel.ERROR && (
                         e.indent > 0 ||
-                            (e.message.contains("<br>") && head >= 0 &&
-                                e.reqId.isNotEmpty() && e.reqId == list[head].reqId)
+                            (head >= 0 && e.message.contains("<br>") &&
+                                e.reqId.isNotEmpty() && e.reqId == list[head].reqId) ||
+                            (head < 0 && e.message.contains("<br>") && e.reqId.isNotEmpty())
                         ) -> {
                         val hadHead = head >= 0
                         if (hadHead) {
@@ -1568,12 +1581,24 @@ internal class LogGroups(
                             // 现在：按 **reqId 找回那张失败组**，把新失败吸收进去（absorbError 换成
                             // 最新这条，正文随最新失败原因更新），不再落裸行。只认
                             // failedHeads 记过的失败组 + 同 reqId + 60 秒内，防跨句错挂。
-                            val gIdx = raw.indexOfLast { it is Item.Group }.let { k ->
-                                if (k < 0) -1 else {
+                            // 12-12：从后往前**搜**而不是只看末项（同 reopenSameSegmentCard 的做法）。
+                            // 并发/清空日志时，失败卡与这笔失败之间可能夹进别的裸行，
+                            // 只看末项会找不到自家卡、把失败甩到卡外（正是用户报的「没合并」）。
+                            val gIdx = raw.indices.lastOrNull { raw[it] is Item.Group }.let { k ->
+                                if (k == null) -1 else {
                                     val g = raw[k] as Item.Group
+                                    // 12-12：head<0 认领路径新增后，这里必须同时验**发音人**——
+                                    // 用户令「同一文本 + 同一发音人」才合并。兜底请求沿用同一
+                                    // reqId，若不验 configId，兜底那笔的失败会被吸进原音色卡里，
+                                    // 卡头发音人与卡内失败原因就对不上了（12-08 已定卡=段×音色）。
+                                    // configId=0 的旧日志无法判身份 ⇒ 放行，沿用旧合并规则。
+                                    val sameConfig = list[g.head].configId == 0L ||
+                                        e.configId == 0L ||
+                                        list[g.head].configId == e.configId
                                     val ok = failedHeads.contains(g.head) &&
                                         list[g.head].reqId.isNotEmpty() &&
                                         list[g.head].reqId == e.reqId &&
+                                        sameConfig &&
                                         withinSeconds(list[g.head].time, e.time, 60)
                                     if (ok) k else -1
                                 }
@@ -5038,11 +5063,11 @@ private fun LogEntryBody(
                     append(s.text)
                     s.spanStyles.forEach { r -> addStyle(r.item, r.start, r.end) }
                     // 正文段（两个换行之间）整体染老红，压过 <b> 的字重色。
-                    // 14sp 显式写死（10-13 晚用户实锤「引用的正文字号不统一」）：
+                    // 字号显式写死（10-13 晚用户实锤「引用的正文字号不统一」）：
                     // 该段原先吃调用方基础字号——组头吸收路径基础 14sp、裸行基础 13sp，
-                    // 同一份源错误同屏两种正文字号。三段规格自此全局唯一：
-                    // 错误串 13 / 正文 14 粗 / 发音人 13，与调用方基础字号无关。
-                    // 11-11 恢复：正文段回到 14（LOG_HEAD_SIZE），与注释里的三段规格一致。
+                    // 同一份源错误同屏两种正文字号。三段规格自此全局唯一、与调用方基础字号无关。
+                    // 沿革：11-11→12-11 正文段是 14（LOG_HEAD_SIZE）；12-12 用户拍板压回
+                    // 13（LOG_BODY_SIZE），与卡内成员行一致 ⇒ 现行三段规格＝13/13粗/13。
                     // 正文段终点：有两个换行时取 nl2，只有一个换行时取整条末尾
                     //（单 <br> = 源错误+请求全文，全文都该按正文红粗处理）。
                     val bodyEnd = if (nl2 > nl1) nl2 else s.text.length
@@ -5051,7 +5076,14 @@ private fun LogEntryBody(
                     // 12-10 用户实看后改为**恢复老版红色**：失败卡上「超时：19.2s」是红的、
                     // 紧跟的正文却是黑的，同一条失败链两种颜色不统一，读起来分裂。
                     // 现在正文段与错误串同一抹红（老正宗红），发音人信息段仍不红。
-                    addStyle(SpanStyle(color = failRed, fontWeight = FontWeight.Bold, fontSize = LOG_HEAD_SIZE), nl1 + 1, bodyEnd)
+                    //
+                    // ===== 12-12（用户令：只把卡外裸行失败条的正文压回 13sp）=====
+                    // 正文段原是 LOG_HEAD_SIZE(14sp)。但**卡内**的失败行是 13sp
+                    //（见 Group 分支 failIdxList.forEach → LOG_BODY_SIZE），于是同屏出现
+                    // 「卡内 13 / 卡外 14」两种正文大小。用户拍板：把卡外这条压到 13，
+                    // 与卡内对齐；卡内成员区规格**不动**（13sp 是 11-11 定的成员行档）。
+                    // 三段规格自此统一为：错误串 13 / 正文 13 粗 / 发音人 13。
+                    addStyle(SpanStyle(color = failRed, fontWeight = FontWeight.Bold, fontSize = LOG_BODY_SIZE), nl1 + 1, bodyEnd)
                     // 错误串段（0..nl1）显式钉成「旧正宗红」：级别色在动态取色下会偏紫红，
                     // 10-10 用户令「错误的红色要用以前正宗的红色」。正文段不染红，靠这条区分。
                     addStyle(SpanStyle(color = failRed), 0, nl1)
