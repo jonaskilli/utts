@@ -139,6 +139,7 @@ class SpeechRuleEngine(
         // 12-11（根治串书第 1 步）：本笔书名。规则 v1.7.83 起用它当「当前书」的权威来源
         //（第 4 个 JS 形参）；旧规则只声明三个形参，忽略它，行为逐字节不变。
         bookName: String = "",
+        poolOnly: Boolean = false,
     ): List<TextWithTag> {
         val tagsDataMap: MutableMap<String, MutableMap<String, MutableList<Map<String, String>>>> =
             mutableMapOf()
@@ -183,7 +184,7 @@ class SpeechRuleEngine(
                 )
             }
         }
-        return handleText(text, tagsDataMap, isPreload, bookName)
+        return handleText(text, tagsDataMap, isPreload, bookName, poolOnly)
     }
 
     /** ['dialogue']['role']= List<TagData>
@@ -194,11 +195,12 @@ class SpeechRuleEngine(
         tagsDataMap: Map<String, Map<String, List<Map<String, String>>>>,
         isPreload: Boolean = false,
         bookName: String = "",
+        poolOnly: Boolean = false,
     ): List<TextWithTag> {
         val resultList: MutableList<TextWithTag> = mutableListOf()
         // 第三参直接给 Boolean：Rhino 对 Java Map 的属性访问不可靠（现有的 tagsData
         // 就得 entrySet 逐层转，见规则 handleText 头），布尔值转换则无歧义。
-        engine.invokeMethod(objJS, FUNC_HANDLE_TEXT, text, tagsDataMap, isPreload, bookName)
+        engine.invokeMethod(objJS, FUNC_HANDLE_TEXT, text, tagsDataMap, isPreload, bookName, poolOnly)
             ?.run { this as List<*> }
             ?.let { list ->
                 list.forEach {

@@ -131,7 +131,7 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
                             }
                         // 标签扩容：扫描所有配置项（不限启用），补齐超出基础数量的标签
                         expandSpeechRuleTagsIfNeeded(rule, effectiveGroups.flatMap { it.list })
-                        engine.handleText(SpeechRuleConfig.textParam.value, rules)
+                        engine.handleText(SpeechRuleConfig.textParam.value, rules, poolOnly = true)
                     }
                 }
             }

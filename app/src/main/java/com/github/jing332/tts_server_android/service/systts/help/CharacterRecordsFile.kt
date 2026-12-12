@@ -594,6 +594,15 @@ object CharacterRecordsFile {
                     }
                 }
             }.onFailure { Log.w(TAG, "骤降保护检查失败（不影响正常落盘）: ${it.message}") }
+            // 13-13：写空保护——现有主表非空、本次却要写 0 条 → 一律拒绝（防整表被误清空）。
+            // 用户真要清空可逐条删；这里只拦"整表被轰成空"这种不可逆事故。
+            val __oldMasterCount = runCatching {
+                JSONArray(File(dir, "characterRecords.json").readText()).length()
+            }.getOrDefault(0)
+            if (__oldMasterCount > 0 && arr.length() == 0) {
+                fileLogger.warn { "拒绝写空：book=$book 现有 $__oldMasterCount 条、本次 0 条 → 不覆盖主表/存档/backup" }
+                return true
+            }
             File(dir, "characterRecords.json").writeText(json)
             File(dir, "shuming.$book.json").writeText(json)
             writeGengxinEnvelope(dir, json)
