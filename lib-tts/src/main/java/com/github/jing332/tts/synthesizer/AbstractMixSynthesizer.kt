@@ -6,6 +6,7 @@ import com.drake.net.utils.withMain
 import com.github.jing332.common.utils.toByteArray
 import com.github.jing332.database.DatabaseManager
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
+import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.SynthesizerContext
 import com.github.jing332.tts.speech.EngineState
@@ -95,9 +96,16 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          * 12-12（用户令「不能解决也得改善」）：判断一次失败是否属于「内容类拒收」——
          * 平台明确拒绝这段**文本本身**（不是网络、不是超时、不是本机问题）。
          *
-         * 为什么值得单独判：这类失败**重发同一句必然还是被拒**，退避重试只是白等。
-         * 真机证据（12-12 08:48 场，猫箱324，4 笔）：拒收 → 退避满 1000ms → 原样重发
+         * 为什么值得单独判：平台拒的是「这段文本本身」，换个音色才可能念出来，
+         * 同一引擎重发基本还是被拒，退避重试只是白等。
+         * 真机证据（12-12 08:48 场，猫箱324，4 笔）：拒收 → 退避满 1000ms → 重发
          * → 再次被拒 → 才进兜底。4 笔各白烧 1 秒，且日志多一对「重试」误导。
+         * ⚠️ 12-12 复核修（措辞）：此处原写「原样重发」，**与代码不符**——
+         * 重试走的是 602 行那条路，会在原文末尾追加 `retryAppendText`（默认是**一个空格**，
+         * 见 SynthesizerConfig.kt:12），所以严格说不是同一串字节。
+         * 这不推翻判断（空格不改变这段文本被平台拒收的实质），但注释不能写假的；
+         * 同时它也是本判据唯一的已知反例面：若某平台按「文本去重/边界」判，
+         * 加了空格的那次可能过而原文不过——目前无此证据，故不改行为，只如实记下。
          *
          * 判据取「包含」而不是「等于」：插件把服务端错误原样抛出，前缀常带包装
          *（真机原文 `org.mozilla.javascript.EvaluatorException: API错误: TTSInvalidText`）。
@@ -108,6 +116,25 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
          */
         fun isContentReject(e: Throwable?): Boolean =
             messageChainContains(e, "TTSInvalidText")
+
+        /**
+         * 12-12 复核修：两个源是否会**落到同一个引擎实例**上。
+         *
+         * 用途只有一个：`retry(forceStandby)` 决定要不要跳过退避时，必须先确认兜底
+         * 真的换了引擎。同源时旧引擎正在异步销毁 / isRequesting 未复位，
+         * 零延迟直发必然撞上脏实例，而兜底只有 1 次预算 ⇒ 整段静音。
+         *
+         * 判据与 `CachedEngineManager.baseKeyOf()` **同源同口径**（getKey + 类名），
+         * 不自己发明一套：
+         *   · `PluginTtsSource.getKey()` 返回 `pluginId` ⇒ **同一插件换 voice 也算同源**
+         *     （这正是复核员指出的漏洞：`standbyConfig` 只是另一个 TtsConfiguration，
+         *      没有任何地方禁止它跟原配置用同一个插件）；
+         *   · 本机/系统引擎的 getKey 是类名，同类即同源。
+         * ⚠️ 故意不用 `==` 比 data class：voice/locale/data 不同但共用同一引擎实例，
+         *    `==` 会判成「不同源」而错误地跳过退避。
+         */
+        private fun sameSource(a: TextToSpeechSource, b: TextToSpeechSource): Boolean =
+            a.getKey() == b.getKey() && a.javaClass == b.javaClass
 
         /** 沿 cause 链（≤5 层）判断是否有任一层的 message 含任一关键字（忽略大小写）。 */
         private fun messageChainContains(e: Throwable?, vararg keys: String): Boolean {
@@ -502,9 +529,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             segmentKey = segmentKey,
         )
         // 12-12（用户令「不能解决也得改善」）：[forceStandby] = 内容类拒收（见 isContentReject）。
-        // 这类失败重发同一句必然再被拒，所以不再消耗那一轮重试、直接切兜底。
+        // 这类失败同一引擎重发基本还是被拒，所以不再消耗那一轮重试、直接切兜底。
         // 真机证据（12-12 08:48 场，猫箱324，4 笔 TTSInvalidText）：
-        //   拒收 → 退避满 1000ms → 原样重发 → 再次被拒 → 才进兜底
+        //   拒收 → 退避满 1000ms → 重发（末尾追加 retryAppendText，默认一个空格）→ 再次被拒 → 才进兜底
         // 那一整圈（1 秒退避 + 一次往返）纯属白烧；兜底换个发音人，这段照样念出来
         //（本场 4/4 都生成了完整音频，内容零丢失），所以跳过的只是徒劳重试、不是降级。
         suspend fun retry(forceStandby: Boolean = false) {
@@ -527,16 +554,22 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             val standby = config.standbyConfig
             // 12-12：forceStandby（内容类拒收）无条件进兜底，不再等 toggleTry 条件。
             val useStandby = standby != null && (forceStandby || toggleTryValue <= retries + 1)
-            // 12-12：**只有确定要走兜底时才跳退避**。
+            // 12-12：**只有确定要走兜底、且兜底换了引擎时才跳退避**。
             // 为什么跳得：兜底用的是另一个发音人（真机 括号4），原引擎在异步销毁 /
             //   isRequesting 未复位都影响不到它。
+            // ⚠️ 12-12 复核修：上一版漏了「同源」这一前提。standbyConfig 只是另一个
+            //   TtsConfiguration，`source` 完全可以是同一个插件换个 voice（TtsConfiguration
+            //   没有任何同源禁止）⇒ 兜底照样撞原引擎的忙标志 / 正在销毁的实例，
+            //   而兜底只有 1 次预算（12-08 定「兜底只给 1 次」）⇒ 整段落成空音频静音。
+            //   所以同源时必须照旧等满退避，让旧引擎有时间复位。
             // 为什么其余一律照旧等满：撞单飞锁「请等待当前请求完成」看着也像白等，
             //   但退避那 1 秒正是旧引擎销毁、插件忙标志复位所需的时间；压到 0 会立刻
             //   拿到同一个脏实例二次撞锁，而 maxRetries=1 已被首撞耗尽 ⇒ 直接掉兜底，
             //   比现状更糟（依据见 朗读链-撞单飞锁失败与重试等待-20261212.md §七）。
             //   没配兜底时（useStandby=false）forceStandby 也不起作用，同样必须保留退避，
             //   否则就是朝注定失败的同一句零延迟连发。
-            if (!(forceStandby && useStandby)) delay(context.cfg.retryDelay())
+            val standbyDiffersSource = standby != null && !sameSource(standby.source, config.source)
+            if (!(forceStandby && useStandby && standbyDiffersSource)) delay(context.cfg.retryDelay())
             // ⚠️ 条件里必须再写一次 `standby != null`：Kotlin 不会因为布尔中间量
             // useStandby 为 true 就把 standby 智能转换成非空（下面要读 standby.speechInfo）。
             return if (standby != null && useStandby) {
@@ -836,6 +869,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 is StreamProcessorError.AudioSource -> e.error
                 is StreamProcessorError.AudioDecoding -> e.error
             }
+            // 12-12 复核修（复核员点名，我自己核过）：读流失败这条分支原本**不关流**，
+            // 而上面超时分支（790/797 行）都关了。正常情况下 retry() 会 removeEngine 顺带
+            // 收拾，但本轮的 forceStandby 会**跳过退避**、零延迟直发兜底那笔——
+            // 旧流的关闭窗口被整段省掉，兜底只有 1 次预算，撞上旧实例的忙标志就整段静音。
+            // 这里补上关流（与超时分支同写法，runCatching 兜住已关闭/已异常的情况）。
+            runCatching { stream.close() }
             return retry(forceStandby = isContentReject(cause))
         }
     }

@@ -1065,9 +1065,14 @@ internal class LogGroups(
                 return if (p.second == e.configId) p else null
             }
             var groupFailed = false
-            // 连续同文源错误去重（10-11 老版式定稿配套）：记住上一条 ERROR 子行去 HTML
-            // 后的全文，重试风暴同文即丢；跨请求/文案变化重置
-            var lastErrorStripped: String? = null
+            // 连续同文源错误去重（10-11 老版式定稿配套，12-12 复核收紧）：
+            // 记住上一条**落成裸行**的失败是哪一笔（reqId + 去 HTML 后的全文），
+            // 同一笔重试链里连续同文才丢；跨请求/文案变化重置。
+            // ⚠️ 只记裸行、不记「已吸进卡的那笔」——旧版记的是「上一条 ERROR」（含吸进卡的），
+            // 于是 head<0 认领路径一旦没找回卡，这条失败会被误吞，卡上「失败×2」丸
+            // 而卡内外零原因（12-12 复核点名「失败行静默消失」）。
+            var lastBareErrorStripped: String? = null
+            var lastBareErrorReqId: String = ""
             // 老版式失败条（10-11 定稿）：本次开卡以来最近一条 ERROR 子行下标——
             // 源错误条目含请求全文，收卡时它是组的渲染主体（absorbError）
             var errMemberIdx = -1
@@ -1187,7 +1192,8 @@ internal class LogGroups(
                 groupHasStandby = last.standby
                 groupFailed = false
                 errMemberIdx = -1
-                lastErrorStripped = null
+                lastBareErrorStripped = null
+                lastBareErrorReqId = ""
                 // 12-10 夜：续卡时同样补挂早到的兜底/占位过程行（见 pendingStandby）。
                 pendingStandbyFor(e)?.let {
                     pendingStandby.remove(e.reqId)
@@ -1557,8 +1563,13 @@ internal class LogGroups(
                             errMemberIdx = i
                         }
                         val stripped = e.message.replace(RE_HTML_TAG, "")
-                        val isDup = !stripped.isNullOrBlank() && stripped == lastErrorStripped
-                        lastErrorStripped = stripped
+                        // 12-12 复核修：去重判据从「上一条 ERROR」收窄为「上一条**裸行**失败」，
+                        // 且必须同 reqId。原判据把「已吸进卡里的那笔」也算进比较基准，
+                        // 于是本轮新增的 head<0 认领路径一旦没找回卡，这条失败会被吞掉
+                        //（卡上「失败 ×2」丸、卡内外零原因）。见下方 else 分支注释。
+                        val isDup = !stripped.isNullOrBlank() &&
+                            stripped == lastBareErrorStripped &&
+                            lastBareErrorReqId == e.reqId && e.reqId.isNotEmpty()
                         closeCard()
                         // 有卡=已被组吸收（absorbError 渲染），不再落裸行避免双显；
                         // 无卡=请求头被筛掉的孤儿，照旧裸行兜底
@@ -1581,27 +1592,44 @@ internal class LogGroups(
                             // 现在：按 **reqId 找回那张失败组**，把新失败吸收进去（absorbError 换成
                             // 最新这条，正文随最新失败原因更新），不再落裸行。只认
                             // failedHeads 记过的失败组 + 同 reqId + 60 秒内，防跨句错挂。
-                            // 12-12：从后往前**搜**而不是只看末项（同 reopenSameSegmentCard 的做法）。
-                            // 并发/清空日志时，失败卡与这笔失败之间可能夹进别的裸行，
-                            // 只看末项会找不到自家卡、把失败甩到卡外（正是用户报的「没合并」）。
-                            val gIdx = raw.indices.lastOrNull { raw[it] is Item.Group }.let { k ->
-                                if (k == null) -1 else {
-                                    val g = raw[k] as Item.Group
-                                    // 12-12：head<0 认领路径新增后，这里必须同时验**发音人**——
-                                    // 用户令「同一文本 + 同一发音人」才合并。兜底请求沿用同一
-                                    // reqId，若不验 configId，兜底那笔的失败会被吸进原音色卡里，
-                                    // 卡头发音人与卡内失败原因就对不上了（12-08 已定卡=段×音色）。
-                                    // configId=0 的旧日志无法判身份 ⇒ 放行，沿用旧合并规则。
-                                    val sameConfig = list[g.head].configId == 0L ||
-                                        e.configId == 0L ||
-                                        list[g.head].configId == e.configId
-                                    val ok = failedHeads.contains(g.head) &&
-                                        list[g.head].reqId.isNotEmpty() &&
-                                        list[g.head].reqId == e.reqId &&
-                                        sameConfig &&
-                                        withinSeconds(list[g.head].time, e.time, 60)
-                                    if (ok) k else -1
+                            // ===== 12-12 复核修（三处，均有行号依据）=====
+                            // ① 上一版注释写「从后往前搜」，但实现是 `indices.lastOrNull`，
+                            //    与它替换掉的 `indexOfLast` **完全等价**——行为没变、注释是假的。
+                            //    现在真的逐张从后往前找：兜底卡（configId 换了）会被发音人闸挡下，
+                            //    而原音色的失败卡可能就排在它前面，只看最后一张必然找不到、
+                            //    把该并的失败甩到卡外（复核员点名的「兜底卡之后的迟到失败」）。
+                            // ② 上一版只验发音人、**不验正文**，违反用户 12-08 起的令
+                            //    「同一文本 + 同一发音人的卡才合并」。同 reqId 可被规则拆成
+                            //    旁白/对话 2~3 笔（见上方 1384 行注释），只认同 reqId+configId
+                            //    会把两段不同正文的失败并进一张卡，卡头挂着别人的原因。
+                            // ③ 60 秒窗锚点与重试行分支不一致（这里取卡头、那边取最新一行），
+                            //    同一条链两把尺 ⇒ 长重试链的第二次失败必然掉出卡。统一取**最新一行**。
+                            val gIdx = run {
+                                var found = -1
+                                for (k in raw.indices.reversed()) {
+                                    val g = raw[k] as? Item.Group ?: continue
+                                    if (!failedHeads.contains(g.head)) continue
+                                    val h = list[g.head]
+                                    // 同一笔重试链：UTTS 重试沿用同一 reqId
+                                    if (h.reqId.isEmpty() || h.reqId != e.reqId) continue
+                                    // 同一发音人（configId=0 的旧日志无法判身份 ⇒ 放行）
+                                    if (h.configId != 0L && e.configId != 0L &&
+                                        h.configId != e.configId
+                                    ) continue
+                                    // 同一角色 + 同一正文（取请求行的 <b>…</b>；取不到则跳过该判据）
+                                    if (h.roleName != e.roleName) continue
+                                    val hText = boldBodyOf(h)
+                                    val eText = boldBodyOf(e)
+                                    if (hText.isNotEmpty() && eText.isNotEmpty() &&
+                                        hText != eText
+                                    ) continue
+                                    val tailIdx = if (g.absorbError >= 0) g.absorbError
+                                    else g.members.lastOrNull() ?: g.head
+                                    if (!withinSeconds(list[tailIdx].time, e.time, 60)) continue
+                                    found = k
+                                    break
                                 }
+                                found
                             }
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
@@ -1628,8 +1656,26 @@ internal class LogGroups(
                                     dupCount = g.dupCount, isPreload = g.isPreload,
                                     standby = g.standby,
                                 )
-                            } else if (!isDup) {
-                                raw.add(Item.Bare(i))
+                            } else {
+                                // 12-12 复核修：这里原来写作 `else if (!isDup)`，而本条路径
+                                // （head<0 认领）一旦没找回卡——并发夹卡 / 超窗 / 发音人或正文
+                                // 对不上——这条失败就**既不进卡、又被同文去重吞掉**：
+                                // 卡上挂着「失败 ×2」丸，卡内外却一条原因都看不到，
+                                // 比重复显示严重得多（复核员点名「失败行静默消失」）。
+                                //
+                                // 但去重本身不能整删——它防的是「重试风暴把同一句错误刷两遍」。
+                                // 现在把判据收紧到它原本要防的那一种：
+                                //   · 上一条**已经落成裸行**（不是被吸进卡），且
+                                //   · 同一 reqId（同一笔重试链），且
+                                //   · 去 HTML 后全文相同
+                                // 三者同时成立才丢。任何一条不成立都照常显示——
+                                // 「并进卡里的那笔」永远不会进入本分支（hadHead 分支已处理），
+                                // 所以不会再出现「卡里本该有行、却被吞掉」。
+                                if (!isDup) {
+                                    raw.add(Item.Bare(i))
+                                    lastBareErrorStripped = stripped
+                                    lastBareErrorReqId = e.reqId
+                                }
                             }
                         }
                     }
