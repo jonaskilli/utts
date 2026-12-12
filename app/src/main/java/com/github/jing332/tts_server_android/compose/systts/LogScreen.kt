@@ -4137,7 +4137,8 @@ internal fun LogScreen(
                     // 尾部 Spacer 曾用 navigationBarsPadding（手势条避让）——与本页上游
                     // MainPager bottomPad（含手势条）+ TtsLogScreen calculateBottomPadding
                     // 两层避让叠加，列表末尾与底栏之间多出一条空白（10-10 装机截图实锤）。
-                    // 改固定 8dp 只做行尾呼吸，手势条高度由上游两层负责。
+                    // 改固定为 TAIL_BREATH_DP（现 0dp）只做行尾呼吸，手势条高度由上游两层负责。
+                    // ⚠️ 原文写「8dp」是 11-17 之前的数值，TAIL_BREATH_DP 早已是 0；此处按实际常量改口径。
                     //
                     // 11-15 用户令「朗读行要落在中部」：朗读行通常挨着列表末端，
                     // 下方没内容它就滚不上去——尾部留白给足「把朗读行顶到锚线」的余量。

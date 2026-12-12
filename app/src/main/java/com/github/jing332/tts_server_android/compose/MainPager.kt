@@ -170,7 +170,9 @@ fun AnimatedContentScope.MainPager(sharedVM: SharedViewModel) {
                                 )
                             }
                         }
-                        // 浅分隔线：overlay 叠在底栏顶缘，不参与布局，滚动隐藏量法不受影响。
+                        // 浅分隔线：overlay 叠在底栏顶缘，不参与布局（`fillMaxWidth` 不进 Row 的
+                        // weight 分配，否则三个标签会被挤成 0 宽——10-13 装机实锤过）。
+                        // （原注「滚动隐藏量法不受影响」属已退役机制的措辞，12-12 晚随固定化删除。）
                         // 修正（10-13 晚）：线原本写在 NavigationBar content 里——NavigationBar 是一行 Row，
                         // 标签项靠 weight 分宽，这条 fillMaxWidth() 的线不参与分配先吃满整行，
                         // 三个标签被挤成 0 宽全消失（装机实锤）。挪到外层 Box 平级叠顶缘才是真 overlay。
