@@ -587,6 +587,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     fromTag = fromTag,
                     toTag = toTag,
                     reason = "retry",
+                    // 12-14：备用与兜底的区别在发音人而非标签——备用 tag 相同、只有
+                    // source.voice 变了；兜底 tag 也变了。带上两个 voice 才能让日志说清。
+                    fromVoice = config.source.voice,
+                    toVoice = standby.source.voice,
                     isFallback = config.standbyIsFallback,
                 ), request)
                 // 带上「从哪个标签转来」：切换后的请求已被上面一条日志说明了来路，

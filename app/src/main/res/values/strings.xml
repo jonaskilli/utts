@@ -655,10 +655,10 @@
     <string name="audio_decoding_error">解码错误：%1$s</string>
     <string name="audio_source_error">源错误：%1$s</string>
     <string name="stream_handle_error">流错误：%1$s</string>
-    <string name="use_standby_tts">使用备用发音人：%1$s（你为它指定的替补）</string>
-    <string name="use_standby_tts_with_tag">使用备用发音人：%1$s → %2$s（你为它指定的替补）</string>
-    <string name="use_fallback_tts_with_tag">使用兜底发音人：%1$s → %2$s（按性别自动借用）</string>
-    <string name="use_fallback_tts">使用兜底发音人：%1$s（按性别自动借用，你未为它指定替补）</string>
+    <string name="use_standby_tts">使用备用发音人：%1$s</string>
+    <string name="use_standby_tts_with_tag">使用备用发音人：%1$s → %2$s</string>
+    <string name="use_fallback_tts_with_tag">使用兜底发音人：%1$s → %2$s</string>
+    <string name="use_fallback_tts">使用兜底发音人：%1$s</string>
     <string name="systts_log_fallback_no_key">⚠ 降级兜底：未选当前密钥，规则分析无法进行</string>
     <string name="systts_log_fallback_key_bad">⚠ 降级兜底：密钥疑似失效（%1$s）</string>
     <string name="functional_fallback_failed">功能标签(%1$s)兜底发音人重试失败，已跳过</string>

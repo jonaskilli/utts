@@ -1835,8 +1835,13 @@ internal class LogGroups(
                         // 12-09 复核修：还有第三种文案——fromTag/toTag 全空时服务层落
                         // 「使用备用TTS：…」（strings.xml use_standby_tts），原来没列进来
                         // ⇒ 被下面 openCard 单独成一张卡，正是本轮要修的那个 bug。
+                        // 12-14（用户令「备用是同一个标签的另一条配置，兜底是换标签」）：
+                        // 服务层文案随之改了措辞——备用从「使用备用发音人」改为
+                        // 「使用备用配置」，且原来那句「使用备用TTS」也统一成它。
+                        // ⚠️ 三个旧前缀**保留**：历史日志文件里还有它们，回看旧日志时不能漏。
                         it.startsWith("使用兜底发音人") || it.startsWith("使用备用发音人") ||
-                            it.startsWith("使用备用TTS") || it.contains("空音频占位")
+                            it.startsWith("使用备用TTS") || it.startsWith("使用备用配置") ||
+                            it.contains("空音频占位")
                     } && attachProcessRow(i) -> Unit
                     (e.configId != 0L) -> {
                         openCard(i)
