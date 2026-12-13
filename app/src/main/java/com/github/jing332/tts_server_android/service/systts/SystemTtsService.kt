@@ -1713,10 +1713,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 一并叫「备用发音人」会让人以为日常发音人成了替补（09-17 用户实报）。
                         // 12-14（用户：「备用是标签一样，但发音人不一样」）：
                         // 只报 tag 时备用会显示「女青年01 → 女青年01」，读不出换了什么——
-                        // 因为备用是同 tag 换 source.voice，兜底才是换 tag。
-                        // 故把「标签(发音人)」拼起来显示，两边都能看出真实变化。
-                        val from = if (e.fromVoice.isNotEmpty()) "${e.fromTag}(${e.fromVoice})" else e.fromTag
-                        val to = if (e.toVoice.isNotEmpty()) "${e.toTag}(${e.toVoice})" else e.toTag
+                        // 因为备用是同 tag 换发音人，兜底才是换 tag。
+                        // 故在标签后补上发音人名（displayName，如「晓晓」），两边都能看出真实变化。
+                        val from = if (e.fromSpeaker.isNotEmpty()) "${e.fromTag}(${e.fromSpeaker})" else e.fromTag
+                        val to = if (e.toSpeaker.isNotEmpty()) "${e.toTag}(${e.toSpeaker})" else e.toTag
                         logI(
                             getString(
                                 if (e.isFallback) R.string.use_fallback_tts_with_tag
@@ -1730,8 +1730,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // **兜底也被叫成「备用」**，正是用户 12-10 实报「切备用显示的其实是兜底」。
                         // 根因是当时没有不带 tag 的兜底文案可用（use_fallback_tts 缺失），
                         // 现在补上并按 e.isFallback 二选一，与上面带 tag 的分支同口径。
-                        // 无 tag 时同样要能看出换了什么：优先报发音人，取不到再退回正文。
-                        val who = e.toVoice.ifEmpty { e.request.text() }
+                        // 无 tag 时同样要能看出换了什么：优先报发音人名，取不到再退回正文。
+                        val who = e.toSpeaker.ifEmpty { e.request.text() }
                         logI(
                             getString(
                                 if (e.isFallback) R.string.use_fallback_tts

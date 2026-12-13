@@ -584,13 +584,22 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 12-11 起全部事件直发（闸门停用，见 event() 注释），该颠倒不复存在。
                 event(NormalEvent.StandbyTts(
                     request.copy(config = standby),
-                    fromTag = fromTag,
-                    toTag = toTag,
+                    // 12-14（用户：「duihuaB 这个不对，不是标签」）：
+                    // fromTag/toTag 原先取 `.tag` —— 那是内部标识（duihuaA/duihuaB/括号4），
+                    // 用户看日志认不出是什么。改用 `.tagName`（如「兜底女声」）。
+                    // 内部标识仍留在上面那条 logger.info 里，排障需要时能查到。
+                    fromTag = config.speechInfo.tagName.ifBlank { config.speechInfo.tag },
+                    toTag = standby.speechInfo.tagName.ifBlank { standby.speechInfo.tag },
                     reason = "retry",
                     // 12-14：备用与兜底的区别在发音人而非标签——备用 tag 相同、只有
-                    // source.voice 变了；兜底 tag 也变了。带上两个 voice 才能让日志说清。
-                    fromVoice = config.source.voice,
-                    toVoice = standby.source.voice,
+                    // 发音人变了；兜底 tag 也变了。带上两个发音人才能让日志说清。
+                    // 用 displayName（「晓晓」）而非 source.voice（`zh-CN-XiaoxiaoNeural`），
+                    // 后者是引擎内部标识，用户看日志认不出。
+                    // displayName 可能为空（老配置 / 未经 TextProcessor 填充）——
+                    // 空了就退回 source.voice，至少能看出换过；两者都空则留空，
+                    // 服务层会跳过括号不显示，不会出现「女青年01()」这种残句。
+                    fromSpeaker = config.speechInfo.displayName.ifBlank { config.source.voice },
+                    toSpeaker = standby.speechInfo.displayName.ifBlank { standby.source.voice },
                     isFallback = config.standbyIsFallback,
                 ), request)
                 // 带上「从哪个标签转来」：切换后的请求已被上面一条日志说明了来路，
