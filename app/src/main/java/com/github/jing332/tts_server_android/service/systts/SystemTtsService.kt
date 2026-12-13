@@ -1719,7 +1719,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             )
                         )
                     } else {
-                        logI(getString(R.string.use_standby_tts, e.request.text()))
+                        // 12-14（用户令「兜底就是兜底，备用就是备用，这俩不一样」）：
+                        // 原先这条 else 恒用 use_standby_tts ⇒ fromTag/toTag 都为空时
+                        // **兜底也被叫成「备用」**，正是用户 12-10 实报「切备用显示的其实是兜底」。
+                        // 根因是当时没有不带 tag 的兜底文案可用（use_fallback_tts 缺失），
+                        // 现在补上并按 e.isFallback 二选一，与上面带 tag 的分支同口径。
+                        logI(
+                            getString(
+                                if (e.isFallback) R.string.use_fallback_tts
+                                else R.string.use_standby_tts,
+                                e.request.text()
+                            )
+                        )
                     }
                 }
             }
