@@ -738,36 +738,6 @@ object CharacterRecordsFile {
     private fun bookListFile(tagRuleId: String) = File(dir(tagRuleId), "liebiao.json")
     private fun currentBookFile(tagRuleId: String) = File(dir(tagRuleId), "cunfang.txt")
 
-    /**
-     * 读主表归属侧车 `shuming._master.json`（`{"book":"..."}`）：主表**内容**属于哪本书。
-     *
-     * 由朗读规则在每次写主表那一刻盖章（规则侧 `_writeMasterOwner`）。与 `cunfang.txt`
-     * （「现在打开哪本」）是两个不同的事实——真机出现过两者不一致：cunfang=《强占男配》、
-     * 主表内容=《强占男配》、侧车=《新婚备孕》，正是靠这个文件才查出覆盖方向。
-     * 缺失/损坏/格式不对一律返回空串（调用方按「未知归属」处理，不据此批准覆盖）。
-     */
-    private fun readMasterOwner(tagRuleId: String): String = try {
-        val f = File(dir(tagRuleId), "shuming._master.json")
-        if (!f.exists()) "" else {
-            val o = JSONObject(f.readText())
-            o.optString("book").trim()
-        }
-    } catch (e: Exception) {
-        ""
-    }
-
-    /**
-     * 盖主表归属侧车。**凡是有意改主表内容的地方都要调**（切书/改名/删书切默认/导入），
-     * 否则侧车会停留在旧值，规则侧搬表判断与角色页诊断都会被误导。
-     * 失败不影响主流程（侧车只是诊断与判据辅助）。
-     */
-    private fun writeMasterOwner(tagRuleId: String, book: String) {
-        runCatching {
-            File(dir(tagRuleId), "shuming._master.json")
-                .writeText(JSONObject().put("book", book).toString())
-        }.onFailure { Log.w(TAG, "writeMasterOwner failed: ${it.message}") }
-    }
-
     /** 角色名指纹：排序后的名字（经 norm）用 \u0001 拼接。判断两份表是否同一批人，与顺序/其它字段无关。 */
     private fun recordNamesKey(json: String): String? = try {
         val arr = JSONArray(json)
@@ -785,10 +755,9 @@ object CharacterRecordsFile {
     /**
      * 按磁盘内容实证「主表 characterRecords.json 现在装的是哪本书」。
      *
-     * 为什么要它：侧车 `shuming._master.json` 只有**规则自己**写；App 的 switchBook 旧版
-     * 切书时只改 cunfang.txt 与主表内容、**不写侧车**（本版才补）。于是真机出现过三方错位：
-     * cunfang=《强占男配》、主表内容=《强占男配》13 条、侧车=《新婚备孕》。仅凭侧车判归属，
-     * 会把主表内容张冠李戴，进而「按当前书存档恢复」时用错的表。
+     * 为什么要它：App 的 switchBook 旧版切书时只改 cunfang.txt 与主表内容，
+     * 于是真机出现过错位：cunfang=《强占男配》而主表内容其实属于另一本书。
+     * 仅凭 cunfang 判归属会把主表内容张冠李戴，进而「按当前书存档恢复」时用错的表。
      *
      * 判据：主表内容若与某本书的按书存档**逐名完全一致**，那它一定属于那本（比侧车硬）。
      * 依次核对 侧车 → cunfang → 传入候选。返回 Pair(书, 是否内容实证命中)：
@@ -796,15 +765,16 @@ object CharacterRecordsFile {
      */
     private fun resolveMasterBook(tagRuleId: String, reqBook: String): Pair<String, Boolean> {
         val d = dir(tagRuleId)
-        val owner = runCatching { readMasterOwner(tagRuleId) }.getOrDefault("")
+        // 13-14（用户令「跟 Z3.5 一样，别多加文件」）：归属不靠任何附加文件，只靠内容实证。
+        // 归属只靠两个事实：cunfang（打开哪本）+ 主表内容与各书存档逐名比对（更硬）。
         val current = readCurrentBook(tagRuleId)
-        val cand = owner.ifEmpty { current }
+        val cand = current
         val master = runCatching { File(d, "characterRecords.json").readText().trim() }.getOrDefault("")
         if (master.isEmpty() || master == "[]") return cand to false
         val masterKey = recordNamesKey(master) ?: return cand to false
         if (masterKey.isEmpty()) return cand to false
         val seen = HashSet<String>()
-        for (b in listOf(owner, current, reqBook) + readBookList(tagRuleId)) {
+        for (b in listOf(current, reqBook) + readBookList(tagRuleId)) {
             val bb = b.trim()
             if (bb.isEmpty() || !seen.add(norm(bb))) continue
             val arc = runCatching { File(d, "shuming.$bb.json").readText().trim() }.getOrDefault("")
@@ -858,7 +828,7 @@ object CharacterRecordsFile {
      * 原实现是**无条件覆盖**：只要主表非空，就整份写进 `shuming.<cunfang>.json`。
      * 这在「主表内容不属于 cunfang 那本书」时就是数据破坏——
      * 真机 12-13 02:15 的状态正是如此：cunfang 指《强占男配》，主表也是《强占男配》13 条，
-     * 但 `shuming._master.json` 记的主表归属却是《新婚备孕》。此时一旦切回《新婚备孕》
+     * 但主表内容其实属于另一本书（13-14 起不再有侧车文件，归属靠内容逐名比对实证）。此时一旦切回该书
      * 再进角色页，就会用这 13 条覆盖掉《新婚备孕》原有的存档 → 用户看到「列表被清空」，
      * 缺的卡在后续朗读中被当成新角色重新建档、重新分配音色。
      *
@@ -898,7 +868,6 @@ object CharacterRecordsFile {
                     val curArc = runCatching { target.readText().trim() }.getOrDefault("")
                     if (curArc.isNotEmpty() && curArc != "[]") {
                         cd.writeText(curArc)
-                        writeMasterOwner(tagRuleId, current)
                         fileLogger.warn {
                             "主表内容实证属于《$masterBook》，与当前书《$current》不符 → " +
                                 "已按当前书存档恢复主表（${runCatching { JSONArray(curArc).length() }.getOrDefault(-1)} 条）"
@@ -975,7 +944,6 @@ object CharacterRecordsFile {
             // 这里不写的话，App 切完书后会出现「cunfang=新书、侧车=旧书」的错位，
             // 规则下一笔就会误判成「还没切」→ 把新书内容备份进旧书存档（覆盖好书）。
             // 规则侧另有「cunfang 已等于本笔书名就不再搬表」的兜底，两处配合才彻底。
-            writeMasterOwner(tagRuleId, newBook)
             // 补录用**追加**（照插件 updateBookList 的 push；旧版头插，与插件顺序不一致）
             val books = readBookList(tagRuleId).toMutableList()
             if (books.none { norm(it) == norm(newBook) }) books.add(newBook)
@@ -1065,7 +1033,6 @@ object CharacterRecordsFile {
             val data = bookData ?: "[]"
             File(d, "characterRecords.json").writeText(data)
             File(d, "characterRecords_backup.json").writeText(data)
-            writeMasterOwner(tagRuleId, n)   // 13-01：主表内容随书籍改名而归新名
             Log.i(TAG, "renameCurrentBook: $current -> $n")
             true
         } catch (e: Exception) {
@@ -1095,7 +1062,6 @@ object CharacterRecordsFile {
                 val defData = runCatching { File(d, "shuming.默认.json").readText() }.getOrNull()
                 val payload = if (defData.isNullOrBlank()) "[]" else defData
                 File(d, "characterRecords.json").writeText(payload)
-                writeMasterOwner(tagRuleId, "默认")   // 13-01：主表换成默认书内容，侧车同步
                 writeGengxinEnvelope(d, payload)
                 // 11-20：邮筒写方留痕——删书切默认也动邮筒（信封章=删书后 cunfang 已写「默认」前的读值？此处 currentBookFile 在上面一行已写「默认」，章即「默认」）
                 fileLogger.info { "deleteBooks(currentDeleted, -> 默认, n=${if (payload == "[]") 0 else JSONArray(payload).length()}) -> characterRecords+gengxin(信封,章=默认) 二写" }
@@ -1435,8 +1401,6 @@ object CharacterRecordsFile {
             currentBookFile(tagRuleId).writeText(n)
             File(d, "characterRecords.json").writeText(json)
             File(d, "shuming.$n.json").writeText(json)
-            writeMasterOwner(tagRuleId, n)   // 13-01：导入把主表换成这本书
-
             writeGengxinEnvelope(d, json)   // 章=cunfang 已切到新书 n，信封章=导入的这本书，正确
             Log.i(TAG, "importBook: $n (${JSONArray(json).length()} records)")
             true
