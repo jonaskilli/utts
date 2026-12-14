@@ -108,7 +108,7 @@ import com.github.jing332.database.entities.systts.SpeechRuleIds
 /**
  * 角色管理·1:1 复刻（拍板「照 v10 插件原样搬，之后他再改」）：
  * 对照 角色管理v10_主题密钥增强.js 逐函数复刻——
- * **平铺列表**（非分组）：每行=左名字列（主名+别名每行一个、性别色圆点、收藏【】、主角👑）
+ * **平铺列表**（非分组）：每行=左名字列（主名+别名每行一个、性别色圆点、主角👑）
  * + 右侧两行（11-08 重构）：
  *   第一行=标签框（只放分类 tag，点=换声弹窗 / 长按=随机换声）+ ▶试听（三态）+ ⋮菜单
  *   （❤️🚶😈 标记 toggle + 删除配置项，11-10 起直接复用 VoiceOverflowMenu 共用组件）；
@@ -1260,7 +1260,7 @@ private fun voiceTagText(tag: String, nameMap: Map<String, String>): String? =
 
 /**
  * 角色行（11-08 重构定稿）：
- * 左名字列竖排（主名第一行，别名从第二行起各占一行，每行=性别圆点+名称+收藏【】+主角👑）；
+ * 左名字列竖排（主名第一行，别名从第二行起各占一行，每行=性别圆点+名称+主角👑）；
  * 右侧两行：
  *   第一行=发音人标签框（只放**分类 tag**如「女青年01」，点=换声、长按=随机换声）
  *     + ▶ 试听（▶/…/■ 三态，TaggedTtsPreviewPlayer 全局单实例）
@@ -1317,7 +1317,6 @@ private fun RoleRow(
     onToggleMark: (String) -> Unit,
     onDeleteConfig: () -> Unit,
 ) {
-    val isFav = rec.obj.optInt("usageCount", 0) == 50
     val isProtagonist = rec.isMain
     // 名字列竖排的全部名称（照 v9：第一行主名，别名从第二行起各占一行）
     val nameList = (listOf(rec.name) + CharacterRecordsFile.splitAliases(rec.aliases))
@@ -1423,7 +1422,7 @@ private fun RoleRow(
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = buildString {
-                                if (isFav) append("【$name】") else append(name)
+                                append(name)
                                 if (idx == 0 && isProtagonist) append(" 👑")
                             },
                             // 11-11 用户令：行高 **24sp**（原话「上个问题改为24sp」）。
