@@ -3190,7 +3190,11 @@ private fun PinnedLogHeader(
                 }
             }
 
-                Spacer(Modifier.height(7.dp))
+                // ===== 12-14（用户实报「吸顶区下方空白太宽」）：撤掉这枚 7dp Spacer =====
+                // 进度行自己的 padding 已是 `bottom = 7.dp`（行内呼吸），这枚 Spacer 是
+                // 11-14 给「进度行隐藏」的 else 分支准备的补位；11-22 改进度条时 else 分支
+                // 被删，它却留在了 if 里 ⇒ 与 bottom=7dp 叠加成 14dp，缓冲段离分隔线
+                // 比设计宽一倍。现在只保留 padding 那一份，间距回到 11-16 定稿的 7dp。
                 // 11-16 那条「控件带 / 日志流」分隔线搬到这里：跟着本行一起画，
                 // 与进度行**同生同灭**——判据只剩 hasProgressRow 一份，不会再出现
                 // 「线在、行不在」的错位（原先它挂在 topBar 里，要各自判一次存在性）。

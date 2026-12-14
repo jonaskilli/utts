@@ -20,6 +20,16 @@ data class SystemParams(
     // 不必改 synthesize/executeSynthesis/produceSegments 四层签名。
     val bookName: String = "",
     val chapterTitle: String = "",
+    // 12-14：本笔是否**跨章备货**（预下载，用户还没听到）。
+    //
+    // 来源=U阅 Bundle 的 `is_preload`（只有跨章备货链传 true）。用途只有一处：
+    // 朗读规则 handleText 第 3 参 `_isPreloadRequest`——规则据此**不打**【书章就绪】
+    //（v1.7.21 起就有这条口径；12-04 拆预热子系统时链路被切断，规则永远收到 false，
+    //  于是备货笔照样宣告下一章，用户看到「还在第12章、日志已报第13章」）。
+    // **不改变音频内容**，也刻意不写进日志 MDC（那是另一件事，见 SystemTtsService
+    // PARAM_IS_PRELOAD 注释）。
+    // 默认 false：播放笔/旧版 U阅/第三方调用方一律走原行为，逐字节不变。
+    val isPreload: Boolean = false,
 )
 
 /**

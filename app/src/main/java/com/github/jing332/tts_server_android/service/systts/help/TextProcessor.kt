@@ -158,6 +158,11 @@ class TextProcessor : ITextProcessor {
         // 12-11（根治串书第 1 步）：本笔书名，透传给朗读规则
         //（规则据此决定角色表槽位与落盘文件，不再读共享 data.json 判「当前书」）。
         bookName: String,
+        // 12-14：本笔是否跨章备货（U阅 Bundle 的 is_preload）。透传给规则引擎
+        // handleText 第 3 参——规则据此**不打**【书章就绪】（v1.7.21 起的口径）。
+        // 12-04 拆预热子系统时这条链路被切断，规则永远收到 false，于是跨章备货
+        // 照样宣告「第13章/第14章」，用户看到「还在第12章、日志已到第13章」。
+        isPreload: Boolean,
     ): Result<List<TextSegment>, TextProcessorError> {
         val resultList = mutableListOf<TextSegment>()
         val replacedText = replace(text, ReplaceExecution.BEFORE)
@@ -205,8 +210,11 @@ class TextProcessor : ITextProcessor {
             if (presetConfig != null) {
                 splitAndAdd(replacedText, presetConfig)
             } else if (isMultiVoice) {
-                // 加赛（慢钥不硬切）对播放请求一律开启——预热已删，不存在「后台备货」口径
-                val fragments = engine.handleText(replacedText, speechRules, bookName = bookName)
+                // 加赛（慢钥不硬切）：本笔是备货就单发（备货不翻倍请求，v1.7.21 口径），
+                // 播放笔一律加赛。isPreload 同时也让规则不打【书章就绪】。
+                val fragments = engine.handleText(
+                    replacedText, speechRules, isPreload = isPreload, bookName = bookName
+                )
 
                 fragments.forEach { txtWithTag ->
                     if (txtWithTag.text.isNotBlank()) {
