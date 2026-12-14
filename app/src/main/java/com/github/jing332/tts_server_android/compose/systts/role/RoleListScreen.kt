@@ -1260,7 +1260,8 @@ private fun voiceTagText(tag: String, nameMap: Map<String, String>): String? =
 
 /**
  * 角色行（11-08 重构定稿）：
- * 左名字列竖排（主名第一行，别名从第二行起各占一行，每行=性别圆点+名称+主角👑）；
+ * 左名字列竖排（主名第一行，别名从第二行起各占一行，每行=性别圆点+名称；
+ * 👑 只在**主名行**且该角色是主角时追加，见下方 `idx == 0 && isProtagonist`）；
  * 右侧两行：
  *   第一行=发音人标签框（只放**分类 tag**如「女青年01」，点=换声、长按=随机换声）
  *     + ▶ 试听（▶/…/■ 三态，TaggedTtsPreviewPlayer 全局单实例）

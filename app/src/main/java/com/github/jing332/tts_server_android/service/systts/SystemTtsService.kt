@@ -192,26 +192,6 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         const val PARAM_CACHE_FILE_NAME = "cache_file_name"
 
         /**
-         * 12-14：本笔是否**跨章备货**（预下载，用户还没听到）。U阅 的跨章备货链随
-         * Bundle 传 `true`；播放笔不传（默认 false），第三方/旧版 U阅 也不传。
-         *
-         * ## 为什么必须传（用户 12-14 实报）
-         * 还在第12章念着，日志里已经打出 `【书章就绪】… · 第13章`、`第14章`。
-         * 根因：备货请求与播放请求在 UTTS 侧长得一模一样——规则 JS 的
-         * `_isPreloadRequest`（v1.7.21 起用于「预热不报书章」）只能拿到宿主传的
-         * 第三个形参，而 12-04 拆预热子系统时把这条链路一起拆掉了（`process` 不再收
-         * isPreload，规则永远收到 false）⇒ 备货笔照样宣告下一章。
-         *
-         * 现在把标记接回来，**只用于一件事**：规则 JS 的第 3 参（`_isPreloadRequest`）
-         * → 备货笔不报【书章就绪】。
-         * ⚠️ 刻意**不**写进日志 MDC 的 isPreload 列：那列会让备货卡画「预」丸、
-         * 改变吸顶跟随/切遍口径（见 LogScreen 里一堆 isPreload 判据），属于另一件事，
-         * 用户没要求、也没验过，不夹带。
-         * 播放路径不传 = 逐字节沿用旧行为。
-         */
-        const val PARAM_IS_PRELOAD = "is_preload"
-
-        /**
          * 12-09（点卡起读）：分笔旁挂表目录。
          * 与日志同根（`Download/chajian/uyue-utts/`），两端都可见、都可写。
          * 文件名 = `<缓存文件名>.json`（缓存文件名由 U阅 Bundle 带来）。
@@ -762,11 +742,6 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         val reqBookName = currentBookName
         val reqChapterTitle = currentChapterTitle
         val reqBatchSegments = currentBatchSegments
-        // 12-14：备货标记同样**当场捕获**（同一个理由：服务级成员会被下一笔改写）。
-        // 只在这一笔自己的合成协程里用，跨章备货链传 true、播放笔恒 false。
-        // ⚠️ 只留局部值，不落成员变量：本笔请求的标记随 SystemParams 一路带进合成器，
-        // 收尾不再读成员（与 segmapKey 同一条理由——服务级成员会被下一笔请求改写）。
-        val reqIsPreload = request.params.getBoolean(PARAM_IS_PRELOAD, false)
 
         runBlocking {
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
@@ -821,9 +796,6 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             // 有值时覆盖朗读规则的解析值——规则对「章名段」会沿用上一章。
                             bookName = reqBookName,
                             chapterTitle = reqChapterTitle,
-                            // 12-14：备货标记随 SystemParams 走（见 SystemParams.isPreload）。
-                            // 规则据此不打【书章就绪】（备货不该宣告「已读到下一章」）。
-                            isPreload = reqIsPreload,
                         ),
                             forceConfigId = cfgId,
                             // 11-14：段落位置接力（onSynthesizeText 从 Bundle 读的成员变量）。
