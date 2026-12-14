@@ -23,10 +23,5 @@ interface ITextProcessor {
         // 瞬态改掉，两本书交替朗读时必然把 A 的角色写进 B 的表。
         // 默认 ""＝调用方没带（第三方/旧路径），规则侧回退旧逻辑，行为不变。
         bookName: String = "",
-        // 12-14：本笔是否**跨章备货**（U阅 Bundle 的 is_preload）。透传给朗读规则
-        // handleText 第 3 参（`_isPreloadRequest`）——规则据此不打【书章就绪】，
-        // 否则备货会把「还没听到的下一章」提前宣告出来（用户 12-14 实报）。
-        // 默认 false＝播放笔/旧调用方，规则行为与改动前逐字节一致。
-        isPreload: Boolean = false,
     ): Result<List<TextSegment>, com.github.jing332.tts.error.TextProcessorError>
 }

@@ -295,8 +295,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     .process(
                         segment.text, presetConfig, segmentIndex, paraTotal,
                         bookName = params.bookName,
-                        // 12-14：备货标记透传给规则（不打【书章就绪】）
-                        isPreload = params.isPreload,
                     )
                     .onSuccess { list ->
                         // 11-17 用户令：不再过滤纯符号段——正文里是什么就发什么，
@@ -322,8 +320,6 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             .process(
                 params.text, presetConfig, paraIndex, paraTotal,
                 bookName = params.bookName,
-                // 12-14：备货标记透传给规则（不打【书章就绪】）
-                isPreload = params.isPreload,
             )
             // 11-17 用户令：同批量路径，只滤纯空白，纯符号段原样保留（正文=TTS 文本）。
             .onSuccess { list -> return Ok(list.filterNot { it.text.isBlank() }) }

@@ -27,10 +27,6 @@ internal class TextProcessor(val context: SynthesizerContext) : ITextProcessor {
         paraIndex: Int,
         paraTotal: Int,
         bookName: String,
-        // 12-14：跨章备货标记（见 ITextProcessor.process 注释）。lib 侧默认实现不分级，
-        // 本参数不参与切句，仅为接口对齐——真正的消费点在 app 侧 TextProcessor
-        // （它把 isPreload 传给规则引擎 handleText 第 3 参）。
-        isPreload: Boolean,
     ): Result<List<TextSegment>, TextProcessorError> {
         val parts = StringUtils.splitSentences(text)
         // 12-10：本段切成了几笔、每笔是第几笔，**只在这里知道**，故在此打上 paraSeq。
