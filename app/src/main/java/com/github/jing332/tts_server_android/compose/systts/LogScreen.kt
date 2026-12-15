@@ -3951,24 +3951,24 @@ internal fun LogScreen(
                                         modifier = Modifier.padding(start = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                    // 12-15 用户定稿（预览里 C3 的回退等宽字形效果）：
-                                    // 段号 12sp **系统字体**（FontFamily.Default，中文系统默认 sans）
-                                    // + 分子 500 Medium/onSurface 深色，分母
-                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰。
-                                    // 背景：预览未内嵌 IBM Plex Mono、浏览器回退成系统等宽，用户看中那个
-                                    // 效果；真机 SegNumberFont 是 36dp 等宽、占位偏大，换系统字体约 32dp。
-                                    // C1 用 600 被用户嫌分子太重，定稿改 500。
-                                    // 只动字体与颜色 span；字号(LOG_AUX_SIZE)、位置、喇叭都不动。
+                                    // 12-15 定稿（用户要「预览里 C3 的效果」）：
+                                    // 预览未内嵌 IBM Plex Mono，浏览器回退到 **系统等宽字体**
+                                    // （Android 上是 FontFamily.Monospace → DroidSansMono，12sp 下 0.6em，
+                                    //  17/97 宽约 36dp，与旧 Plex 子集同宽），用户看中的正是这套字形。
+                                    // 现在改 App 也用 FontFamily.Monospace，复现预览的等宽观感；
+                                    // 只用颜色区分层次：分子 onSurface 深色，分母
+                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰（预览里 500 字重因等宽字体
+                                    // 只有 400 实际未加粗，故这里不请求 Medium，避免合成伪粗）。
+                                    // 字号(LOG_AUX_SIZE)、位置、喇叭都不动。
                                     // 无分母（旧日志没带 paraTotal）时只有分子用深色。
                                     // 分子/分母以最后一个 '/' 分段；有笔序「17（1）/97」时分子整体含括号。
-                                    val segFontFamily = FontFamily.Default
+                                    val segFontFamily = FontFamily.Monospace
                                     val segSlash = segText.lastIndexOf('/')
                                     val segStyled = buildAnnotatedString {
                                         if (segSlash > 0) {
                                             withStyle(
                                                 SpanStyle(
                                                     fontFamily = segFontFamily,
-                                                    fontWeight = FontWeight.Medium,
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
                                             ) { append(segText.substring(0, segSlash)) }
@@ -3982,7 +3982,6 @@ internal fun LogScreen(
                                             withStyle(
                                                 SpanStyle(
                                                     fontFamily = segFontFamily,
-                                                    fontWeight = FontWeight.Medium,
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
                                             ) { append(segText) }
@@ -4052,9 +4051,9 @@ internal fun LogScreen(
                                         text = segStyled,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontSize = LOG_AUX_SIZE,
-                                        // 12-15 定稿：段号改系统字体（见上方注释）；Text 级 fontFamily
+                                        // 12-15 定稿：段号改系统等宽字体（见上方注释）；Text 级 fontFamily
                                         // 只作兜底，逐段样式已由 SpanStyle 指定。
-                                        fontFamily = FontFamily.Default,
+                                        fontFamily = FontFamily.Monospace,
                                         // 12-15 方案 C3：颜色逐段由 SpanStyle 指定（分子深、分母淡），
                                         // Text 级 color 退为兜底，不再整段同色。
                                         color = MaterialTheme.colorScheme.onSurface,
