@@ -2608,47 +2608,51 @@ internal fun LogScreen(
             // 笔号 ⇒ 直接 `entryIdxList2[subIndex]` 会点亮**旧轮**那张（正文一样，但跟随滚动
             // 会跳到旧卡）。penCount = 本段笔数（U阅 从旁挂表取），取 takeLast(penCount)
             // 就是"最后一轮的那几张卡"，无需猜轮次；没给/超范围时退回全列表（老口径）。
-            val lastRound = if (snap.penCount > 0 && snap.penCount <= entryIdxList2.size) {
+            // ===== 12-16（用户实报「点某段播放有声、日志里那一段就是没高亮」，124 章 51~58 实锤）=====
+            //
+            // 现场：124 章 56 段在日志里有**两张同正文的卡**（05:58:47.890 / 05:58:50.651，
+            // 两个不同 reqId、正文逐字相同）；用户点播/朗读到该段时 readProgress 的
+            // segIndex=56、章名正确、playing=true（06:19:16 采样实锤），却看不到标记。
+            //
+            // 根因：U阅 给的 penCount 是「本段几笔」=1，而候选卡有 2 张（同一笔被合成两轮）。
+            // 旧逻辑 `takeLast(penCount)` 只留最后一张、`subIndex=0` 再取它 ⇒ **只点亮第二张**；
+            // 用户眼睛看的是列表里靠前的**第一张**，于是「这一段没有正在朗读」。
+            // 这不是笔序问题，是**重复轮次**：同段同文的两张卡都代表这一段，该一起亮。
+            //
+            // 判据：候选数 > penCount ⇒ 存在重复轮次 ⇒ 退回整段全亮（老口径）。
+            // 候选数 == penCount ⇒ 正常多笔，仍按 subIndex 只点亮正在念的那一笔（12-09 口径不变）。
+            val dupRounds = snap.penCount > 0 && entryIdxList2.size > snap.penCount
+            val lastRound = if (!dupRounds && snap.penCount > 0 && snap.penCount <= entryIdxList2.size) {
                 entryIdxList2.takeLast(snap.penCount)
             } else entryIdxList2
-            val litIdxList = if (snap.subIndex >= 0 && snap.subIndex < lastRound.size) {
-                listOf(lastRound[snap.subIndex])
-            } else entryIdxList2
+            val litIdxList = if (dupRounds || snap.subIndex < 0 || snap.subIndex >= lastRound.size) {
+                entryIdxList2
+            } else listOf(lastRound[snap.subIndex])
             // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
             val anchorIdx = litIdxList.firstOrNull()
+            // ===== 12-16 诊断（用户第三次报障的取证件，定位后整段删）=====
+            // **命中与否都记一条**，同段只打一次。
+            // ⚠️ 必须走 slf4j→logback（落 debug.log）。12-15 那版用的 android.util.Log.w
+            // 只进 logcat、不进五件日志文件，用户在日志里永远看不到，白等一轮。
+            if (playingDiagLastSeg[0] != snap.segIndex) {
+                playingDiagLastSeg[0] = snap.segIndex
+                runCatching {
+                    val anchorPara = anchorIdx?.let { renderList.getOrNull(it)?.paraIndex }
+                    org.slf4j.LoggerFactory.getLogger("PlayingMatch").warn(
+                        "seg={} ch='{}' hit={} anchorPara={} lit={} cand={} pen={} sub={} list={}",
+                        snap.segIndex, snap.chapterTitle.take(12), anchorIdx != null, anchorPara,
+                        litIdxList.size, entryIdxList2.size, snap.penCount, snap.subIndex,
+                        renderList.size,
+                    )
+                }
+            }
             if (anchorIdx != null) {
                 BuiltPlayingMatch(
                     entryIndex = anchorIdx,
                     listItem = builtGroups.listItemFor(anchorIdx),
                     entryIndexes = litIdxList.toSet(),
                 )
-            } else {
-                // 12-15 诊断：正在念的段在列表里没锚到任何卡。
-                // 打出「快照关键字段 + 三类候选计数」，一眼能看出卡在哪一步被判掉：
-                //   sameSeg=0 ⇒ 段号对不上（U阅 上报或日志解析口径问题）；
-                //   sameSeg>0 但 sameCh=0 ⇒ 章名不同源；
-                //   sameSeg>0、sameCh>0、bold>0 却仍为 0 ⇒ 候选为空另有原因（筛选/归组）。
-                if (playingDiagLastSeg[0] != snap.segIndex) {
-                    playingDiagLastSeg[0] = snap.segIndex
-                    val sameSeg = renderList.count { it.paraIndex == snap.segIndex }
-                    val sameCh = renderList.count {
-                        sameChapterTitle(it.chapterTitle, snap.chapterTitle)
-                    }
-                    val both = renderList.count {
-                        it.paraIndex == snap.segIndex &&
-                            sameChapterTitle(it.chapterTitle, snap.chapterTitle) &&
-                            boldBodyOf(it).isNotEmpty()
-                    }
-                    android.util.Log.w(
-                        "PlayingMatch",
-                        "未锚定 seg=${snap.segIndex} ch='${snap.chapterTitle}' " +
-                            "text='${snap.segText.take(8)}' sub=${snap.subIndex} pen=${snap.penCount} " +
-                            "sameSeg=$sameSeg sameCh=$sameCh both=$both list=${renderList.size} " +
-                            "entryIdx=${entryIdxList2.size} lastRound=${lastRound.size}"
-                    )
-                }
-                null
-            }
+            } else null
         }
     }
 
