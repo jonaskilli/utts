@@ -3963,18 +3963,16 @@ internal fun LogScreen(
                                         modifier = Modifier.padding(start = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                    // 12-15 定稿（用户要「预览里 C3 的效果」）：
-                                    // 预览未内嵌 IBM Plex Mono，浏览器回退到 **系统等宽字体**
-                                    // （Android 上是 FontFamily.Monospace → DroidSansMono，12sp 下 0.6em，
-                                    //  17/97 宽约 36dp，与旧 Plex 子集同宽），用户看中的正是这套字形。
-                                    // 现在改 App 也用 FontFamily.Monospace，复现预览的等宽观感；
-                                    // 只用颜色区分层次：分子 onSurface 深色，分母
-                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰（预览里 500 字重因等宽字体
-                                    // 只有 400 实际未加粗，故这里不请求 Medium，避免合成伪粗）。
+                                    // 12-15 用户装机实看后定稿：**系统字体**（FontFamily.Default）。
+                                    // 沿革：11-19 起用 IBM Plex Mono 子集 → 12-15 试过等宽
+                                    // （FontFamily.Monospace / DroidSansMono，复现预览的回退字形），
+                                    // 装机后用户判「这个数字效果不行」，改回系统无衬线，与时间、
+                                    // 状态丸同一套字形。层次只靠颜色：分子 onSurface 深色，分母
+                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰；不请求额外字重（默认常规）。
                                     // 字号(LOG_AUX_SIZE)、位置、喇叭都不动。
                                     // 无分母（旧日志没带 paraTotal）时只有分子用深色。
                                     // 分子/分母以最后一个 '/' 分段；有笔序「17（1）/97」时分子整体含括号。
-                                    val segFontFamily = FontFamily.Monospace
+                                    val segFontFamily = FontFamily.Default
                                     val segSlash = segText.lastIndexOf('/')
                                     val segStyled = buildAnnotatedString {
                                         if (segSlash > 0) {
@@ -4063,9 +4061,9 @@ internal fun LogScreen(
                                         text = segStyled,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontSize = LOG_AUX_SIZE,
-                                        // 12-15 定稿：段号改系统等宽字体（见上方注释）；Text 级 fontFamily
+                                        // 12-15 定稿：段号用系统字体（见上方注释）；Text 级 fontFamily
                                         // 只作兜底，逐段样式已由 SpanStyle 指定。
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = FontFamily.Default,
                                         // 12-15 方案 C3：颜色逐段由 SpanStyle 指定（分子深、分母淡），
                                         // Text 级 color 退为兜底，不再整段同色。
                                         color = MaterialTheme.colorScheme.onSurface,

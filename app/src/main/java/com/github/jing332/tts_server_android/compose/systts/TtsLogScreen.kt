@@ -3257,23 +3257,23 @@ private fun PinnedLogHeader(
 
                 // ===== 分数（已听到第几段）=====
                 // 12-15（用户令「吸顶区那个段数也得改」）：与卡头段号同一套字形。
-                // 卡头那边已从 IBM Plex Mono 子集换成 **系统等宽**（FontFamily.Monospace，
-                // 复现预览里 C3 的回退等宽观感），这里必须同步，否则同屏两处段号一圆一方。
-                // 字号仍 12sp；层次靠颜色：分子 progScoreColor（深），分母 progScoreDimColor（淡）。
-                // 不再请求 SemiBold：DroidSansMono 只有 400，要 SemiBold 会叠合成伪粗；
-                // 卡头那边也是默认字重，两处保持一致（11-19「两处必须一致」的口径不变）。
+                // 卡头那边 12-15 装机复核后定为 **系统字体**（FontFamily.Default）——
+                // 中间试过的等宽（FontFamily.Monospace）被用户判「效果不行」。两处必须同一套，
+                // 否则同屏一圆一方。字号仍 12sp；层次靠颜色：分子 progScoreColor（深），
+                // 分母 progScoreDimColor（淡）。不请求额外字重（默认常规），与卡头一致
+                // （11-19「两处必须一致」的口径不变）。
                 Text(
                     text = buildAnnotatedString {
                         withStyle(
                             SpanStyle(
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = FontFamily.Default,
                                 // 11-22 晚（案 A）：已听数字 #2F3B39（不再纯黑）
                                 color = progScoreColor,
                             )
                         ) { append(playDoneSafe.toString()) }
                         withStyle(
                             SpanStyle(
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = FontFamily.Default,
                                 // 分母 40%（比改前 45% 再淡一档）
                                 color = progScoreDimColor,
                             )
@@ -3293,11 +3293,11 @@ private fun PinnedLogHeader(
                             withStyle(
                                 SpanStyle(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
                             ) { append("缓冲 ") }
-                            // 12-15：缓冲数字与上面段数同字体（系统等宽），字重同降为默认，
-                            // 避免「段数 400、缓冲数伪粗」的割裂。
+                            // 12-15：缓冲数字与上面段数同字体（系统字体），默认字重，
+                            // 避免「段数常规、缓冲数伪粗」的割裂。
                             withStyle(
                                 SpanStyle(
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = FontFamily.Default,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                             ) { append(bufferedAhead.toString()) }
