@@ -110,6 +110,19 @@ object ReadProgressReader {
 
     private data class Cache(val mtime: Long, val size: Long, val snap: Snapshot)
 
+    /**
+     * 12-15：最近一次解析成功的快照（读侧容错兜底）。
+     *
+     * 读方（日志页）是 FileObserver 事件驱动，U阅 写盘与读盘可能贴在同一毫秒；
+     * U阅 旧版用非原子 `writeText` 时，读方会撞上「已截断、还没写完」的窗口，
+     * JSONObject 解析抛异常 ⇒ 本对象返回 null ⇒「正在朗读」高亮/跟随/复位键
+     * 整块闪没——用户实报「仍会突然消失」的读侧根因之一。
+     * U阅 侧已改 tmp+rename 原子写，这里再兜一层：**解析失败时沿用最近一次成功快照**。
+     * 是否过期仍由 [read]/[readRaw] 的 atMs 判据决定，不会把停读后的旧值挂太久。
+     */
+    @Volatile
+    private var lastGood: Snapshot? = null
+
     // 11-16 晚：跨线程可见（FileObserver 回调线程会写 null，读方在 IO 线程）
     @Volatile
     private var cached: Cache? = null
@@ -172,7 +185,11 @@ object ReadProgressReader {
     private fun rawSnapshot(): Snapshot? {
         ensureWatching()
         val f = dataFile()
-        if (!f.exists()) return null
+        if (!f.exists()) {
+            // 文件确实没了（清空/卸载）：不要把 lastGood 当现状挂出去
+            lastGood = null
+            return null
+        }
         val mtime = f.lastModified()
         val size = f.length()
         cached?.let { c -> if (c.mtime == mtime && c.size == size) return c.snap }
@@ -198,10 +215,14 @@ object ReadProgressReader {
                 bufferedAheadAtChapter = obj.optInt("bufferedAheadAtChapter", -1),
             )
             cached = Cache(mtime, size, snap)
+            lastGood = snap
             snap
         } catch (e: Exception) {
+            // 12-15：解析失败多半是撞上写盘窗口（旧版 U阅 非原子写）。
+            // 返回上一次成功快照而不是 null，避免「正在朗读」整块闪没；
+            // read()/readRaw() 仍会按 atMs 判过期，停读后不会长期挂着旧值。
             Log.w(TAG, "readProgress failed: ${e.message}")
-            null
+            lastGood
         }
     }
 

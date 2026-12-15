@@ -182,6 +182,17 @@ private const val LOG_UI_BATCH_MS = 250L
  */
 private const val PROGRESS_ROW_HOLD_MS = 1_000L
 
+/**
+ * 12-15：上屏快照——**列表与归组必须成对发布**。
+ *
+ * 朗读中日志每 250ms 认一次新列表；`LogGroups.build` 是纯函数但很重（排序/整卡归组/合并），
+ * 已挪到 [kotlinx.coroutines.Dispatchers.Default] 后台跑。若仍像旧实现那样
+ *「先换 displayLogs、再在 composition 里同步建组」，后台算完的这段窗口里
+ * 列表是新、归组是旧——`itemForEntry` / `entryToList` / 滚动跟随全部错位。
+ * 把两者装进同一个类、一次状态赋值换齐，任何一帧读到的都是同一次构建的一对。
+ */
+private class LogUiSnapshot(val logs: List<LogEntry>, val groups: LogGroups)
+
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
 //
@@ -261,6 +272,19 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             val e = vm.logs.asReversed().firstOrNull { it.bookName.isNotBlank() }
             if (e != null) viewBookChapter = e.bookName to e.chapterTitle
         }
+    }
+    // ===== 12-15（用户令「点击筛选前后顶部书名和章节名不变，停在点击前的状态」）=====
+    // 错误视图把列表收窄后，LogScreen 的「视野书章」会变成错误行所属的书章（甚至空串），
+    // 吸顶因此先消失、再被新日志补回来——这就是用户实报的那段空白。
+    // 治法：进入错误视图时把**点击前正在显示的那一对**冻住，期间不跟随收窄列表；
+    // 退出时写回视野状态再解冻，恢复正常的「划到哪显示哪」。
+    var errorHeaderFreeze by remember(vm) { mutableStateOf<Pair<String, String>?>(null) }
+    // 错误视图是否开启（组合期读一次，供参数与解冻副作用共用）。
+    // 直接写 vm.isErrorsOnly() 也行，但多处重复读 SnapshotStateList 没必要。
+    val errorsOnlyNow = vm.isErrorsOnly()
+    LaunchedEffect(errorsOnlyNow) {
+        // 12-15：从任意入口退出错误视图（筛选键/「最新」/回原位 clearFilter）都解冻。
+        if (!errorsOnlyNow) errorHeaderFreeze = null
     }
     // 正在朗读的书章（只读）：「筛着 A 书却在读 B」跳转提示条用（吸顶书章 20:2x
     // 终裁永远跟视线，不再消费本字段）。
@@ -404,24 +428,67 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         }
     }
 
-    // ===== 12-11 晚：上屏合批（治「朗读中滑不动、停读后顺滑」）=====
-    // 只在上游截流一次，下游（logGroups / 列表 / matchCount / 定位）全部读这份合批结果，
-    // 保证它们处在同一个下标空间——绝不能一半用新列表、一半用旧列表。
-    // 搜索词一变就立刻放行（打字要跟手），其余按 LOG_UI_BATCH_MS 合批。
-    var displayLogs by remember(vm) { mutableStateOf(rawDisplayLogs) }
+    // ===== 12-15：吸顶回落值、收窄判据提前（后台建组要用）=====
+    // 11-11 修「切换章节时有时无」：取**全量日志**（不受按书/按章过滤影响）里最近一条
+    // 带书章的条目。displayLogs 是过滤后的视图，选单本书/切书时主行可能被滤掉 ⇒ 吸顶区会空；
+    // 用全量日志兜底，保证只要读过这本书，顶部始终显示当前书章。
+    // ⚠️ 12-15 修：旧写法 `remember(vm.logs)` 的 key 是同一个 SnapshotStateList 实例、
+    // 永不失效——进页面时日志还没 pull 完（空表）就把它算成 null 并冻结，
+    // 点「错误」筛选时吸顶书章没得兜底，整块消失一会儿再被别处补回来。
+    // 改用 derivedStateOf 跟着列表变；从尾部扫，通常第一条就命中。
+    val pinnedFallback by remember(vm) {
+        derivedStateOf { vm.logs.lastOrNull { it.bookName.isNotBlank() } }
+    }
+
+    // 11-15：列表是否被「收窄」（决定要不要给无结局的卡标「请求中」）。
+    // 必须用**全部**收窄来源：搜索词、级别筛选、只看本书/本章——
+    // 少算一项就会把「结果行被筛掉的正常卡」误标成请求中。
+    val logNarrowed by remember(vm) {
+        derivedStateOf {
+            searchQuery.trim().isNotEmpty() ||
+                vm.selectedLevels.isNotEmpty() ||
+                !vm.scopeBook.value.isNullOrBlank() ||
+                !vm.scopeChapter.value.isNullOrBlank()
+        }
+    }
+
+    // ===== 12-15：上屏数据成对发布（列表 + 归组）=====
+    // 旧链路：displayLogs 先换、logGroups 在 `remember(displayLogs, …)` 里**主线程**同步重建。
+    // 朗读中每 250ms 一次、日志上万行时一次几十毫秒 ⇒ 上下滑卡顿（停读后没有新日志就顺）。
+    // 现在把 LogGroups.build 挪到 Dispatchers.Default，并且**把列表和归组装进同一个
+    // 状态对象、一次换齐**：任何一帧里 list 与 groups 都是同一次构建的一对，
+    // 索引空间不会一半新一半旧（locate/搜索/滚动跟随都依赖这一点）。
+    // 首帧仍同步建一次（避免空白），之后所有更新都走后台。
+    var logUi by remember(vm) {
+        val first = rawDisplayLogs
+        mutableStateOf(
+            LogUiSnapshot(
+                logs = first,
+                groups = LogGroups.build(
+                    first,
+                    fallbackBook = pinnedFallback?.bookName.orEmpty(),
+                    fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
+                    markPending = !logNarrowed,
+                ),
+            )
+        )
+    }
+    val displayLogs = logUi.logs
+    val logGroups = logUi.groups
+
+    // 后台重建：合批节流只决定「什么时候认新列表」，构建本身在 Default 线程。
     LaunchedEffect(vm) {
-        // ⚠️ 12-11 晚复核修：合批是**协程里每 250ms 读一次** rawDisplayLogs，而
-        // derivedStateOf 跨快照后每次读都可能产出新 List 实例 ⇒ 只靠引用判等挡不住，
-        // 静置（没有任何新日志）也会 4 次/秒换掉 displayLogs，把 logGroups 的
-        // `remember(displayLogs, …)` key 打穿 —— 优化白做，还可能微抖。
-        // 所以先看一个便宜的变化键：只有上游真的变了才去重算、才发新列表。
+        // ⚠️ 先看一个便宜的变化键：只有上游真的变了才去重算、才发新列表。
+        // （derivedStateOf 跨快照后每次读都可能产出新 List 实例，只靠引用判等挡不住，
+        //  静置也会 4 次/秒换掉列表。）
         var lastKey: List<Any?>? = null
         while (true) {
             delay(LOG_UI_BATCH_MS)
             val key: List<Any?> = listOf(
                 vm.logs.size, vm.logs.lastOrNull()?.time,
                 vm.pluginLogs.size, vm.speechRuleLogs.size,
-                searchQuery.trim(),
+                // 搜索词不在这里：它由下面专属的 LaunchedEffect(searchQuery) 立即放行，
+                // 若同时列进本 key，每次打字会连着建两遍组（白算一遍）。
                 vm.scopeBook.value, vm.scopeChapter.value,
                 vm.showPluginLogs.value, vm.showSpeechRuleLogs.value,
                 vm.showDebugLogs.value, vm.selectedLevels.joinToString(","),
@@ -429,25 +496,51 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             if (key != lastKey) {
                 lastKey = key
                 val src = rawDisplayLogs
-                if (src !== displayLogs) displayLogs = src
+                if (src !== logUi.logs) {
+                    val fb = pinnedFallback
+                    val narrowed = logNarrowed
+                    val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        LogGroups.build(
+                            src,
+                            fallbackBook = fb?.bookName.orEmpty(),
+                            fallbackChapter = fb?.chapterTitle.orEmpty(),
+                            markPending = !narrowed,
+                        )
+                    }
+                    // 构建期间列表可能又变了：只发布「仍是最新那一次」的结果，
+                    // 否则会把更旧的列表盖回界面（索引空间也跟着回退）。
+                    if (src === rawDisplayLogs) logUi = LogUiSnapshot(src, built)
+                }
             }
         }
     }
 
-    // 搜索词一变**立刻**放行（打字要跟手）：合批循环最快也要等 250ms 才轮到下一拍，
-    // 单靠它打字会有顿挫。这里给一个不走节流的直通道，等价于「搜索例外」。
-    // ⚠️ 12-11 晚复核修：原先靠循环里比 searchQuery 实现「立即」，实际最迟仍等 250ms。
+    // 搜索词一变**立刻**放行（打字要跟手）：合批循环最快也要等 250ms 才轮到下一拍。
     LaunchedEffect(searchQuery) {
         val src = rawDisplayLogs
-        if (src !== displayLogs) displayLogs = src
+        if (src !== logUi.logs) {
+            val fb = pinnedFallback
+            val narrowed = logNarrowed
+            val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                LogGroups.build(
+                    src,
+                    fallbackBook = fb?.bookName.orEmpty(),
+                    fallbackChapter = fb?.chapterTitle.orEmpty(),
+                    markPending = !narrowed,
+                )
+            }
+            if (src === rawDisplayLogs) logUi = LogUiSnapshot(src, built)
+        }
     }
 
     // 匹配统计(控制行展示用)
+    // ⚠️ 12-15：displayLogs 现在是普通 val（来自 logUi 状态），derivedStateOf 里
+    // 必须读 `logUi.logs`（状态本身）才会随列表更新，读 val 会永远停在首帧那版。
     val matchCount by remember(vm) {
         derivedStateOf {
             val q = searchQuery.trim()
             if (q.isEmpty()) 0
-            else displayLogs.count { it.matchesQuery(q) }
+            else logUi.logs.count { it.matchesQuery(q) }
         }
     }
 
@@ -457,7 +550,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         derivedStateOf {
             val q = searchQuery.trim()
             if (q.isEmpty()) 0
-            else displayLogs.count { it.matchesBody(q) }
+            else logUi.logs.count { it.matchesBody(q) }
         }
     }
 
@@ -465,14 +558,6 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 筛选弹窗「只看本书」用它取默认值——比让人从下拉里再挑一次少一步
     fun currentBookInView(): String? =
         vm.logs.lastOrNull { it.bookName.isNotBlank() }?.bookName
-
-    // 吸顶区回落值（11-11 修「切换章节时有时无」）：
-    // 取**全量日志**（不受按书/按章过滤影响）里最近一条带书章的条目。
-    // displayLogs 是过滤后的视图，选单本书/切书时主行可能被滤掉 ⇒ 吸顶区会空；
-    // 用全量日志兜底，保证只要读过这本书，顶部始终显示当前书章。
-    val pinnedFallback = remember(vm.logs) {
-        vm.logs.lastOrNull { it.bookName.isNotBlank() }
-    }
 
     // ===== 11-14「正在朗读」播放快照 + 合成分子 =====
     //
@@ -589,32 +674,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
 
     // 归组结果（10-06 全链卡）：与 LogScreen 共用同一实例——搜索跳转要把条目下标
     // 换算成列表项下标（一张卡=一个列表项），必须用同一份归组才不会错位
-    // 11-15：列表是否被「收窄」（决定要不要给无结局的卡标「请求中」）。
-    // 必须用**全部**收窄来源：搜索词、级别筛选、只看本书/本章——
-    // 少算一项就会把「结果行被筛掉的正常卡」误标成请求中。
-    // （11-15：selectedLevels 现在只由「只看错误」置位，分级筛选条已撤。）
-    val logNarrowed by remember(vm) {
-        derivedStateOf {
-            searchQuery.trim().isNotEmpty() ||
-                vm.selectedLevels.isNotEmpty() ||
-                !vm.scopeBook.value.isNullOrBlank() ||
-                !vm.scopeChapter.value.isNullOrBlank()
-        }
-    }
-    val logGroups = remember(displayLogs, pinnedFallback, logNarrowed) {
-        LogGroups.build(
-            displayLogs,
-            fallbackBook = pinnedFallback?.bookName.orEmpty(),
-            fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
-            markPending = !logNarrowed,
-            // 11-21 14:2x（用户拍板「卡片按正文的顺序出现」）：日志流按
-            // 「书→章→段」排序，预合成卡插到正文的正确位置，不再锯齿交错。
-            // 排序键随 displayLogs 变化在 build 内重算，这里只取一次章序数据。
-            // ⚠️ 11-22 11:0x 用户定稿「日志一律按时间顺序」后，该参数**不再参与
-            // 日志列表排序**（改为纯时间序），仅保留形参以免改调用方签名。
-            chapterOrder = vm.chapterOrderMap(),
-        )
-    }
+    // 归组结果已在上面（12-15：与列表成对发布到 logUi）。
 
     // ——「原文」定位（用户 10-08 午后拍板 甲方案）——
     // 筛选/搜索态下列表是收窄视图；点卡上的「⟲ 原文」= 清筛选回到完整流，
@@ -671,11 +731,14 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             //
             // 修法：这里用 fullList（全量）就地建组，索引空间与 idx 天然一致，
             // 不依赖重组时序、不依赖 remember 的 key 比较。
-            val freshGroups = LogGroups.build(
-                fullList,
-                fallbackBook = pinnedFallback?.bookName.orEmpty(),
-                fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
-            )
+            // 12-15：全量建组也挪后台——这一下在主线程跑过几十毫秒，点「回原位」会顿一下。
+            val freshGroups = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                LogGroups.build(
+                    fullList,
+                    fallbackBook = pinnedFallback?.bookName.orEmpty(),
+                    fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
+                )
+            }
             // 状态更新后重组出完整列表再滚：等一帧让 displayLogs 生效
             // ⚠️ 12-11 晚复核修：displayLogs 现在走 250ms 合批，**一帧不够**——
             // 这一帧里 LazyColumn 渲染的还是旧的收窄列表，拿全量组算出的 target 去滚它
@@ -685,7 +748,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             withFrameNanos { }
             runCatching {
                 kotlinx.coroutines.withTimeoutOrNull(600) {
-                    androidx.compose.runtime.snapshotFlow { displayLogs.size }
+                    // 读 logUi.logs（状态）而不是 composition 捕获的 displayLogs 快照，
+                    // 否则 snapshotFlow 永远看到旧值、等不到追上。
+                    androidx.compose.runtime.snapshotFlow { logUi.logs.size }
                         .first { it >= fullList.size }
                 }
             }
@@ -1091,7 +1156,22 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     onToggleErrorOnly = {
                         if (vm.isErrorsOnly()) {
                             vm.showAllLevels()
+                            // 12-15：退出错误视图——把点进来时冻住的书章写回视野，
+                            // 不让吸顶停在旧值上（之后滚动会照常覆盖）。
+                            errorHeaderFreeze?.let { viewBookChapter = it }
+                            errorHeaderFreeze = null
                         } else {
+                            // 12-15：进入错误视图，先冻住此刻正在显示的书章（用户口径：
+                            // 点击前后不变、停在点击前的状态）。scopeBook 非空时吸顶显示
+                            // 的是筛选范围，与视野无关，不参与冻结。
+                            val sb = vm.scopeBook.value
+                            errorHeaderFreeze = if (!sb.isNullOrBlank()) {
+                                sb to vm.scopeChapter.value.orEmpty()
+                            } else {
+                                val b = viewBookChapter.first.ifBlank { logGroups.pinnedBook }
+                                val c = viewBookChapter.second.ifBlank { logGroups.pinnedChapter }
+                                b to c
+                            }
                             vm.showErrorsOnly()
                             if (scrollMode == ScrollMode.FOLLOW_LATEST) {
                                 scrollMode = ScrollMode.FOLLOW_PLAYING
@@ -1115,7 +1195,11 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                             else ScrollMode.FOLLOW_LATEST
                         // 11-16 晚互斥：进入跟随最新时退出「筛错误」独占态（混入两颗保留）
                         if (scrollMode == ScrollMode.FOLLOW_LATEST) {
-                            if (vm.isErrorsOnly()) vm.showAllLevels()
+                            if (vm.isErrorsOnly()) {
+                                vm.showAllLevels()
+                                // 12-15：随「最新」退出错误视图时解冻，由随后的视野回传接管。
+                                errorHeaderFreeze = null
+                            }
                             // 11-17 放宽后点「最新」的一次性跳底改走 pendingJumpToBottom：
                             // 旧版靠「松手立马回底」分支顺手滚到底，松手弹回已按用户要求
                             // 撤掉（参照最早「实时最新」宽松语义），入口跳底不能跟着丢。
@@ -1127,6 +1211,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     bookTotal = logGroups.bookTotal,
                     chapter = logGroups.pinnedChapter,
                     chapterCount = logGroups.pinnedChapterCount,
+                    // 12-15：错误视图期间吸顶书章冻结（见 errorHeaderFreeze 注释）
+                    frozenBook = if (errorsOnlyNow) errorHeaderFreeze?.first.orEmpty() else "",
+                    frozenChapter = if (errorsOnlyNow) errorHeaderFreeze?.second.orEmpty() else "",
                     // 11-14 用户定稿：下拉菜单点选后直接生效，不再二次弹窗——
                     // 书=切筛选范围（原书籍弹窗职责）；章=滚到该章首条（原章节弹窗职责）。
                     // 弹窗本体保留（章节弹窗还有"该章还没有日志"等兜底文案依赖，
@@ -1222,7 +1309,13 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             onSwitchChapter = { book, chapter -> chapterPickerFor = book to chapter },
             // 视野书章回传（11-11）：吸顶区那行"当前：《书名》第N章"跟着滚动变。
             // 只在首项所属书章变化时触发（LogScreen 内部已按 derivedStateOf 收敛）。
-            onViewChanged = { b, c -> viewBookChapter = b to c },
+            // 12-15：错误视图期间吸顶已冻结，不跟随收窄列表；空书章（列表被收窄/为空）
+            // 也不覆盖已有值——否则吸顶会先消失、再被后到的日志补回来（用户实报的空白）。
+            onViewChanged = { b, c ->
+                if (!vm.isErrorsOnly() && (b.isNotBlank() || c.isNotBlank())) {
+                    viewBookChapter = b to c
+                }
+            },
             // 11-15：吸顶书章的"跟随最新/跟随视线"判据（替代已删的「最新日志」胶囊）
             onAtBottomChanged = { atListBottom = it },
             // 切过去时强制滚底（见 LogScreen 里 autoScrollToBottom 的注释）
@@ -2096,6 +2189,11 @@ private fun PinnedLogHeader(
     bookTotal: Int = 0,
     chapter: String,
     chapterCount: Int,
+    // ===== 12-15（用户令「点击筛选前后顶部书名和章节名不变，停在点击前的状态」）=====
+    // 非空 = 此刻冻结显示这一对（错误视图进入时由调用方填入点前的显示值）。
+    // 只覆盖「未按书筛选」的显示分支：按书筛选时吸顶本就显示筛选范围，语义不同。
+    frozenBook: String = "",
+    frozenChapter: String = "",
     onSwitchBook: (String) -> Unit,
     onSwitchChapter: (String, String) -> Unit,
     // 11-14 书章下拉数据源：书列表 / 某书的章列表（含条数）——由调用方从 vm 取，
@@ -2241,10 +2339,13 @@ private fun PinnedLogHeader(
             // 筛选态仍显示筛选范围（scopeBook/scopeChapter），不变。
             val shownBook = when {
                 filtered -> scopeBook.orEmpty()
+                // 12-15：错误视图冻结期间直接显示点前那一对，不跟随收窄列表/空值回传
+                frozenBook.isNotBlank() -> frozenBook
                 else -> viewBook.ifBlank { book }
             }
             val shownChapter = when {
                 filtered -> scopeChapter.orEmpty()
+                frozenBook.isNotBlank() -> frozenChapter
                 else -> viewChapter.ifBlank { chapter }
             }
             val chapLabel = shortChapterLabel(shownChapter).let { if (it.isBlank()) "" else " $it" }

@@ -810,16 +810,11 @@ internal class LogGroups(
                 //    regroupByReqId 再把整卡拽回首条位置，等于白改（与 11-30 reqSegOf 同理）。
                 // 阈值 12-07 用户拍板：3 分钟，仅此一处使用。
                 val PASS_LONG_GAP_MS = 3 * 60_000L
-                val tsFmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
                 // 行时间→毫秒（现场与落盘同格式，见 SystemTtsService 的 time 生成处）。
-                // 只做差值比较，统一按 UTC 折算不影响结果；解析失败的行置 MIN_VALUE，
-                // 不参与间隔判定（也不污染间隔基线）。
-                val tsMs = LongArray(n) { i ->
-                    runCatching {
-                        java.time.LocalDateTime.parse(input[i].time, tsFmt)
-                            .toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
-                    }.getOrDefault(Long.MIN_VALUE)
-                }
+                // 12-15：改手写定长解析（parseLogTimeMs）——原先每行一次 LocalDateTime.parse，
+                // 上万行时是主线程重建的热点；只做差值比较，UTC 折算不影响结果。
+                // 解析失败的行置 MIN_VALUE，不参与间隔判定（也不污染间隔基线）。
+                val tsMs = LongArray(n) { i -> parseLogTimeMs(input[i].time) }
                 // 遍号预扫：input 已按时间排序（TtsLogViewModel.filteredLogs 保证），顺扫即可。
                 val sessOf = IntArray(n)
                 run {
@@ -1926,54 +1921,64 @@ internal class LogGroups(
             // 判据三条同时成立才丢：①孤儿卡（无成功子行、无失败证据）
             // ②后面存在同文且有成功子行的卡 ③两者相隔不超过 30 秒（超窗视为不同事件）
             if (raw.size > 1) {
-                val drop = BooleanArray(raw.size)
-                for (i in raw.indices) {
-                    val g = raw[i] as? Item.Group ?: continue
-                    if (g.absorbError >= 0) continue
-                    if (failedHeads.contains(g.head)) continue
-                    val t = requestTextOf(list[g.head])
-                    if (t.isEmpty()) continue
-                    if (g.members.any { groupHasSuccessSub(list[it]) }) continue
-                    var matched = false
-                    for (j in i + 1 until raw.size) {
-                        val g2 = raw[j] as? Item.Group ?: continue
-                        if (requestTextOf(list[g2.head]) != t) continue
-                        if (!g2.members.any { groupHasSuccessSub(list[it]) }) continue
-                        if (!withinSeconds(list[g.head].time, list[g2.head].time, 30)) continue
-                        matched = true
-                        break
-                    }
-                    if (matched) drop[i] = true
+                // ===== 12-15：去重判据 O(n²) → O(n)（朗读中滑动的另一处主线程大头）=====
+                //
+                // 原实现对每张孤儿卡都从 i+1 全扫到末尾，而且每次比较都重新
+                // `requestTextOf`（剥 HTML 的正则）⇒ 卡片上千张时是**百万级正则调用**，
+                // 整页重建一次几十毫秒，全落在主线程上。改法不换判据、只换查法：
+                //   · 每张卡的正文/时间只算一次（带缓存）；
+                //   · 反向扫一遍，用「后面最近的同文卡 / 同文成功卡」两张表代替内层全扫。
+                //     原判据本来就只关心「后面那张同文卡」，语义等价。
+                val textCache = HashMap<Int, String>()
+                val timeCache = HashMap<Int, Long>()
+                val successCache = HashMap<Int, Boolean>()
+                fun gText(i: Int): String = textCache.getOrPut(i) {
+                    val g = raw[i] as? Item.Group ?: return@getOrPut ""
+                    requestTextOf(list[g.head])
                 }
-                // 补充判据：连续同文孤儿（都被掐、都没等到结局）只留最后一张。
-                // 用户在 18:46:14/21/23/25 与 18:48:17/19/21/27 连续看到同一句出现两三次，
-                // 每次都是取消先于请求行落盘那套机制。后一张代表"这句话最近一次的真实状态"，
-                // 更早的重复对排查零信息，留着只会让人误以为重复朗读了。
-                // 注意：**单张**孤儿不丢——它仍可能是真的卡住/在途，排障时要看得见。
-                for (i in raw.indices) {
-                    if (drop[i]) continue
+                fun gTime(i: Int): Long = timeCache.getOrPut(i) {
+                    val g = raw[i] as? Item.Group ?: return@getOrPut Long.MIN_VALUE
+                    parseLogTimeMs(list[g.head].time)
+                }
+                fun gHasSuccess(i: Int): Boolean = successCache.getOrPut(i) {
+                    val g = raw[i] as? Item.Group ?: return@getOrPut false
+                    g.members.any { groupHasSuccessSub(list[it]) }
+                }
+                fun isOrphan(i: Int): Boolean {
+                    val g = raw[i] as? Item.Group ?: return false
+                    if (g.absorbError >= 0) return false
+                    if (failedHeads.contains(g.head)) return false
+                    if (groupHasSuccessSub(list[g.head])) return false
+                    return !gHasSuccess(i)
+                }
+                fun within30(i: Int, j: Int): Boolean {
+                    val ta = gTime(i)
+                    val tb = gTime(j)
+                    if (ta == Long.MIN_VALUE || tb == Long.MIN_VALUE) return false
+                    return kotlin.math.abs(tb - ta) <= 30_000L
+                }
+
+                val drop = BooleanArray(raw.size)
+                val nearestSuccessByText = HashMap<String, Int>()
+                val nearestSameText = HashMap<String, Int>()
+                for (i in raw.lastIndex downTo 0) {
                     val g = raw[i] as? Item.Group ?: continue
-                    if (g.absorbError >= 0) continue
-                    if (failedHeads.contains(g.head)) continue
-                    if (g.members.any { groupHasSuccessSub(list[it]) }) continue
-                    val t = requestTextOf(list[g.head])
+                    val t = gText(i)
                     if (t.isEmpty()) continue
-                    for (j in i + 1 until raw.size) {
-                        val g2 = raw[j] as? Item.Group ?: continue
-                        if (requestTextOf(list[g2.head]) != t) continue
-                        if (!groupHasSuccessSub(list[g2.head]) &&
-                            g2.members.none { groupHasSuccessSub(list[it]) } &&
-                            !failedHeads.contains(g2.head) && g2.absorbError < 0
-                        ) {
-                            // 后面还有一张同文孤儿 → 本张是重复
-                            if (withinSeconds(list[g.head].time, list[g2.head].time, 30)) {
-                                drop[i] = true
-                            }
-                            break
+                    if (isOrphan(i)) {
+                        // ① 孤儿卡 + 后面存在同文且有成功子行的卡（30 秒内）→ 按取消丢弃
+                        nearestSuccessByText[t]?.let { j ->
+                            if (within30(i, j)) drop[i] = true
                         }
-                        // 后面这张有结局（成功/失败）：交给上面的"同文成功"判据处理，这里不动
-                        break
+                        // ② 连续同文孤儿只留最后一张：后面**最近**一张同文卡若也是孤儿
+                        //    且在 30 秒内 → 本张是重复（单张孤儿不丢，仍可能是真的卡住）
+                        nearestSameText[t]?.let { j ->
+                            if (isOrphan(j) && within30(i, j)) drop[i] = true
+                        }
                     }
+                    // 两张表都在判完本张之后再更新（内层扫描只看「本张之后」的卡）。
+                    nearestSameText[t] = i
+                    if (gHasSuccess(i)) nearestSuccessByText[t] = i
                 }
                 if (drop.any { it }) {
                     val kept = ArrayList<Item>(raw.size)
@@ -2531,7 +2536,8 @@ internal fun LogScreen(
                 // · 下面 ① 的「只认本轮」判据（遇到 paraIndex > segIndex 就停）继续生效，
                 //   重听同一章时不会同时点亮两轮。
                 return e.paraIndex == snap.segIndex &&
-                    e.chapterTitle == snap.chapterTitle &&
+                    // 12-15：章名归一化兜底（空白差异，见 sameChapterTitle 注释）
+                    sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
                     boldBodyOf(e).isNotEmpty()
             }
             val entryIdxList = if (snap.segIndex >= 0) {
@@ -2570,7 +2576,7 @@ internal fun LogScreen(
                         val e = renderList[i]
                         // 23:4x：兜底路径同样放开 isPreload（理由见主判据处注释）——
                         // 跨章货卡已不落页，留下的同章卡章名与播放章相同，不会串位。
-                        e.chapterTitle == snap.chapterTitle &&
+                        sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
                             boldBodyOf(e).startsWith(segKey)
                     }
                     if (last == null) emptyList() else listOf(last)
@@ -4693,15 +4699,62 @@ private fun groupHasSuccessSub(e: LogEntry): Boolean =
         e.level == LogLevel.SUCCESS &&
         !e.message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
 
-/** 两个日志时间是否相隔不超过 seconds 秒（重试挂「上一张失败组」的身份校验用；格式 yyyy-MM-dd HH:mm:ss.SSS） */
+private val RE_WHITESPACE = Regex("\\s+")
+
+/**
+ * 12-15（用户实报「正在朗读标记仍会突然消失」）：章名归一化兜底比较。
+ *
+ * U阅 上报的章名是「显示章名」（替换规则/引号修复后），日志行那一侧是朗读规则
+ * 透传的章名；两者理论上同源，但规则版本、全/半角空格、首尾空白都可能让字符串
+ * 差一两个字符。旧判据是逐字 `==`，差一个空格就整段匹配不上
+ * ⇒「正在朗读」高亮/跟随/复位键一起消失，且只在特定书上复现。
+ * 这里只做**保守归一**（去所有空白），不改变「必须同章」的语义；精确相等仍走快路。
+ */
+private fun sameChapterTitle(a: String, b: String): Boolean {
+    if (a == b) return true
+    if (a.isEmpty() || b.isEmpty()) return false
+    return a.replace(RE_WHITESPACE, "") == b.replace(RE_WHITESPACE, "")
+}
+
+/**
+ * 12-15：日志时间串 → 毫秒（`yyyy-MM-dd HH:mm:ss.SSS`，UTC 视角，只用于差值比较）。
+ *
+ * 原实现两处热点：`withinSeconds` 每比较一次就 new SimpleDateFormat；
+ * `LogGroups.build` 对每行都 `LocalDateTime.parse`。日志上万行时这是朗读中
+ * 整页重建的主要 CPU 开销之一（之前跑在主线程，滑动直接掉帧）。
+ * 格式固定、定长，手写解析比 DateTimeFormatter 快一个量级且零分配。
+ * 解析失败返回 [Long.MIN_VALUE]（调用方据此判「不参与时间窗」）。
+ */
+private fun parseLogTimeMs(s: String): Long {
+    if (s.length < 19) return Long.MIN_VALUE
+    fun digit(i: Int): Int {
+        val c = s[i]
+        return if (c in '0'..'9') c - '0' else -1
+    }
+    val y = digit(0) * 1000 + digit(1) * 100 + digit(2) * 10 + digit(3)
+    val mo = digit(5) * 10 + digit(6)
+    val d = digit(8) * 10 + digit(9)
+    val h = digit(11) * 10 + digit(12)
+    val mi = digit(14) * 10 + digit(15)
+    val se = digit(17) * 10 + digit(18)
+    if (y < 0 || mo !in 1..12 || d !in 1..31 || h !in 0..23 || mi !in 0..59 || se !in 0..60) {
+        return Long.MIN_VALUE
+    }
+    val ms = if (s.length >= 23 && s[19] == '.') {
+        val m = digit(20) * 100 + digit(21) * 10 + digit(22)
+        if (m < 0) 0 else m
+    } else 0
+    val epochDay = runCatching { java.time.LocalDate.of(y, mo, d).toEpochDay() }
+        .getOrElse { return Long.MIN_VALUE }
+    return epochDay * 86_400_000L + h * 3_600_000L + mi * 60_000L + se * 1_000L + ms
+}
+
+/** 两个日志时间是否相隔不超过 seconds 秒（格式 yyyy-MM-dd HH:mm:ss.SSS） */
 private fun withinSeconds(a: String, b: String, seconds: Int): Boolean {
-    if (a.length < 19 || b.length < 19) return false
-    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
-    return runCatching {
-        val ta = fmt.parse(a)?.time ?: return@runCatching false
-        val tb = fmt.parse(b)?.time ?: return@runCatching false
-        kotlin.math.abs(tb - ta) <= seconds * 1000L
-    }.getOrDefault(false)
+    val ta = parseLogTimeMs(a)
+    val tb = parseLogTimeMs(b)
+    if (ta == Long.MIN_VALUE || tb == Long.MIN_VALUE) return false
+    return kotlin.math.abs(tb - ta) <= seconds * 1000L
 }
 
 // 行级丸后灰字：只服务成功行=「耗时，大小」（10-12 用户令「1.2s，103KB 后两项交换下位置，
