@@ -1,6 +1,7 @@
 package com.github.jing332.tts_server_android.service.systts.help
 
 import android.os.FileObserver
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -108,7 +109,35 @@ object ReadProgressReader {
         val bufferedAheadAtChapter: Int = -1,
     )
 
-    private data class Cache(val mtime: Long, val size: Long, val snap: Snapshot)
+    /**
+     * 12-15（用户实报「吸顶区的正在朗读状态会突然消失，下一段又出现」）：
+     * **[readAtMs] 是这条缓存的年龄上限来源，不能省。**
+     *
+     * 旧判据只有「mtime + size 都没变 ⇒ 命中缓存」。真机反证：
+     *   · U阅 写盘走 tmp+rename 原子写，JSON 大小几乎恒定——本机实测
+     *     `segIndex 16→17` 两版都是 451 字节（segText 截 60 字、at 是定长 13 位、
+     *     bufferedAhead 同位数），**size 完全一样**；
+     *   · `/storage/emulated/0` 是 FUSE，lastModified 只有秒级粒度（且 rename 后的
+     *     stat 可能取到同一秒）。段切换的 report 与紧接着的 touch/subIndex 写入
+     *     落在同一秒里 ⇒ mtime 与 size 双双相同 ⇒ 读方**一直拿着上一段的快照**。
+     * 后果有两个，正是用户报的两件事：
+     *   ① 「正在朗读」高亮/吸顶绿点落后一段：快照里的 segIndex 还是上一段；
+     *   ② 那个旧快照的 at 不再刷新，15 秒后 [read] 判过期返回 null ⇒ 吸顶状态
+     *      整块消失；等到下一次写入跨过秒边界才重读、又恢复（"下一段又出现"）。
+     *
+     * 所以缓存只能用来吃掉「同一帧里的重复读」，不能当唯一真相：
+     * 超过 [CACHE_MAX_AGE_MS] 一律真读盘。文件只有 ~450 字节，
+     * 日志页 200ms 一次的读盘代价可忽略（11-15 之前还是 1s 轮询整文件）。
+     */
+    private data class Cache(
+        val mtime: Long,
+        val size: Long,
+        val snap: Snapshot,
+        val readAtMs: Long = 0L,
+    )
+
+    /** mtime/size 相同的缓存最多信这么久（毫秒）；超过即强制真读盘。见 [Cache] 注释。 */
+    private const val CACHE_MAX_AGE_MS = 400L
 
     /**
      * 12-15：最近一次解析成功的快照（读侧容错兜底）。
@@ -198,7 +227,10 @@ object ReadProgressReader {
         }
         val mtime = f.lastModified()
         val size = f.length()
-        cached?.let { c -> if (c.mtime == mtime && c.size == size) return c.snap }
+        cached?.let { c ->
+            val fresh = SystemClock.elapsedRealtime() - c.readAtMs < CACHE_MAX_AGE_MS
+            if (fresh && c.mtime == mtime && c.size == size) return c.snap
+        }
         return try {
             val obj = JSONObject(f.readText())
             val snap = Snapshot(
@@ -220,7 +252,7 @@ object ReadProgressReader {
                 bufferedAheadAtSeg = obj.optInt("bufferedAheadAtSeg", -1),
                 bufferedAheadAtChapter = obj.optInt("bufferedAheadAtChapter", -1),
             )
-            cached = Cache(mtime, size, snap)
+            cached = Cache(mtime, size, snap, SystemClock.elapsedRealtime())
             lastGood = snap
             snap
         } catch (e: Exception) {
