@@ -285,7 +285,8 @@ fun String.limitByDisplayWidth(budget: Int = 8): String {
 
     // ③ 清掉末尾悬空的符号/空白
     out = out.trimEnd(' ', '\u3000', '_', '-', '·', '|', '｜', '.', '。', ':', '：', ';', '；')
-    return out.ifEmpty { substring(0, minOf(length, 1)) }
+    // 留空是合法结果（首字就是括号、宽度又只够半个括号时，宁可空也不显示「（p」）。
+    return out
 }
 
 /**
@@ -302,11 +303,11 @@ fun String.limitByDisplayWidth(budget: Int = 8): String {
  * 只把「分隔两个语义段」的符号当段界，**词内符号不算**：
  * - 英文点 `.`：`Mr.Wang`、`mr.wang` 里它是名字本体，切了只剩 `Mr`；
  * - 撇号 `'`、引号：`O'Brien` 同理；
- * - `+ # * ~`：`苏苏老师-Pro+` 的 `+` 是名字的一部分，不是分隔；
+ * - `+ # *`：`苏苏老师-Pro+` 的 `+` 是名字的一部分，不是分隔；
  * - 右括号 `) ） ] 】`：它是**内容**，退掉就成了 `温柔桃子（经典版` 这种半截括号。
  */
 fun isNameSegmentBoundary(c: Char): Boolean =
-    c.isWhitespace() || c in "|｜·・-—–/／,，、:：;；！!？?（(【[《<「{"
+    c.isWhitespace() || c in "|｜·・-—–/／,，、:：;；！!？?（(【[《<「{_~～"
 
 /** 退段界之后还可以继续退掉的悬空尾巴（段界 + 下划线与波浪号；**不含闭括号**）。 */
 private fun isSuspendedNameTail(c: Char): Boolean = isNameSegmentBoundary(c) || c in "_~～"
@@ -330,29 +331,37 @@ private val NAME_BRACKET_PAIRS = listOf(
  * ③ **半截括号整段丢**：保留部分里还有没闭合的左括号，从这个括号起整段丢掉
  *    （用户 12-06 原话②「（pro）只显示（p 这肯定不允许」）。
  *
- * 返回 ≤ [cutEnd]，且不会为 0 以外的空串以外值；调用方按需再兜底。
+ * 返回 ≤ [cutEnd]；返回 0 表示「一个字都不能留」（首字即括号且宽度只够半个括号），
+ * 调用方按空串渲染——**绝不返回半截括号**（12-06 用户令②）。
  */
 fun String.trimDisplayNameTail(cutEnd: Int): Int {
     if (cutEnd <= 0) return 0
     if (cutEnd >= length) return length
     var end = cutEnd
-    // ① 半截段整段丢
-    if (!isNameSegmentBoundary(this[end])) {
-        var p = end - 1
-        while (p >= 0 && !isNameSegmentBoundary(this[p])) p--
-        if (p > 0) end = p
-    }
-    // ② 退悬空尾巴（含上一步退出来的连续段界）
-    while (end > 0 && isSuspendedNameTail(this[end - 1])) end--
-    // ③ 半截括号
-    for ((open, close) in NAME_BRACKET_PAIRS) {
-        val i = lastIndexOf(open, end - 1)
-        if (i >= 0) {
-            val tail = substring(i, end)
-            if (tail.count { it == open } > tail.count { it == close }) end = i
+    // 三步会互相触发（括号整段丢之后可能露出悬空尾巴或又一个半截段），跑到稳定为止。
+    // 上限 8 只是防御：每轮 end 严格变小才继续，正常名字 2 轮内收敛。
+    var rounds = 0
+    while (rounds++ < 8) {
+        val before = end
+        // ① 半截段整段丢：落点后面不是段界 ⇒ 这一段被切断了 ⇒ 退到上一个段界（含 index 0）
+        if (end in 1 until length && !isNameSegmentBoundary(this[end])) {
+            var p = end - 1
+            while (p >= 0 && !isNameSegmentBoundary(this[p])) p--
+            if (p >= 0) end = p   // p<0：整串无段界 ⇒ 保留原落点（宁可留半截也不显示空）
         }
+        // ② 退悬空尾巴（闭括号不在内）
+        while (end > 0 && isSuspendedNameTail(this[end - 1])) end--
+        // ③ 半截括号整段丢
+        for ((open, close) in NAME_BRACKET_PAIRS) {
+            val i = lastIndexOf(open, end - 1)
+            if (i >= 0) {
+                val tail = substring(i, end)
+                if (tail.count { it == open } > tail.count { it == close }) end = i
+            }
+        }
+        if (end == before) break
     }
-    return if (end > 0) end else cutEnd
+    return end
 }
 
 /**
@@ -420,11 +429,11 @@ fun String.limitByNameWidth(charBudget: Int = 15): String {
     // 少了它会把完整括号/完整竖线段也一起砍掉。
     if (out.length >= length) return this
 
-    // ②③④ 怎么退交给共享实现 [trimDisplayNameTail]（段界丢半截段、退悬空尾巴、半截括号整段丢），
+    // ② 怎么退交给共享实现 [trimDisplayNameTail]（段界丢半截段、退悬空尾巴、半截括号整段丢），
     //      本函数只负责**切在哪**（字数预算）。角色列表用同一函数、只是切点换成实测像素。
     out = substring(0, trimDisplayNameTail(out.length))
 
-    // ③ 代理对守卫：`for (c in this)` 是按 16-bit Char 迭代的，截断点可能正好落在
+    // ②·补 代理对守卫：`for (c in this)` 是按 16-bit Char 迭代的，截断点可能正好落在
     // emoji 中间，留下一个孤立的高位代理 ⇒ 渲染成乱码方块。
     // ⚠️ 同事的 limitByDisplayWidth 有同款缺陷，本次**没动它**——插件名极少带 emoji，
     // 改它属于另一笔口径变更，等需要时再说。
@@ -432,7 +441,8 @@ fun String.limitByNameWidth(charBudget: Int = 15): String {
         out = out.dropLast(1)
     }
 
-    return out.ifEmpty { substring(0, minOf(length, 1)) }
+    // 留空是合法结果（首字就是括号、宽度又只够半个括号时，宁可空也不显示「（p」）。
+    return out
 }
 
 fun String.fromCookie(): Map<String, String> {

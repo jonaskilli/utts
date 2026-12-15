@@ -62,8 +62,10 @@ fun TruncatedAnnotatedText(
         // limitByNameWidth 同一个函数——本文件只负责「切在哪」＝按像素二分。
         // 它做三件事：半截段整段丢（12-15 用户令「后半截没显示全就只显示前半截」）、
         // 退悬空尾巴、半截括号整段丢（12-06 用户令②）。
+        // finalEnd == 0 是合法结果（首字即括号、宽度只够半个括号）⇒ 渲染空串，
+        // 绝不退回 cutEnd（那正是「（p」半截括号的来源）。
         val finalEnd = plain.trimDisplayNameTail(cutEnd)
-        text.subSequence(0, if (finalEnd > 0) finalEnd else cutEnd)
+        text.subSequence(0, finalEnd)
     }
     Text(
         text = shown,
