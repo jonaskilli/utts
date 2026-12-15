@@ -3951,21 +3951,36 @@ internal fun LogScreen(
                                         modifier = Modifier.padding(start = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                    // 11-19 用户令「右上方的字号统一，都改为那个粗粗的样式」：
-                                    // 整个 N/M 全部半粗（含分母）。上一版（11-18 候选2）只粗
-                                    // 分子、分母常规，但吸顶进度行「当前：55/103」的 boldSeg 包的是
-                                    // **整个 N/M**——同屏两处粗细不同，被用户点出；统一为整段，
-                                    // 与进度行同口径。无分母（旧日志没带 paraTotal）时同口径。
-                                    // 11-19 晚用户令「右上方的段数换字体」→ IBM Plex Mono
-                                    // （SegNumberFont，见 theme/Type.kt）。只换字形，字号/颜色不动。
-                                    // 11-20 装机实拍 600「太重」→ 用户选定降一档 **500 Medium**：
-                                    // SpanStyle 必须与 Type.kt 里 Font() 的登记同步（Medium/Medium），
-                                    // 否则要不到 500 就叠合成伪粗。比正文（400）重半档，段号仍能
-                                    // 站出来；比 600 细一圈。
-                                    // 段号只会是 0-9 和 '/'，故字体只裁了这些字形（2.1 KB）；
-                                    // 万一将来出现别的字符，会回落到系统字体，不会变豆腐块。
+                                    // 12-15 用户选方案 C3（细化预览「日志卡右侧段号细化-20261215」）：
+                                    // 保留 IBM Plex Mono 12sp/Medium（字体、字号、位置、喇叭都不动），
+                                    // 只拆颜色与字重：分子 500 Medium + onSurface 深色，分母
+                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰（SegNumberFont 只打包了
+                                    // 500 单个字重，分母的「淡/轻」由这抹淡灰承担，不另换字体）。
+                                    // 让当前段号比左侧时间更突出，同时总数仍一眼可读。
+                                    // 无分母（旧日志没带 paraTotal）时只有分子用深色。
+                                    // 分子/分母以最后一个 '/' 分段；有笔序「17（1）/97」时分子整体含括号。
+                                    val segSlash = segText.lastIndexOf('/')
                                     val segStyled = buildAnnotatedString {
-                                        withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append(segText) }
+                                        if (segSlash > 0) {
+                                            withStyle(
+                                                SpanStyle(
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            ) { append(segText.substring(0, segSlash)) }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                                )
+                                            ) { append(segText.substring(segSlash)) }
+                                        } else {
+                                            withStyle(
+                                                SpanStyle(
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            ) { append(segText) }
+                                        }
                                     }
                                     // ===== 11-21 定稿（用户拍板）：喇叭跟着段号走 =====
                                     // 沿革：11-20 五改把它挪到段号右侧钉死右缘（方案A）→ 用户看装机图
@@ -4032,7 +4047,9 @@ internal fun LogScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         fontSize = LOG_AUX_SIZE,
                                         fontFamily = SegNumberFont,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        // 12-15 方案 C3：颜色逐段由 SpanStyle 指定（分子深、分母淡），
+                                        // Text 级 color 退为兜底，不再整段同色。
+                                        color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         softWrap = false,
                                         // 与喇叭固定 10dp 间距（间距恒定，位置跟着段号宽度走）
