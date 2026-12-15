@@ -917,12 +917,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 当时的错误详情，11-13 冻结那次就因此排查了很久（只能靠猜）。
                     //
                     // 现在分两档，**取消不对待成错误**（否则跳段时会刷满假错误）：
-                    //   · CancellationException / TimeoutCancellationException：跳段、切章、
-                    //     破窗导致的正常中断，只打 debug（不进 error 级日志文件）；
+                    //   · CancellationException：跳段、切章、破窗导致的正常中断，只打 debug
+                    //     （不进 error 级日志文件）。12-15 起超时是 ActiveTimeoutException，
+                    //     它继承 CancellationException，这一条已覆盖，故原先并列的
+                    //     `e is TimeoutCancellationException` 是死代码，已删。
                     //   · 其余异常：走 logE → logger.error → logback 落盘，
                     //     同时带上异常栈（logE 的 throwable 参数会拼进日志）。
-                    val isCancel = e is kotlinx.coroutines.CancellationException ||
-                            e is kotlinx.coroutines.TimeoutCancellationException
+                    val isCancel = e is kotlinx.coroutines.CancellationException
                     if (isCancel) {
                         // 正常中断：保留 logcat 一行便于对时序，但不污染落盘日志
                         Log.d(TAG, "Synthesize Interrupted (cancel/timeout): ${e.message}")
