@@ -12,9 +12,11 @@ import com.github.jing332.tts_server_android.R
  * 段号（N/M）专用字体：IBM Plex Mono Medium。
  *
  * 11-19 用户拍板换字体（原为 Roboto），11-20 装机实拍「太重」→ 降一档 500。
- * 只用于「16/359」这一处读数：
- *   · 日志行右上角段号（LogScreen.kt）；
- *   · 吸顶「当前：…｜缓存：…」行里的 N/M（TtsLogScreen.kt 的 boldSeg）。
+ * ⚠️ 12-15 起**暂无调用方**：两处段号（日志行右上角 LogScreen.kt／吸顶进度行
+ * TtsLogScreen.kt）已统一改用系统等宽 `FontFamily.Monospace`——用户要的是预览里
+ * C3 的回退等宽字形（DroidSansMono），而本子集字体 12sp 下 17/97 也是 36dp，
+ * 换成系统等宽既复现观感、又不占更多宽度。定义与 ttf 暂时保留以便回滚；
+ * 若确认不再回退，可连 `res/font/ibm_plex_mono_medium.ttf` 一起删。
  * 时间、胶囊、正文、进度行的中文一律不动。
  *
  * ⚠️ 为什么要显式写 FontWeight.Medium：

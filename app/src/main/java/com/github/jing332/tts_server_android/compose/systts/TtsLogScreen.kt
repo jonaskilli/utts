@@ -71,7 +71,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import com.github.jing332.tts_server_android.compose.nav.NavTopAppBar
 import com.github.jing332.tts_server_android.compose.theme.softStructureColor
-import com.github.jing332.tts_server_android.compose.theme.SegNumberFont
 import com.github.jing332.tts_server_android.compose.theme.isAppInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -3119,20 +3118,24 @@ private fun PinnedLogHeader(
                 Spacer(Modifier.width(8.dp))
 
                 // ===== 分数（已听到第几段）=====
-                // 仍是 Plex Mono 12sp（11-19 定稿：段数换等宽字体），深色 SemiBold
+                // 12-15（用户令「吸顶区那个段数也得改」）：与卡头段号同一套字形。
+                // 卡头那边已从 IBM Plex Mono 子集换成 **系统等宽**（FontFamily.Monospace，
+                // 复现预览里 C3 的回退等宽观感），这里必须同步，否则同屏两处段号一圆一方。
+                // 字号仍 12sp；层次靠颜色：分子 progScoreColor（深），分母 progScoreDimColor（淡）。
+                // 不再请求 SemiBold：DroidSansMono 只有 400，要 SemiBold 会叠合成伪粗；
+                // 卡头那边也是默认字重，两处保持一致（11-19「两处必须一致」的口径不变）。
                 Text(
                     text = buildAnnotatedString {
                         withStyle(
                             SpanStyle(
-                                fontFamily = SegNumberFont,
-                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
                                 // 11-22 晚（案 A）：已听数字 #2F3B39（不再纯黑）
                                 color = progScoreColor,
                             )
                         ) { append(playDoneSafe.toString()) }
                         withStyle(
                             SpanStyle(
-                                fontFamily = SegNumberFont,
+                                fontFamily = FontFamily.Monospace,
                                 // 分母 40%（比改前 45% 再淡一档）
                                 color = progScoreDimColor,
                             )
@@ -3152,10 +3155,11 @@ private fun PinnedLogHeader(
                             withStyle(
                                 SpanStyle(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
                             ) { append("缓冲 ") }
+                            // 12-15：缓冲数字与上面段数同字体（系统等宽），字重同降为默认，
+                            // 避免「段数 400、缓冲数伪粗」的割裂。
                             withStyle(
                                 SpanStyle(
-                                    fontFamily = SegNumberFont,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                             ) { append(bufferedAhead.toString()) }
