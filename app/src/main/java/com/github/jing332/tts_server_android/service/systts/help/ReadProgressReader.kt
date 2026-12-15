@@ -122,6 +122,9 @@ object ReadProgressReader {
      */
     @Volatile
     private var lastGood: Snapshot? = null
+    /** 12-15：解析失败日志的节流时间（损坏窗口里每次读都打一条会刷屏） */
+    @Volatile
+    private var lastFailLogAt: Long = 0L
 
     // 11-16 晚：跨线程可见（FileObserver 回调线程会写 null，读方在 IO 线程）
     @Volatile
@@ -168,7 +171,7 @@ object ReadProgressReader {
     }
 
     /** 播放活跃态：读不到 / playing=false / 超时都返回 null。给「正在朗读」高亮与跟随用。 */
-    fun read(): Snapshot? = rawSnapshot()?.takeIf {
+    fun read(): Snapshot? = rawSnapshot(allowFallback = true)?.takeIf {
         it.playing && System.currentTimeMillis() - it.atMs <= STALE_MS
     }
 
@@ -177,12 +180,15 @@ object ReadProgressReader {
      * 给吸顶区进度行用——停止朗读后仍要显示「合成进度：…」，同时朗读段由调用方
      * 按 `snap.playing` 决定是否画。
      */
-    fun readRaw(): Snapshot? = rawSnapshot()?.takeIf {
+    // 12-15 复核：readRaw 不吃 lastGood——它的宽限是 30 分钟，若文件长期解析不了
+    //（0 字节/写入卡住）会把吸顶合成进度挂半小时旧值。read() 有 15 秒活跃门兜底，
+    // 所以只有它用回退。
+    fun readRaw(): Snapshot? = rawSnapshot(allowFallback = false)?.takeIf {
         System.currentTimeMillis() - it.atMs <= RAW_STALE_MS
     }
 
     /** 纯解析 + mtime/size 缓存，不做任何语义过滤。 */
-    private fun rawSnapshot(): Snapshot? {
+    private fun rawSnapshot(allowFallback: Boolean = true): Snapshot? {
         ensureWatching()
         val f = dataFile()
         if (!f.exists()) {
@@ -220,9 +226,14 @@ object ReadProgressReader {
         } catch (e: Exception) {
             // 12-15：解析失败多半是撞上写盘窗口（旧版 U阅 非原子写）。
             // 返回上一次成功快照而不是 null，避免「正在朗读」整块闪没；
-            // read()/readRaw() 仍会按 atMs 判过期，停读后不会长期挂着旧值。
-            Log.w(TAG, "readProgress failed: ${e.message}")
-            lastGood
+            // 是否过期仍由 read() 的 atMs 判据决定（上限 15 秒），不会长期挂着旧值。
+            // readRaw 不走回退（见其注释）。
+            val now = System.currentTimeMillis()
+            if (now - lastFailLogAt > 5_000L) {
+                lastFailLogAt = now
+                Log.w(TAG, "readProgress failed: ${e.message}")
+            }
+            if (allowFallback) lastGood else null
         }
     }
 

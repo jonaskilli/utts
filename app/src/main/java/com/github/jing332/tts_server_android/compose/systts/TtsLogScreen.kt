@@ -191,7 +191,15 @@ private const val PROGRESS_ROW_HOLD_MS = 1_000L
  * 列表是新、归组是旧——`itemForEntry` / `entryToList` / 滚动跟随全部错位。
  * 把两者装进同一个类、一次状态赋值换齐，任何一帧读到的都是同一次构建的一对。
  */
-private class LogUiSnapshot(val logs: List<LogEntry>, val groups: LogGroups)
+private class LogUiSnapshot(
+    val logs: List<LogEntry>,
+    val groups: LogGroups,
+    /** 构建这份归组时的参数：结构等价但参数变了（如进出错误视图的 markPending/兜底书章）
+     *  也要重建，否则「请求中」丸和吸顶兜底书章不会跟着翻（12-15 复核指出）。 */
+    val fallbackBook: String = "",
+    val fallbackChapter: String = "",
+    val markPending: Boolean = true,
+)
 
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
@@ -279,6 +287,10 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 治法：进入错误视图时把**点击前正在显示的那一对**冻住，期间不跟随收窄列表；
     // 退出时写回视野状态再解冻，恢复正常的「划到哪显示哪」。
     var errorHeaderFreeze by remember(vm) { mutableStateOf<Pair<String, String>?>(null) }
+    // 12-15 复核：退出错误视图时让 LogScreen 重发一次当前视野——错误视图期间
+    // onViewChanged 被吞，而 visibleBookChapter 的 key 可能没再变，回调不会自动重跑，
+    // 退出后吸顶会停在点前那对直到用户再滚到别处。
+    var viewSyncTick by remember(vm) { mutableIntStateOf(0) }
     // 错误视图是否开启（组合期读一次，供参数与解冻副作用共用）。
     // 直接写 vm.isErrorsOnly() 也行，但多处重复读 SnapshotStateList 没必要。
     val errorsOnlyNow = vm.isErrorsOnly()
@@ -470,6 +482,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
                     markPending = !logNarrowed,
                 ),
+                fallbackBook = pinnedFallback?.bookName.orEmpty(),
+                fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
+                markPending = !logNarrowed,
             )
         )
     }
@@ -496,20 +511,29 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             if (key != lastKey) {
                 lastKey = key
                 val src = rawDisplayLogs
-                if (src !== logUi.logs) {
-                    val fb = pinnedFallback
-                    val narrowed = logNarrowed
+                val fb = pinnedFallback
+                val fbBook = fb?.bookName.orEmpty()
+                val fbChap = fb?.chapterTitle.orEmpty()
+                val narrowed = logNarrowed
+                val pending = !narrowed
+                // 12-15 复核：不能只看列表实例——结构等价但 markPending/兜底书章变了
+                // （进出错误视图时 filteredLogs 可能返回同一实例）也要重建。
+                if (src !== logUi.logs || fbBook != logUi.fallbackBook ||
+                    fbChap != logUi.fallbackChapter || pending != logUi.markPending
+                ) {
                     val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         LogGroups.build(
                             src,
-                            fallbackBook = fb?.bookName.orEmpty(),
-                            fallbackChapter = fb?.chapterTitle.orEmpty(),
-                            markPending = !narrowed,
+                            fallbackBook = fbBook,
+                            fallbackChapter = fbChap,
+                            markPending = pending,
                         )
                     }
                     // 构建期间列表可能又变了：只发布「仍是最新那一次」的结果，
                     // 否则会把更旧的列表盖回界面（索引空间也跟着回退）。
-                    if (src === rawDisplayLogs) logUi = LogUiSnapshot(src, built)
+                    if (src === rawDisplayLogs) {
+                        logUi = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+                    }
                 }
             }
         }
@@ -518,18 +542,25 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 搜索词一变**立刻**放行（打字要跟手）：合批循环最快也要等 250ms 才轮到下一拍。
     LaunchedEffect(searchQuery) {
         val src = rawDisplayLogs
-        if (src !== logUi.logs) {
-            val fb = pinnedFallback
-            val narrowed = logNarrowed
+        val fb = pinnedFallback
+        val fbBook = fb?.bookName.orEmpty()
+        val fbChap = fb?.chapterTitle.orEmpty()
+        val narrowed = logNarrowed
+        val pending = !narrowed
+        if (src !== logUi.logs || fbBook != logUi.fallbackBook ||
+            fbChap != logUi.fallbackChapter || pending != logUi.markPending
+        ) {
             val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 LogGroups.build(
                     src,
-                    fallbackBook = fb?.bookName.orEmpty(),
-                    fallbackChapter = fb?.chapterTitle.orEmpty(),
-                    markPending = !narrowed,
+                    fallbackBook = fbBook,
+                    fallbackChapter = fbChap,
+                    markPending = pending,
                 )
             }
-            if (src === rawDisplayLogs) logUi = LogUiSnapshot(src, built)
+            if (src === rawDisplayLogs) {
+                logUi = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+            }
         }
     }
 
@@ -1156,17 +1187,20 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     onToggleErrorOnly = {
                         if (vm.isErrorsOnly()) {
                             vm.showAllLevels()
-                            // 12-15：退出错误视图——把点进来时冻住的书章写回视野，
-                            // 不让吸顶停在旧值上（之后滚动会照常覆盖）。
-                            errorHeaderFreeze?.let { viewBookChapter = it }
+                            // 12-15：退出错误视图——解冻并让视野回调重发一次
+                            //（错误视图期间 onViewChanged 被吞，这里由 LogScreen 立即补发）。
                             errorHeaderFreeze = null
+                            viewSyncTick++
                         } else {
                             // 12-15：进入错误视图，先冻住此刻正在显示的书章（用户口径：
                             // 点击前后不变、停在点击前的状态）。scopeBook 非空时吸顶显示
                             // 的是筛选范围，与视野无关，不参与冻结。
+                            // 12-15 复核：scopeBook 非空时吸顶本就显示筛选范围（filtered 分支），
+                            // 不需要冻结；若把 scope 值冻进去，用户随后在错误视图点「取消」清掉
+                            // scope，frozen 分支会立刻显形，显示刚被取消掉的那本书。
                             val sb = vm.scopeBook.value
                             errorHeaderFreeze = if (!sb.isNullOrBlank()) {
-                                sb to vm.scopeChapter.value.orEmpty()
+                                null
                             } else {
                                 val b = viewBookChapter.first.ifBlank { logGroups.pinnedBook }
                                 val c = viewBookChapter.second.ifBlank { logGroups.pinnedChapter }
@@ -1197,8 +1231,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         if (scrollMode == ScrollMode.FOLLOW_LATEST) {
                             if (vm.isErrorsOnly()) {
                                 vm.showAllLevels()
-                                // 12-15：随「最新」退出错误视图时解冻，由随后的视野回传接管。
+                                // 12-15：随「最新」退出错误视图时解冻并让视野回调重发。
                                 errorHeaderFreeze = null
+                                viewSyncTick++
                             }
                             // 11-17 放宽后点「最新」的一次性跳底改走 pendingJumpToBottom：
                             // 旧版靠「松手立马回底」分支顺手滚到底，松手弹回已按用户要求
@@ -1316,6 +1351,8 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     viewBookChapter = b to c
                 }
             },
+            // 12-15：退出错误视图时让视野回调重发一次（见 viewSyncTick 注释）
+            viewSyncTick = viewSyncTick,
             // 11-15：吸顶书章的"跟随最新/跟随视线"判据（替代已删的「最新日志」胶囊）
             onAtBottomChanged = { atListBottom = it },
             // 切过去时强制滚底（见 LogScreen 里 autoScrollToBottom 的注释）
@@ -2345,7 +2382,7 @@ private fun PinnedLogHeader(
             }
             val shownChapter = when {
                 filtered -> scopeChapter.orEmpty()
-                frozenBook.isNotBlank() -> frozenChapter
+                frozenBook.isNotBlank() || frozenChapter.isNotBlank() -> frozenChapter
                 else -> viewChapter.ifBlank { chapter }
             }
             val chapLabel = shortChapterLabel(shownChapter).let { if (it.isBlank()) "" else " $it" }

@@ -1928,7 +1928,10 @@ internal class LogGroups(
                 // 整页重建一次几十毫秒，全落在主线程上。改法不换判据、只换查法：
                 //   · 每张卡的正文/时间只算一次（带缓存）；
                 //   · 反向扫一遍，用「后面最近的同文卡 / 同文成功卡」两张表代替内层全扫。
-                //     原判据本来就只关心「后面那张同文卡」，语义等价。
+                //     第二判据（后面第一张同文卡是孤儿）逐字等价；第一判据从「后面任意
+                //     同文成功卡」收窄成「后面最近那张同文成功卡」——时间不单调时更远
+                //     的成功卡可能才在 30 秒窗内，这时会少丢（偏保守，不会误吞），
+                //     在时间单调的常见场景下等价。
                 val textCache = HashMap<Int, String>()
                 val timeCache = HashMap<Int, Long>()
                 val successCache = HashMap<Int, Boolean>()
@@ -2425,6 +2428,9 @@ internal fun LogScreen(
     // 而列表滚动状态只在本组件内，故用回调把结果抛给上层。
     // 只在**值变化**时回调一次（内部做了比较），不会逐帧触发。
     onViewChanged: ((book: String, chapter: String) -> Unit)? = null,
+    // 12-15：非 0 变化时强制重发一次当前视野书章（退出错误视图后让吸顶立即跟上，
+    // 否则 visibleBookChapter 没变、LaunchedEffect 不会重跑，吸顶停在旧值）。
+    viewSyncTick: Int = 0,
     // 是否停在列表最底部（11-15 新增）：给吸顶书章的「跟随最新 vs 跟随视线」判据用。
     // 背景：「最新日志」胶囊删掉后，原来的开关（autoFollow）没了，但这条映射本身
     // 仍成立——用户 11-13 要「顶部章节名，两个都要：又要最新又要滚动」。语义从
@@ -2696,7 +2702,7 @@ internal fun LogScreen(
     // "Writing to state during composition" 的重组风暴。
     // key 用 visibleBookChapter 本身：只有它变了才重跑，不会逐帧触发。
     val currentOnViewChanged by rememberUpdatedState(onViewChanged)
-    LaunchedEffect(visibleBookChapter) {
+    LaunchedEffect(visibleBookChapter, viewSyncTick) {
         currentOnViewChanged?.invoke(visibleBookChapter.first, visibleBookChapter.second)
     }
 
@@ -4699,8 +4705,6 @@ private fun groupHasSuccessSub(e: LogEntry): Boolean =
         e.level == LogLevel.SUCCESS &&
         !e.message.replace(RE_HTML_TAG, "").startsWith(CANCEL_MARKER)
 
-private val RE_WHITESPACE = Regex("\\s+")
-
 /**
  * 12-15（用户实报「正在朗读标记仍会突然消失」）：章名归一化兜底比较。
  *
@@ -4713,7 +4717,9 @@ private val RE_WHITESPACE = Regex("\\s+")
 private fun sameChapterTitle(a: String, b: String): Boolean {
     if (a == b) return true
     if (a.isEmpty() || b.isEmpty()) return false
-    return a.replace(RE_WHITESPACE, "") == b.replace(RE_WHITESPACE, "")
+    // ⚠️ 不能用 Regex("\\s+")：JVM 默认只认 ASCII 空白，不匹配全角空格 U+3000/NBSP，
+    // 而章名差异最常见的就是全角空格。用 Kotlin 的 isWhitespace（认 U+3000）。
+    return a.filterNot { it.isWhitespace() } == b.filterNot { it.isWhitespace() }
 }
 
 /**
@@ -4722,7 +4728,8 @@ private fun sameChapterTitle(a: String, b: String): Boolean {
  * 原实现两处热点：`withinSeconds` 每比较一次就 new SimpleDateFormat；
  * `LogGroups.build` 对每行都 `LocalDateTime.parse`。日志上万行时这是朗读中
  * 整页重建的主要 CPU 开销之一（之前跑在主线程，滑动直接掉帧）。
- * 格式固定、定长，手写解析比 DateTimeFormatter 快一个量级且零分配。
+ * 格式固定、定长，手写解析比 DateTimeFormatter 快一个量级（仍有少量临时对象：
+ * 局部 lambda 与 LocalDate，但比每行一次 DateTimeFormatter 便宜得多）。
  * 解析失败返回 [Long.MIN_VALUE]（调用方据此判「不参与时间窗」）。
  */
 private fun parseLogTimeMs(s: String): Long {
@@ -4737,7 +4744,10 @@ private fun parseLogTimeMs(s: String): Long {
     val h = digit(11) * 10 + digit(12)
     val mi = digit(14) * 10 + digit(15)
     val se = digit(17) * 10 + digit(18)
-    if (y < 0 || mo !in 1..12 || d !in 1..31 || h !in 0..23 || mi !in 0..59 || se !in 0..60) {
+    if (s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':') {
+        return Long.MIN_VALUE
+    }
+    if (y !in 1970..2100 || mo !in 1..12 || d !in 1..31 || h !in 0..23 || mi !in 0..59 || se !in 0..59) {
         return Long.MIN_VALUE
     }
     val ms = if (s.length >= 23 && s[19] == '.') {
