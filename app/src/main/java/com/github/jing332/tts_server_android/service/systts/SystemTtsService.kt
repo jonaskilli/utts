@@ -80,12 +80,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import com.github.jing332.tts.util.withActiveTimeoutOrNull
 import splitties.init.appCtx
 import splitties.systemservices.notificationManager
 import java.nio.charset.StandardCharsets
@@ -784,7 +783,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // mutex（例如上一笔合成卡死或长段没放锁），这里会无限等下去，
                     // 下面的 finally 永不执行 ⇒ callback.done() 不调用 ⇒ 客户端队列挂死。
                     // 把它挪进圈内，让「等初始化」也受同一个总超时约束。
-                    withTimeoutOrNull(350000L) {
+                    withActiveTimeoutOrNull(350000L) {
                         // 确保引擎初始化完成后再合成，避免首次播放等待异步预热
                         awaitReady()
                         mTtsManager?.synthesize(
@@ -896,7 +895,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     }?.onFailure {
                         handleSynthesisError(it, callback)
                     } ?: run {
-                        // 12-04 复核补（第三刀）：withTimeoutOrNull 返回 null 有两个来源——
+                        // 12-04 复核补（第三刀）：withActiveTimeoutOrNull 返回 null 有两个来源——
                         //   ① 350s 超时；② mTtsManager 为 null（init 彻底失败后兜底没救回来）。
                         // 两种情况原代码都走「?.onSuccess / ?.onFailure 全跳过」这条死路：
                         // 既不调 callback.error()、也不打任何日志。后果有两条：
@@ -1843,11 +1842,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             String.format(java.util.Locale.US, "%.1fs", e.elapsedMs / 1000.0) +
                             "（单次上限 " +
                             String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0)
+                        val frozenPart =
+                            if (e.frozenMs >= 1000L) {
+                                " / 冻结 " +
+                                    String.format(java.util.Locale.US, "%.0fs", e.frozenMs / 1000.0)
+                            } else ""
                         if (e.segmentLeftMs > 0) {
                             head + " / 整段剩 " +
-                                String.format(java.util.Locale.US, "%.0fs", e.segmentLeftMs / 1000.0) + "）"
+                                String.format(java.util.Locale.US, "%.0fs", e.segmentLeftMs / 1000.0) +
+                                frozenPart + "）"
                         } else {
-                            head + "）"
+                            head + frozenPart + "）"
                         }
                     } else {
                         "超时：${SysTtsConfig.requestTimeout / 1000}秒"

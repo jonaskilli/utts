@@ -1,7 +1,11 @@
 package com.github.jing332.tts.synthesizer
 
 import androidx.annotation.MainThread
-import android.os.SystemClock
+import com.github.jing332.tts.util.ActiveClock
+import com.github.jing332.tts.util.delayActive
+import com.github.jing332.tts.util.withActiveTimeout
+import com.github.jing332.tts.util.withActiveTimeoutOrNull
+import com.github.jing332.tts.util.isActiveTimeout
 import com.drake.net.utils.withMain
 import com.github.jing332.common.utils.toByteArray
 import com.github.jing332.database.DatabaseManager
@@ -32,9 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.produce
@@ -46,8 +48,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
 
 abstract class AbstractMixSynthesizer() : Synthesizer {
@@ -351,7 +351,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     ): InputStream? {
         // 12-09：记下真实用时与本次预算，供服务层把「超时：20秒」印成实际值
         //（原来只能印设置值，读起来像"等了 20 秒"，与事实不符）。
-        val fetchStartMs = SystemClock.elapsedRealtime()
+        val fetchStartMs = ActiveClock.now()
+        val fetchFrozenAtStart = ActiveClock.frozenTotalMs()
         // 12-09 复核修：预算只算一次并留用——日志要填**实际传给 withTimeout 的那个值**，
         // 不能填公式预算（段 deadline 将尽时两者差得远，日志会自相矛盾）。
         val fetchBudgetMs = penBudgetMs(request.text.length, segmentDeadlineMs)
@@ -397,17 +398,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val result = try {
             // 12-08：取流用的是「单次尝试总预算」，与下面解码共享（见 attemptBudgetMs）
             // 12-09：改取 min(笔公式预算, 段剩余)，与解码段共用同一个 penBudgetMs
-            withTimeout(fetchBudgetMs) {
+            withActiveTimeout(fetchBudgetMs) {
                 ttsRequester.request(
                     request.params.copy(requestTimeout = engineTimeoutMs),
                     request.config
                 )
             }
-        } catch (e: TimeoutCancellationException) {
+        } catch (e: CancellationException) {
+            // 只有我们的活跃超时才算超时；用户点停止/翻页的取消必须继续上抛。
+            if (!e.isActiveTimeout()) throw e
             event(
                 ErrorEvent.RequestTimeout(
                     request,
-                    elapsedMs = SystemClock.elapsedRealtime() - fetchStartMs,
+                    elapsedMs = ActiveClock.now() - fetchStartMs,
                     // 12-11：填**真正判死的那道闸**（引擎单次上限），不是外层笔预算。
                     // 两者不再同值后，填外层会印出「超时 31.2s（上限 60s）」这种自相矛盾
                     //（用户 12-10 就为这类矛盾问过一次：「20.1s 超时了，预算却说 58 秒」）。
@@ -415,14 +418,13 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 12-10：整段总闸还剩多少（与上面「单次上限」是两个口径，见 ErrorEvent 注释）
                     segmentLeftMs =
                         if (segmentDeadlineMs > 0)
-                            (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                            (segmentDeadlineMs - ActiveClock.now()).coerceAtLeast(0)
                         else 0,
+                    frozenMs = ActiveClock.frozenTotalMs() - fetchFrozenAtStart,
                 ),
                 request,
             )
             return null
-        } catch (e: CancellationException) {
-            throw e
         }
 
         result.onSuccess { resp ->
@@ -505,7 +507,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 否则失败链上的事件会绕过闸门直发，行序又乱回去。
         eventGate: SegmentEventGate? = null,
         segmentKey: Int = -1,
-        // 12-09：段级绝对 deadline（SystemClock.elapsedRealtime 基准）。
+        // 12-09：段级绝对 deadline（ActiveClock 基准，不含冻结时间）。
         // 笔与笔、以及本笔的重试/兜底**共享**它（递归原样透传）——
         // 这样「一段最长 60s」才恒成立，U阅 65s 的保险丝永远在它之外。
         // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
@@ -569,7 +571,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             //   没配兜底时（useStandby=false）forceStandby 也不起作用，同样必须保留退避，
             //   否则就是朝注定失败的同一句零延迟连发。
             val standbyDiffersSource = standby != null && !sameSource(standby.source, config.source)
-            if (!(forceStandby && useStandby && standbyDiffersSource)) delay(context.cfg.retryDelay())
+            if (!(forceStandby && useStandby && standbyDiffersSource)) delayActive(context.cfg.retryDelay())
             // ⚠️ 条件里必须再写一次 `standby != null`：Kotlin 不会因为布尔中间量
             // useStandby 为 true 就把 standby 智能转换成非空（下面要读 standby.speechInfo）。
             return if (standby != null && useStandby) {
@@ -711,7 +713,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 优先使用预取的流，避免重复请求；重试时 prefetchedStream=null 走正常请求路径
         // 请求段耗时单独计量：ByteArray型插件(豆包/千问)的下载发生在 requestInternal 内部，
         // 流式插件的下载发生在后续读流阶段，两段相加才是完整的真实耗时(获取成功日志)
-        val reqStart = SystemClock.elapsedRealtime()
+        val reqStart = ActiveClock.now()
         // ⚠️ 具名传参：segmentDeadlineMs 在形参表里排在 playCallback 之后，
         // 按位置传会把它塞进 suspend lambda 的位置（类型不符）。
         // 12-12：记下本笔取流失败的原因（供下面 retry 判「内容类拒收」直接进兜底）。
@@ -725,7 +727,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val requestCostMs = if (prefetchedStream != null)
             prefetchedCostMs
         else
-            SystemClock.elapsedRealtime() - reqStart
+            ActiveClock.now() - reqStart
 
         // 12-12：内容类拒收（平台明确不念这段文本）直接切兜底——重发同一句必然再被拒。
         if (stream == null) return retry(forceStandby = isContentReject(fetchFailure))
@@ -762,7 +764,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 正解：两份预算各自算「从现在起还剩多少」再取小——
         //   笔公式预算 − 已花掉；段 deadline − now。谁先到算谁。
         // segmentDeadlineMs<=0（老调用方/单笔）时只看笔公式预算，与旧行为一致。
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowMs = ActiveClock.now()
         val usedMs = nowMs - reqStart
         val leftByFormula = attemptBudgetMs(request.text.length) - usedMs
         val leftBySegment =
@@ -785,7 +787,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val tailWindowMs =
             if (segmentDeadlineMs > 0 && leftBySegment <= 0) 200L else DECODE_FLOOR_MS
         val attemptLeftMs = minOf(leftByFormula, leftBySegment).coerceAtLeast(tailWindowMs)
-        val decodeStartMs = SystemClock.elapsedRealtime()
+        val decodeStartMs = ActiveClock.now()
+        val decodeFrozenAtStart = ActiveClock.frozenTotalMs()
         // ===== 12-10（用户实报第二起「假超时」：成功与超时相差 5ms，还白烧一次重试）=====
         // 真机指纹（01:38:57，段 81/94，12 字）：
         //   57.632 请求音频 → 57.650 获取成功 89.1 KB · 0.9s
@@ -804,7 +807,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 丢弃迟到取消时仍要关流：那块音频已经交给 sink，底层流不关会漏 fd。
         var succeeded = false
         val processResult = try {
-            withTimeout(attemptLeftMs) {
+            withActiveTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
                     ins = stream,
                     request = request,
@@ -830,12 +833,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     succeeded = it.isOk
                 }
             }
-        } catch (e: TimeoutCancellationException) {
+        } catch (e: CancellationException) {
+            // 只有活跃超时才算超时；用户停止/翻页的取消原样上抛（见下方原注释）。
+            if (!e.isActiveTimeout()) throw e
             if (succeeded) {
                 // 音频已经交完，这条取消是迟到的：只清流，不记超时、不重试。
                 runCatching { stream.close() }
                 logger.warn {
-                    "丢弃迟到的超时信号（本笔已成功，${SystemClock.elapsedRealtime() - decodeStartMs}ms）: " +
+                    "丢弃迟到的超时信号（本笔已成功，${ActiveClock.now() - decodeStartMs}ms）: " +
                         request.text.take(30)
                 }
                 return
@@ -848,26 +853,18 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 且预算填实际传给 withTimeout 的 attemptLeftMs。
                     // 旧版这里用时算整笔、预算算公式，两个数对不上：
                     // 段 deadline 将尽时会印出「用时 15.1s（预算 20s）」而实际只给了 1s。
-                    elapsedMs = SystemClock.elapsedRealtime() - decodeStartMs,
+                    elapsedMs = ActiveClock.now() - decodeStartMs,
                     budgetMs = attemptLeftMs,
                     // 12-10：整段总闸还剩多少（与上面「单次上限」是两个口径，见 ErrorEvent 注释）
                     segmentLeftMs =
                         if (segmentDeadlineMs > 0)
-                            (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                            (segmentDeadlineMs - ActiveClock.now()).coerceAtLeast(0)
                         else 0,
+                    frozenMs = ActiveClock.frozenTotalMs() - decodeFrozenAtStart,
                 ),
                 request,
             )
             return retry()
-        } catch (e: CancellationException) {
-            // ===== 12-10 独立复核（Q1）：这里**绝不能**吞取消 =====
-            // 本 catch 只能收到「父作用域取消」（= 用户点停止 → SystemTtsService 的
-            // synthesizerJob?.cancel()）；真正的超时是 TimeoutCancellationException，
-            // 已被上一个 catch 截走。若在这里对 succeeded 放行、return 当成功，
-            // 会把**用户主动停止**伪装成「正常结束」（日志出现假的「丢弃迟到取消」，
-            // 停止在日志里查不出来），还可能在已交付音频后再多播一段停顿。
-            // 所以一律原样上抛，让取消照常传播。
-            throw e
         }
 
         processResult.onFailure { e ->
@@ -928,7 +925,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 的全部耗时排除在预算之外 ⇒ 「规则或 AI 花了 30s + 首笔慢」时，UTTS 整段实际远超 60s，
         // U阅 65s 的「首回调」保险丝会先响（症状：整段跳句，日志是 TTS首回调超时）。
         // 现在拆段耗时也计入同一份预算，于是「一次 synthesize ≤ 60s」才真正成立。
-        val preWorkMs = SystemClock.elapsedRealtime() - requestStartMs
+        val preWorkMs = ActiveClock.now() - requestStartMs
         // 12-10：多笔段计算「给其余笔的预留」（单笔段不预留）。⚠️ 该预留只被 penBudgetMs
         // 从本笔预算里扣掉，但外层超时用的是「段剩余」，实际并未生效——详见
         // reserveForOtherPensMs 字段注释（如实标注，勿当生效机制读）。
@@ -941,7 +938,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         logger.info {
             "segment deadline: pens=${list.size} totalChars=$totalChars " +
                 "budget=${segBudgetMs}ms " +
-                "preWork=${preWorkMs}ms left=${segmentDeadlineMs - SystemClock.elapsedRealtime()}ms"
+                "preWork=${preWorkMs}ms left=${segmentDeadlineMs - ActiveClock.now()}ms"
         }
         // N=1：保持与旧「串行 for」完全一致的基线路径（验收第2条），直写播放通道
         if (concurrency <= 1 || list.size <= 1) {
@@ -956,7 +953,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 复用下面同一条空音频出口。penBudgetMs 只剩 200ms 救援窗，
                 // 所以「段 ≤60s + 最多一笔 200ms」仍然远在 U阅 65s 之内。
                 val exhausted =
-                    segmentDeadlineMs > 0 && segmentDeadlineMs <= SystemClock.elapsedRealtime()
+                    segmentDeadlineMs > 0 && segmentDeadlineMs <= ActiveClock.now()
                 // ===== 12-10（用户令「改 UTTS 让它真正会重试」）=====
                 // 这里原来用 withTimeoutOrNull(budgetMs)，而 budgetMs = 本笔**单次尝试**预算。
                 // 于是外层超时与内部单次尝试几乎同时到点 ⇒ **总是外层先赢**，
@@ -970,9 +967,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 // 这样内部重试/兜底才有地方跑，而「一段最长 60s」仍由段 deadline 保证。
                 val outerBudgetMs =
                     if (segmentDeadlineMs > 0)
-                        (segmentDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                        (segmentDeadlineMs - ActiveClock.now()).coerceAtLeast(1L)
                     else budgetMs
-                val finished = if (exhausted) null else withTimeoutOrNull(outerBudgetMs) {
+                val finished = if (exhausted) null else withActiveTimeoutOrNull(outerBudgetMs) {
                     requestAndProcess(
                         sink, params.copy(text = segment.text), segment.tts,
                         roleName = segment.roleName,
@@ -1070,14 +1067,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         // 12-09：与串行路径同口径——段 deadline 已用尽的笔直接跳过
                         val exhausted =
                             segmentDeadlineMs > 0 &&
-                                segmentDeadlineMs <= SystemClock.elapsedRealtime()
+                                segmentDeadlineMs <= ActiveClock.now()
                         // 12-10：同串行路径——外层用「段剩余」，让内部重试/兜底跑得起来
                         val outerBudgetMs =
                             if (segmentDeadlineMs > 0)
-                                (segmentDeadlineMs - SystemClock.elapsedRealtime())
+                                (segmentDeadlineMs - ActiveClock.now())
                                     .coerceAtLeast(1L)
                             else budgetMs
-                        val finished = if (exhausted) null else withTimeoutOrNull(outerBudgetMs) {
+                        val finished = if (exhausted) null else withActiveTimeoutOrNull(outerBudgetMs) {
                             requestAndProcess(
                                 collector, params.copy(text = segment.text), segment.tts,
                                 roleName = segment.roleName,
@@ -1208,7 +1205,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
     ): Result<Unit, SynthesisError> = coroutineScope {
         if (mConfigs.isEmpty()) return@coroutineScope Err(SynthesisError.ConfigEmpty)
         // 12-09 复核 r6：段预算的计时起点——包含拆段（规则/AI）耗时，见 produceSegments
-        val requestStartMs = SystemClock.elapsedRealtime()
+        val requestStartMs = ActiveClock.now()
 
         logger.debug { "onSynthesizeStart: sampleRate=${maxSampleRate}" }
 
@@ -1373,7 +1370,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
      * 本笔可用预算 = min(笔的公式预算, 段剩余)。
      *
      * @param penTextLength 本笔字数（笔的公式预算，防止单笔吃掉整段）
-     * @param segmentDeadlineMs 段级绝对 deadline（SystemClock.elapsedRealtime 基准）；
+     * @param segmentDeadlineMs 段级绝对 deadline（ActiveClock 基准，不含冻结时间）；
      *   <=0 表示调用方没给段上下文（旧调用方/单笔场景）→ 退回旧的按笔口径。
      *
      * 设计意图：段内第一笔若正常只花 1 秒，剩下的笔不该被迫挤在「整段 60s」里互相饿死——
@@ -1393,7 +1390,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val chainAttempts = 1 + context.cfg.maxRetryTimes().coerceAtLeast(0) + 1
         val byFormula = attemptBudgetMs(penTextLength) * chainAttempts
         if (segmentDeadlineMs <= 0) return byFormula
-        val left = segmentDeadlineMs - SystemClock.elapsedRealtime()
+        val left = segmentDeadlineMs - ActiveClock.now()
         // ⚠️ 12-10 自查（乘链之后才出现的风险）：放宽到整条链后，段内**第一笔**理论上
         // 能一直重试到把整段 60s 吃光，后面几笔就没预算了（改前每笔封顶 20s，
         // 所以从没出现过这种饿死）。段内所有笔是并发的（concurrency 路）或串行的，

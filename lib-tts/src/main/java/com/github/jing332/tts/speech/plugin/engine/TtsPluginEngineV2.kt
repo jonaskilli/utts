@@ -11,12 +11,12 @@ import com.github.jing332.script.runtime.console.Console
 import com.github.jing332.script.simple.CompatScriptRuntime
 import com.github.jing332.script.source.toScriptSource
 import com.github.jing332.tts.speech.EmptyInputStream
+import com.github.jing332.tts.util.withActiveTimeout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -55,9 +55,10 @@ open class TtsPluginEngineV2(val context: Context, var plugin: Plugin) {
             }
 
         /**
-         * 在独立线程中执行 block，并通过 CompletableDeferred + withTimeout 确保：
+         * 在独立线程中执行 block，并通过 CompletableDeferred + withActiveTimeout 确保：
          * 1. 无论底层是否响应中断，最多等待 timeoutMs 后一定返回。
          * 2. 外层协程取消时，future.cancel(true) 会被立即调用，尝试中断后台线程。
+         * 3. 超时按 ActiveClock 的活跃时间算：进程被系统冻结/深度休眠的时间不计入。
          */
         private suspend fun <T> runWithTimeout(timeoutMs: Long, block: () -> T): T {
             val deferred = CompletableDeferred<T>()
@@ -82,7 +83,7 @@ open class TtsPluginEngineV2(val context: Context, var plugin: Plugin) {
             }
 
             return try {
-                withTimeout(timeoutMs) { deferred.await() }
+                withActiveTimeout(timeoutMs) { deferred.await() }
             } finally {
                 handle?.dispose()
                 future.cancel(true) // 确保超时或协程取消时中断后台线程

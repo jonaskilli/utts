@@ -23,7 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import com.github.jing332.tts.util.withActiveTimeoutOrNull
 import java.io.File
 
 class SysTtsForwarderService(
@@ -77,7 +77,7 @@ class SysTtsForwarderService(
 
                 // 使用Android系统TTS(与 hunyuan 上游行为一致: engine 直接透传, 非法引擎名由系统回退默认)
                 return withContext(NonCancellable) {
-                    withTimeoutOrNull(130000L) {
+                    withActiveTimeoutOrNull(130000L) {
                         Log.d(TAG, "android tts init: ${params.engine}")
                         sendLog(com.github.jing332.common.LogLevel.DEBUG, "初始化引擎: ${params.engine}")
                         androidTts.init(params.engine)
@@ -101,7 +101,7 @@ class SysTtsForwarderService(
                         result.onFailure {
                             Log.e(TAG, "获取音频失败: $it")
                             sendLog(com.github.jing332.common.LogLevel.ERROR, "获取音频失败: $it")
-                            return@withTimeoutOrNull null
+                            return@withActiveTimeoutOrNull null
                         }.value
                     }
                 }

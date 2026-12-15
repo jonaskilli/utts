@@ -4,6 +4,7 @@ import android.os.Process
 import android.util.Log
 import com.github.jing332.common.LogLevel
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
+import com.github.jing332.tts.util.ActiveClock
 import com.github.jing332.tts_server_android.constant.AppConst
 import java.io.File
 import java.io.FileWriter
@@ -47,7 +48,7 @@ object TtsTimeoutWatchdog {
     private val lastTimeoutLogTime = AtomicLong(0L)
 
     /** 上次打印任意日志的时间戳。 */
-    private val lastAnyLogTime = AtomicLong(System.currentTimeMillis())
+    private val lastAnyLogTime = AtomicLong(ActiveClock.now())
 
     @Volatile
     private var thread: Thread? = null
@@ -90,7 +91,7 @@ object TtsTimeoutWatchdog {
      * 避免成功/信息类日志中偶然出现"超时"二字（如"超时重试成功"）造成误判。
      */
     fun onLog(level: Int, message: String) {
-        val now = System.currentTimeMillis()
+        val now = ActiveClock.now()
         lastAnyLogTime.set(now)
         if (level == LogLevel.WARN && message.contains(TIMEOUT_KEYWORD)) {
             lastTimeoutLogTime.set(now)
@@ -106,7 +107,7 @@ object TtsTimeoutWatchdog {
         if (thresholdSeconds <= 0) return // 关闭：不执行卡死判定
 
         val thresholdMs = thresholdSeconds * 1000L
-        val now = System.currentTimeMillis()
+        val now = ActiveClock.now()
         val anyLogTime = lastAnyLogTime.get()
 
         if (anyLogTime > timeoutTime) {

@@ -46,6 +46,8 @@ sealed class ErrorEvent(open val cause: Throwable? = null) : Event {
          *  实际卡死在 20s —— 那 59s 是**整段**剩余，不是这次尝试的预算。
          *  两个数并排印出来，用户一眼就能分清「单次到点了」还是「整段要没时间了」。 */
         val segmentLeftMs: Long = 0,
+        /** 本阶段期间进程被系统冻结/挂起的累计时长（毫秒），用于日志区分「真超时」与「跨冻结」。 */
+        val frozenMs: Long = 0,
     ) : ErrorEvent()
 
     data class TextProcessor(

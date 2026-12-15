@@ -1,7 +1,9 @@
 package com.github.jing332.tts
 
 import android.content.Context
-import android.os.SystemClock
+import com.github.jing332.tts.util.ActiveClock
+import com.github.jing332.tts.util.delayActive
+import com.github.jing332.tts.util.withActiveTimeoutOrNull
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessingPipeline
@@ -16,7 +18,6 @@ import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
 import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
 import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.withTimeoutOrNull
 import com.github.jing332.common.audio.exo.SampleRateResampleProcessor
 import com.github.jing332.common.utils.rootCause
 import com.github.jing332.common.utils.toByteArray
@@ -42,7 +43,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 import java.io.ByteArrayInputStream
@@ -132,7 +132,7 @@ internal class DefaultResultProcessor(
 
     }
 
-    /** 当前持锁方从何时开始持有（elapsedRealtime；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
+    /** 当前持锁方从何时开始持有（ActiveClock；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
     @Volatile
     private var holdSince: Long = 0L
 
@@ -336,15 +336,15 @@ internal class DefaultResultProcessor(
 
             // 先抓住"这一次要用的那把锁"：下面若发生自愈换锁，unlock 必须开同一把
             val lock = processMutex
-            val acquired = withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
-            if (acquired) holdSince = SystemClock.elapsedRealtime()
+            val acquired = withActiveTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { lock.lock() } != null
+            if (acquired) holdSince = ActiveClock.now()
             if (!acquired) {
                 // ===== 12-10 晚复核修（must-fix）：先分清「排队久」还是「真挂死」=====
                 // 只按「我等了多久」判挂死会误杀健康系统（并发 8 时排队本身就要 7.7 秒）。
                 // 只有持锁者已连续持有 ≥ HOLD_SUSPECT_MS 才认定挂死；否则如实报超时、
                 // 不自愈、不换锁——换锁会让两笔同用一批共享处理器，反而更容易再挂。
                 val heldFor = holdSince.let {
-                    if (it <= 0L) -1L else SystemClock.elapsedRealtime() - it
+                    if (it <= 0L) -1L else ActiveClock.now() - it
                 }
                 if (heldFor in 0 until HOLD_SUSPECT_MS) {
                     logger.warn {
@@ -388,9 +388,9 @@ internal class DefaultResultProcessor(
                 }
                 val retryLock = processMutex
                 val retryAcquired =
-                    withTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { retryLock.lock() } != null
+                    withActiveTimeoutOrNull(LOCK_WAIT_TIMEOUT_MS) { retryLock.lock() } != null
                 if (retryAcquired) {
-                    holdSince = SystemClock.elapsedRealtime()
+                    holdSince = ActiveClock.now()
                     logger.warn { "自愈后重试解码：已拿到新锁，接着解这一笔（不再判失败）" }
                     try {
                         return processStreamLocked(
@@ -839,7 +839,7 @@ internal class DefaultResultProcessor(
                     // UNDISPATCHED：起协程的那一刻就进 block，保证 delay 已真正挂上。
                     val watchdog =
                         CoroutineScope(coroutineContext).launch(start = CoroutineStart.UNDISPATCHED) {
-                            delay(readBudgetMs)
+                            delayActive(readBudgetMs)
                             // CAS 失败 = 读已经先读完 ⇒ 到点也不算超时，绝不误杀
                             if (readState.compareAndSet(READ_READING, READ_TIMEOUT_CLAIMED)) {
                                 // close 幂等（ins.use 收尾还会再关一次），这里只负责叫醒
@@ -854,7 +854,7 @@ internal class DefaultResultProcessor(
                     // 取消（CancellationException）更要原样上抛——那是用户点停止/破窗在跑。
                     var readError: Throwable? = null
                     try {
-                        readResult = withTimeoutOrNull(readBudgetMs + READ_TIMEOUT_GRACE_MS) {
+                        readResult = withActiveTimeoutOrNull(readBudgetMs + READ_TIMEOUT_GRACE_MS) {
                             try {
                                 ins.readBytes()
                             } catch (e: CancellationException) {

@@ -8,9 +8,10 @@ import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.speech.TextToSpeechProvider
 import com.github.jing332.tts.speech.plugin.engine.TtsPluginEngineV2
 import com.github.jing332.tts.synthesizer.SystemParams
+import com.github.jing332.tts.util.ActiveClock
+import com.github.jing332.tts.util.isActiveTimeout
 import kotlinx.coroutines.CancellationException
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.TimeoutCancellationException
 import java.io.InputStream
 
 open class PluginTtsProvider(
@@ -91,7 +92,7 @@ open class PluginTtsProvider(
         // 里「start request」与「fetch begin」两行**跨线程对时间**去推，配对还容易错。
         // 现在这两行由本 provider 自己打：完成一笔一行 DEBUG（debug.log，不上日志页），
         // 超时一笔一行 WARN（含实际等待）——C 类「短段整笔卡死」下次可直接看数值。
-        val t0 = android.os.SystemClock.elapsedRealtime()
+        val t0 = ActiveClock.now()
         return try {
             val engine = ensureUsableEngine()
             engine?.getAudio(
@@ -105,7 +106,7 @@ open class PluginTtsProvider(
                 timeoutMs = params.requestTimeout
             )?.also {
                 logger.debug {
-                    "getAudio 完成 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                    "getAudio 完成 ${ActiveClock.now() - t0}ms" +
                         "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
                         "plugin=${plugin.pluginId}, voice=${source.voice}）"
                 }
@@ -132,19 +133,19 @@ open class PluginTtsProvider(
             // 的 retry()），等价于旧行为、只多花一次重试；不会比"每次都重建"更差地卡死。
             //
             // 想恢复旧行为（一律作废）：删掉下面的 isTimeout 判断，回到无条件 removeEngine。
-            val isTimeout = e is TimeoutCancellationException
+            val isTimeout = e.isActiveTimeout()
             // 12-11 复核 P5：本 provider 只会在「内层（引擎/插件）自己超时」时收到
             // TimeoutCancellationException；若**外层**预算先到（段尾那种 outer<3s 的笔），
             // 传进来的是普通取消 ⇒ 原来那行 WARN 不会打，debug.log 里就没有配对数值。
             // 这里补一行 DEBUG（不打 WARN，避免把「外层收尾」误报成插件超时）。
             if (!isTimeout) logger.debug {
-                "getAudio 被取消 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                "getAudio 被取消 ${ActiveClock.now() - t0}ms" +
                     "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
                     "plugin=${plugin.pluginId}）"
             }
             // 12-11 观测：这一笔到底等了多久才被判死（与上面完成行同一口径，直接可比）。
             if (isTimeout) logger.warn {
-                "getAudio 超时 ${android.os.SystemClock.elapsedRealtime() - t0}ms" +
+                "getAudio 超时 ${ActiveClock.now() - t0}ms" +
                     "（字数=${params.text.length}, 单次上限=${params.requestTimeout}ms, " +
                     "plugin=${plugin.pluginId}, voice=${source.voice}）"
             }

@@ -8,6 +8,7 @@ import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.speech.TextToSpeechProvider
 import com.github.jing332.tts.speech.plugin.PluginTtsProvider
 import com.github.jing332.tts.util.AbstractCachedManager
+import com.github.jing332.tts.util.ActiveClock
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.Executors
 
@@ -102,14 +103,14 @@ object CachedEngineManager :
             if (refetched != null && refetchedKey != null) {
                 inFlight.getOrPut(refetchedKey) { java.util.concurrent.atomic.AtomicInteger(0) }
                     .incrementAndGet()
-                firstAcquireAt.putIfAbsent(refetchedKey, System.currentTimeMillis())
+                firstAcquireAt.putIfAbsent(refetchedKey, ActiveClock.now())
                 return refetched
             }
             // 兜底：按 baseKey 硬记（池化时退化为整池一个计数，偏保守但不会零保护）
             val fallbackKey = baseKeyOf(source)
             inFlight.getOrPut(fallbackKey) { java.util.concurrent.atomic.AtomicInteger(0) }
                 .incrementAndGet()
-            firstAcquireAt.putIfAbsent(fallbackKey, System.currentTimeMillis())
+                firstAcquireAt.putIfAbsent(fallbackKey, ActiveClock.now())
             logger.warn {
                 "acquireEngine: falling back to base key counter ($fallbackKey) — " +
                     "protection is coarse for this request."
@@ -117,7 +118,7 @@ object CachedEngineManager :
             return refetched ?: engine
         }
         inFlight.getOrPut(key) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
-        firstAcquireAt.putIfAbsent(key, System.currentTimeMillis())
+        firstAcquireAt.putIfAbsent(key, ActiveClock.now())
         return engine
     }
 
@@ -175,7 +176,7 @@ object CachedEngineManager :
         val counter = inFlight[key]
         if (counter != null && counter.get() > 0) {
             val since = firstAcquireAt[key] ?: 0L
-            val ageMs = System.currentTimeMillis() - since
+            val ageMs = ActiveClock.now() - since
             if (ageMs < LEAK_GUARD_MS) {
                 logger.atDebug {
                     message = "Engine destroy deferred (in-flight=${counter.get()}): $key"

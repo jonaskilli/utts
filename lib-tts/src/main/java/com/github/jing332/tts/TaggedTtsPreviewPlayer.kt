@@ -15,11 +15,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
+import com.github.jing332.tts.util.ActiveTimeoutException
+import com.github.jing332.tts.util.withActiveTimeout
+import com.github.jing332.tts.util.withActiveTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 
 /** 试听会话状态：合成中(…) / 已出声播放中(■) / 空闲(▶)；与角色管理v9/v10按钮时机对齐 */
 enum class PreviewState { IDLE, SYNTHESIZING, PLAYING }
@@ -112,7 +113,7 @@ object TaggedTtsPreviewPlayer {
                 //（串行插件 key 只含 pluginId，两路共用同一实例）。该改法已回退。
                 // 残留：连点三次的极窄窗口仍可能与更早那笔撞单飞锁，靠外层重试链自愈；
                 // 真解（关闭时让 JS 侧收到错误 / 引擎内等忙标志放开）记在挂起清单。
-                kotlinx.coroutines.withTimeoutOrNull(PREVIEW_JOIN_TIMEOUT_MS) {
+                withActiveTimeoutOrNull(PREVIEW_JOIN_TIMEOUT_MS) {
                     previous?.join()
                 }
                 try {
@@ -142,7 +143,7 @@ object TaggedTtsPreviewPlayer {
                         return@launch
                     }
 
-                    val stream = withTimeout(PREVIEW_TIMEOUT_MS) {
+                    val stream = withActiveTimeout(PREVIEW_TIMEOUT_MS) {
                         provider.getStream(
                             resolved.providerParams(text, PREVIEW_TIMEOUT_MS),
                             resolved.configuration.source,
@@ -200,7 +201,7 @@ object TaggedTtsPreviewPlayer {
                         _state.value = PreviewState.PLAYING
                         audioPlayer.play(bytes, sampleRate, composedSpeed, 1f, composedPitch)
                     }
-                } catch (e: TimeoutCancellationException) {
+                } catch (e: ActiveTimeoutException) {
                     // 合成真超时（10-05 修：它属于 CancellationException 子类，原先被
                     // 下面的通用取消分支静默吞掉——用户等 30 秒后毫无反馈，像死了一样）。
                     // 仅当本会话仍是当前会话时才报，被新试听顶替时不打扰
