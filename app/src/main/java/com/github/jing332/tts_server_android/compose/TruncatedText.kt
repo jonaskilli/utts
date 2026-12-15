@@ -11,6 +11,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import com.github.jing332.common.utils.isDisplayNameSeparator
 
 /**
  * **按完整字符截断**的 AnnotatedString 文本（11-10 用户令，反复强调「不要省略号，
@@ -94,15 +95,11 @@ private fun trimTrailingSeparators(plain: String, cutEnd: Int): Int {
     var end = cutEnd
     while (end > 0) {
         val c = plain[end - 1]
-        if (!isNameSeparator(c)) break
+        if (!isDisplayNameSeparator(c)) break
         end--
     }
     return if (end > 0) end else cutEnd
 }
-
-/** 显示名里的「段分隔符」：切在它上面才算落在段边界（与 [trimTrailingSeparators] 同一集合）。 */
-private fun isNameSeparator(c: Char): Boolean =
-    c.isWhitespace() || c in "|｜·・,，、.。:：;；-—–~～/\\_*+#'\"“”‘’()（）[]【】<>《》"
 
 /**
  * 12-15 用户令：宽度截断落点若**砍在段中间**，把这一整段丢掉，只留前面完整的段。
@@ -122,9 +119,9 @@ private fun isNameSeparator(c: Char): Boolean =
  */
 private fun dropPartialTailSegment(plain: String, cutEnd: Int): Int {
     if (cutEnd >= plain.length) return cutEnd
-    if (isNameSeparator(plain[cutEnd])) return cutEnd
+    if (isDisplayNameSeparator(plain[cutEnd])) return cutEnd
     var p = cutEnd - 1
-    while (p >= 0 && !isNameSeparator(plain[p])) p--
+    while (p >= 0 && !isDisplayNameSeparator(plain[p])) p--
     if (p <= 0) return cutEnd
     val end = trimTrailingSeparators(plain, p)
     return if (end > 0) end else cutEnd

@@ -320,8 +320,20 @@ fun String.limitByDisplayWidth(budget: Int = 8): String {
     return out.ifEmpty { substring(0, minOf(length, 1)) }
 }
 
-/** [limitByNameWidth] 认定的「段分隔符」：竖线（性别标注）与间隔点。 */
-private const val NAME_SEGMENT_SEPS = "｜|·・"
+/**
+ * 显示名的「段边界」字符（12-15 统一，唯一出处）。
+ *
+ * 12-06 起只认竖线/间隔点（`｜|·・`），12-15 用户实拍「爱小川-对话男」「爱小荷-阅读女声-大模」
+ * 后扩到**整套分隔与尾符号**：连字符、空白、斜线、逗号、括号、引号等都算段界。
+ *
+ * 为什么要和角色列表共用一套：同一件事（显示名被切断时丢掉半截段）在两处必须同一判据，
+ * 否则「爱小川-对话男青年53」在日志里留半截、在角色卡里只剩「爱小川」——用户会当成两个 bug。
+ * 容器不同只决定**切在哪**（日志=字数预算、角色卡=实测像素宽），不决定**怎么退**。
+ *
+ * 判据只看“这个字是不是段界”，不看它本身好不好看；完整段一律不受影响。
+ */
+fun isDisplayNameSeparator(c: Char): Boolean =
+    c.isWhitespace() || c in "|｜·・,，、.。:：;；-—–~～/\\_*+#'\"“”‘’()（）[]【】<>《》"
 
 /** [limitByNameWidth] 认定的成对括号：全角 + 半角。 */
 private val NAME_BRACKET_PAIRS = listOf('（' to '）', '(' to ')')
@@ -348,7 +360,8 @@ private val NAME_BRACKET_PAIRS = listOf('（' to '）', '(' to ')')
  *
  * ## 三步（顺序不能换）
  * ① 按显示宽度取候选；**放得下就原样返回**（完整括号、完整竖线段一律不动）。
- * ② 竖线/间隔点：候选最后一段若在原文里还没到头（被切断），整段连同分隔号丢掉。
+ * ② 段界（12-06 只有竖线/间隔点，12-15 起见 [isDisplayNameSeparator]：连字符、空白、
+ *    斜线、逗号、括号…一律算段界）：候选最后一段若在原文里还没到头（被切断），整段连同段界丢掉。
  * ③ 括号：候选里出现**没闭合**的括号（被切断），从这个括号起整段丢掉。
  * ④ 清末尾悬空符号；**不补省略号**（与插件名口径一致，10-06 定案）。
  *
@@ -391,13 +404,14 @@ fun String.limitByNameWidth(charBudget: Int = 15): String {
     // 少了它会把完整括号/完整竖线段也一起砍掉。
     if (out.length >= length) return this
 
-    // ② 竖线/间隔点：被切断的那一段整段丢掉（反复直到最后一段是完整的）
+    // ② 段界（竖线/间隔点/连字符/空白…，见 isDisplayNameSeparator）：
+    //    被切断的那一段整段丢掉（反复直到最后一段是完整的）
     fun segmentEnd(from: Int): Int {
-        for (i in from until length) if (this[i] in NAME_SEGMENT_SEPS) return i
+        for (i in from until length) if (isDisplayNameSeparator(this[i])) return i
         return length
     }
     while (true) {
-        val p = out.indexOfLast { it in NAME_SEGMENT_SEPS }
+        val p = out.indexOfLast { isDisplayNameSeparator(it) }
         if (p <= 0) break
         val shown = out.substring(p + 1)
         val whole = substring(p + 1, segmentEnd(p + 1))
