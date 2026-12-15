@@ -2503,6 +2503,9 @@ internal fun LogScreen(
     //
     // ⚠️ 匹配在 remember(list, playingSnapshot) 里做：日志每秒追加，重算成本
     // O(n)，n≈几百行可接受；不能用 derivedStateOf（playingSnapshot 非快照态对象）。
+    // 12-15 诊断（用户实报「朗读声音正常，但高亮固定缺某一段」）：记住上次打日志的段号，
+    // 同一段只打一条，避免每帧刷屏。只写日志，不改任何行为；定位到原因后连同本条一起删。
+    val playingDiagLastSeg = remember { intArrayOf(-1) }
     val playingMatch = remember(builtGroups, renderList, playingSnapshot) {
         val snap = playingSnapshot
         if (snap == null || !snap.playing) {
@@ -2619,7 +2622,33 @@ internal fun LogScreen(
                     listItem = builtGroups.listItemFor(anchorIdx),
                     entryIndexes = litIdxList.toSet(),
                 )
-            } else null
+            } else {
+                // 12-15 诊断：正在念的段在列表里没锚到任何卡。
+                // 打出「快照关键字段 + 三类候选计数」，一眼能看出卡在哪一步被判掉：
+                //   sameSeg=0 ⇒ 段号对不上（U阅 上报或日志解析口径问题）；
+                //   sameSeg>0 但 sameCh=0 ⇒ 章名不同源；
+                //   sameSeg>0、sameCh>0、bold>0 却仍为 0 ⇒ 候选为空另有原因（筛选/归组）。
+                if (playingDiagLastSeg[0] != snap.segIndex) {
+                    playingDiagLastSeg[0] = snap.segIndex
+                    val sameSeg = renderList.count { it.paraIndex == snap.segIndex }
+                    val sameCh = renderList.count {
+                        sameChapterTitle(it.chapterTitle, snap.chapterTitle)
+                    }
+                    val both = renderList.count {
+                        it.paraIndex == snap.segIndex &&
+                            sameChapterTitle(it.chapterTitle, snap.chapterTitle) &&
+                            boldBodyOf(it).isNotEmpty()
+                    }
+                    android.util.Log.w(
+                        "PlayingMatch",
+                        "未锚定 seg=${snap.segIndex} ch='${snap.chapterTitle}' " +
+                            "text='${snap.segText.take(8)}' sub=${snap.subIndex} pen=${snap.penCount} " +
+                            "sameSeg=$sameSeg sameCh=$sameCh both=$both list=${renderList.size} " +
+                            "entryIdx=${entryIdxList2.size} lastRound=${lastRound.size}"
+                    )
+                }
+                null
+            }
         }
     }
 
