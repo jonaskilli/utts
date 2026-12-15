@@ -852,8 +852,22 @@ class TtsLogViewModel : ViewModel() {
                 rewriteFiltered(file, hit)
             } finally {
                 runCatching {
+                    // ⚠️ 12-16 修「删掉某本书的日志后，之后朗读日志不再生成」：
+                    // `app.stop()` 会连带把 rollingPolicy / triggeringPolicy 一起停掉
+                    // （RollingFileAppender.stop 里各调用一次 stop()），而
+                    // RollingFileAppender.start() 第一步就检查 triggeringPolicy.isStarted()，
+                    // 没启动就直接 return（WARN "TriggeringPolicy has not started.
+                    // RollingFileAppender will not start"）⇒ 挂回去的 appender 仍是 stopped 状态，
+                    // 之后每条 system_tts 日志都被丢弃，system_tts.log 永远停在删除那一刻。
+                    // 按 logback 正常装配顺序：先把两个 policy 重新 start()，再 start() appender。
+                    // （JVM 上用 logback 1.5.7 复现：不先起 policy 时 app.isStarted 仍为 false、
+                    // 重写后的文件 0 字节；先起 policy 后 true、"after" 行正常落盘。）
+                    val rfa = app as? ch.qos.logback.core.rolling.RollingFileAppender<*>
+                    rfa?.rollingPolicy?.takeIf { !it.isStarted }?.start()
+                    rfa?.triggeringPolicy?.takeIf { !it.isStarted }?.start()
                     app.start()
                     root.addAppender(app)
+                    if (!app.isStarted) Log.e(TAG, "SystemTTS appender 重启后仍未启动")
                 }.onFailure { Log.e(TAG, "重新挂回 SystemTTS appender 失败: ", it) }
             }
         }.onFailure { Log.e(TAG, "rewriteMainFiltered: ", it) }
