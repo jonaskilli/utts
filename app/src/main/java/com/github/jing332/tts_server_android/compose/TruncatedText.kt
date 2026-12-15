@@ -62,7 +62,13 @@ fun TruncatedAnnotatedText(
         // 让文字停在上一个完整词上。
         // ⚠️ 只在"确实截断了"的分支里做，未截断时原样返回（名字本身以 · 结尾等是用户数据，不动）。
         val trimmedEnd = trimTrailingSeparators(plain, cutEnd)
-        text.subSequence(0, if (trimmedEnd > 0) trimmedEnd else cutEnd)
+        val safeEnd = if (trimmedEnd > 0) trimmedEnd else cutEnd
+        // 12-15 用户令（实拍「爱小川-对话男」/「爱小荷-阅读女声-大模」）：
+        // **后半截没显示全，就只显示前半截**——别留半段。「可以仿照插件名的处理方式」。
+        // 与 12-06 日志显示名的 limitByNameWidth 同一口径（只丢"显示不全"的段，
+        // 放得下的完整段原样保留），区别只在那边按字数预算、这边按像素量宽。
+        val finalEnd = dropPartialTailSegment(plain, safeEnd)
+        text.subSequence(0, finalEnd)
     }
     Text(
         text = shown,
@@ -88,9 +94,38 @@ private fun trimTrailingSeparators(plain: String, cutEnd: Int): Int {
     var end = cutEnd
     while (end > 0) {
         val c = plain[end - 1]
-        val isTail = c.isWhitespace() || c in "|｜·・,，、.。:：;；-—–~～/\\_*+#'\"“”‘’()（）[]【】<>《》"
-        if (!isTail) break
+        if (!isNameSeparator(c)) break
         end--
     }
+    return if (end > 0) end else cutEnd
+}
+
+/** 显示名里的「段分隔符」：切在它上面才算落在段边界（与 [trimTrailingSeparators] 同一集合）。 */
+private fun isNameSeparator(c: Char): Boolean =
+    c.isWhitespace() || c in "|｜·・,，、.。:：;；-—–~～/\\_*+#'\"“”‘’()（）[]【】<>《》"
+
+/**
+ * 12-15 用户令：宽度截断落点若**砍在段中间**，把这一整段丢掉，只留前面完整的段。
+ *
+ * 用户原话：「比如爱小川-对话男xxx，后半截没显示全就应该只显示爱小川；
+ * 还有爱小荷-阅读女声，后面的显示不全不应该要。可以仿照插件名的处理方式」。
+ *
+ * 判据只看「落点后面那个字符是不是分隔符」：
+ * - 是分隔符（含结尾已被 [trimTrailingSeparators] 退掉分隔符的情形）⇒ 前面的部分刚好是
+ *   一段完整的，保留，与改前逐字节一致；
+ * - 不是分隔符 ⇒ 当前这一段是半截，退到上一个分隔符之前，再把新的结尾符号清一遍。
+ *
+ * 保护：
+ * - `cutEnd >= plain.length`（没截断）不动；
+ * - 退回后为空（整串只有一段且没有分隔符，或分隔符就在开头）时保留原落点——
+ *   宁可留半段，也不能把有名字的框显示成空框。
+ */
+private fun dropPartialTailSegment(plain: String, cutEnd: Int): Int {
+    if (cutEnd >= plain.length) return cutEnd
+    if (isNameSeparator(plain[cutEnd])) return cutEnd
+    var p = cutEnd - 1
+    while (p >= 0 && !isNameSeparator(plain[p])) p--
+    if (p <= 0) return cutEnd
+    val end = trimTrailingSeparators(plain, p)
     return if (end > 0) end else cutEnd
 }
