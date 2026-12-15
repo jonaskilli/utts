@@ -1397,7 +1397,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 // 英文/符号能多显示约一倍字母），且**只丢"显示不全"的段**：
                 // 半截竖线（｜女）、半截括号（(P）一律整段不要，放得下的完整段原样保留。
                 // 用户原话：「分隔号或者括号或分隔点后的内容显示不全就不要了，显示全的保留」
-                //「（pro）只显示（p 这肯定不允许」。旧口径走按码点截的 limitDisplayLength，
+                //「（pro）只显示（p 这肯定不允许」。旧口径走按码点截的 limitDisplayLength（12-15 已删），
                 // 会把「苏苏老师-Pro+｜女｜成熟知性｜…」切成只剩「苏苏老师-Pro+｜女」这种
                 // 被切断的段，且中英一视同仁浪费宽度。
                 val tagName = config.speechInfo.tagName.trim().replace('|', '｜')
@@ -1490,7 +1490,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 11-10 二十五改（用户令「英文应该能显示 8 个字母，后面是特殊符号的也不要显示；
                         // 其他地方的插件名也这样处理，比如日志等」）：
                         // 截取口径从「码点 4」改为**按显示宽度 8**（中文 4 字 / 英文 8 字母 / 混排按实宽）。
-                        // 原 limitDisplayLength(4) 对中英一视同仁，英文只显示 4 个字母、宽度浪费一半；
+                        // 原 limitDisplayLength(4)（12-15 已删）对中英一视同仁，英文只显示 4 个字母、宽度浪费一半；
                         // 且「剪映（需填变量）」会被切成「剪映（需」以外的怪形状。
                         // 11-10 再改（用户令「遇到括号或者其他符号后面跟的内容就直接留前面的」）：
                         // limitByDisplayWidth 改为**遇符号即切**——剪映_v12→剪映、讯飞（Pro）→讯飞；
@@ -1512,6 +1512,38 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // 是否「源错误」（插件/JS 引擎抛出的错，即朗读源本身的问题）：10-12 用于给失败条选首行文案
     //（源错误：… / 获取失败：…）。判据=cause 链里出现 Rhino 的异常类型——插件调用经
     // JavaException/EvaluatorException 桥上来，应用层归因（解析/超时/网络）不会带这两类
+    //
+    // 11-22 02:4x（用户实报「源错误：NetUnknownHostException：…」，问「这俩失败啥意思」）：
+    // **网络类异常即使跨了 JS 边界也不算源错误**。
+    //
+    // 现场：纳米AI36 插件在 JS 里调 JsNet.httpPost → drake 抛 NetUnknownHostException →
+    // 异常往上传时被 Rhino 包成 JavaException ⇒ 按旧判据 `org.mozilla.javascript` 命中
+    // ⇒ 首行写成「源错误」。可这是**手机 DNS 解析失败**（api.so.n.cn 解析不了），
+    // 跟「朗读源（插件）坏了」是两回事——用户看到「源错误」会去查插件配置，方向全错。
+    //
+    // 判据：先认网络故障，直接返回 false（走「获取失败」）。网络故障清单与 friendlyCause
+    // 的归因一一对应（java.net.* + drake 的 Net* 类名），两处必须同口径。
+    //
+    // ===== 11-22 03:3x（用户拍板「是否算源错误你定吧」）：引擎失效 → 源错误 =====
+    //
+    // 用户原话「我都不知道啥是源错误」——说明这个二分本身没解释清楚。先把口径写明白：
+    //   · 源错误   = **朗读源（插件/引擎）自己坏了**。删掉重试不会好，要去看插件配置/换音色。
+    //   · 获取失败 = **应用层归纳的故障**（网络/超时/返回格式）。多数重试一下就好。
+    // 二分的目的只有一个：告诉用户该去查什么。所以判据不该是技术性的「有没有跨 Rhino」，
+    // 而该是「这个错重试会不会自愈」。
+    //
+    // 据此把两类**引擎失效**并入源错误（此前都走「获取失败」，方向带偏）：
+    //   ① `Object PluginJS not found`（TtsPluginEngineV2.pluginJsObj）——插件 JS 对象没了，
+    //      引擎实例失效，重试拿到同一个脏实例仍会失败；
+    //   ② `Engine not initialized: <pluginId>`（PluginTtsProvider.getStream）——
+    //      provider 的 mEngine 为 null，同样实例级失效。
+    // 11-15 整章无声那次就是这样：13 个插件全报 PluginJS not found，却标成「获取失败」，
+    // 排查时先去查了网络与密钥，绕了很久（归档 011 有记录）。
+    //
+    // 实现上用**消息文本**判（这两条都是 `IllegalStateException`，类名区分不出来），
+    // 判据收得很紧：必须同时命中 `IllegalStateException` + 上面两条固定文案之一，
+    // 避免把插件自己抛的同名文本误判（插件异常经 Rhino 包装，simpleName 是 JavaException，
+    // 但消息里可能抄了同样的字——所以额外要求 cause 链里**没有** Rhino 包装层之外的业务异常）。
     private fun isSourceError(t: Throwable?): Boolean {
         var cur = t
         var depth = 0
