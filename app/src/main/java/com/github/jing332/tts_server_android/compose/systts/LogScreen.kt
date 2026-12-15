@@ -107,6 +107,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
@@ -114,7 +115,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.text.HtmlCompat
 import com.github.jing332.tts_server_android.compose.theme.isAppInDarkTheme
-import com.github.jing332.tts_server_android.compose.theme.SegNumberFont
 import com.github.jing332.tts_server_android.compose.theme.AppShapes
 import com.github.jing332.common.LogEntry
 import com.github.jing332.common.LogLevel
@@ -3951,31 +3951,37 @@ internal fun LogScreen(
                                         modifier = Modifier.padding(start = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                    // 12-15 用户选方案 C3（细化预览「日志卡右侧段号细化-20261215」）：
-                                    // 保留 IBM Plex Mono 12sp/Medium（字体、字号、位置、喇叭都不动），
-                                    // 只拆颜色与字重：分子 500 Medium + onSurface 深色，分母
-                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰（SegNumberFont 只打包了
-                                    // 500 单个字重，分母的「淡/轻」由这抹淡灰承担，不另换字体）。
-                                    // 让当前段号比左侧时间更突出，同时总数仍一眼可读。
+                                    // 12-15 用户定稿（预览里 C3 的回退等宽字形效果）：
+                                    // 段号 12sp **系统字体**（FontFamily.Default，中文系统默认 sans）
+                                    // + 分子 500 Medium/onSurface 深色，分母
+                                    // onSurfaceVariant.copy(alpha=0.55) 淡灰。
+                                    // 背景：预览未内嵌 IBM Plex Mono、浏览器回退成系统等宽，用户看中那个
+                                    // 效果；真机 SegNumberFont 是 36dp 等宽、占位偏大，换系统字体约 32dp。
+                                    // C1 用 600 被用户嫌分子太重，定稿改 500。
+                                    // 只动字体与颜色 span；字号(LOG_AUX_SIZE)、位置、喇叭都不动。
                                     // 无分母（旧日志没带 paraTotal）时只有分子用深色。
                                     // 分子/分母以最后一个 '/' 分段；有笔序「17（1）/97」时分子整体含括号。
+                                    val segFontFamily = FontFamily.Default
                                     val segSlash = segText.lastIndexOf('/')
                                     val segStyled = buildAnnotatedString {
                                         if (segSlash > 0) {
                                             withStyle(
                                                 SpanStyle(
+                                                    fontFamily = segFontFamily,
                                                     fontWeight = FontWeight.Medium,
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
                                             ) { append(segText.substring(0, segSlash)) }
                                             withStyle(
                                                 SpanStyle(
+                                                    fontFamily = segFontFamily,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                                                 )
                                             ) { append(segText.substring(segSlash)) }
                                         } else {
                                             withStyle(
                                                 SpanStyle(
+                                                    fontFamily = segFontFamily,
                                                     fontWeight = FontWeight.Medium,
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
@@ -4046,7 +4052,9 @@ internal fun LogScreen(
                                         text = segStyled,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontSize = LOG_AUX_SIZE,
-                                        fontFamily = SegNumberFont,
+                                        // 12-15 定稿：段号改系统字体（见上方注释）；Text 级 fontFamily
+                                        // 只作兜底，逐段样式已由 SpanStyle 指定。
+                                        fontFamily = FontFamily.Default,
                                         // 12-15 方案 C3：颜色逐段由 SpanStyle 指定（分子深、分母淡），
                                         // Text 级 color 退为兜底，不再整段同色。
                                         color = MaterialTheme.colorScheme.onSurface,
