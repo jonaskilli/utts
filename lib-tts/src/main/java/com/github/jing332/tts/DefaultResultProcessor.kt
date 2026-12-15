@@ -49,7 +49,6 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import kotlin.jvm.Throws
-import kotlin.system.measureTimeMillis
 
 internal class DefaultResultProcessor(
     private val context: SynthesizerContext,
@@ -102,7 +101,7 @@ internal class DefaultResultProcessor(
          * 12-10 夜：**读流**独立超时相对「设置页请求超时」的让位量（毫秒）。
          *
          * 读流（`ins.readBytes()`）是阻塞读，插件不写字节时无人能打断它——原来只有外层
-         * `withTimeout(本笔预算)` 能收场，而那已经到点了，retry/兜底一次都轮不到。
+         * `withActiveTimeout(本笔预算)` 能收场，而那已经到点了，retry/兜底一次都轮不到。
          * 真机两笔 0 字节（19984ms / 19843ms）就是这样白等满 20 秒的。
          * 让出 5 秒后：读流先超时 → 干净失败 → 外层还有余量跑重试/兜底。
          */
@@ -112,11 +111,11 @@ internal class DefaultResultProcessor(
         private const val MIN_READ_TIMEOUT_MS = 8_000L
 
         /**
-         * 12-11：watchdog 到点 close 之后，`withTimeoutOrNull` 再给的收场余量（毫秒）。
+         * 12-11：watchdog 到点 close 之后，`withActiveTimeoutOrNull` 再给的收场余量（毫秒）。
          *
          * close 是**异步唤醒**：`JsBridgeInputStream.close` 只是 notifyAll，被唤醒的
          * `read()` 还要回到 readBytes 循环里再走一轮才能返回。给它一点余量，让
-         * 「靠 close 收场」成为常规路径，而不是又落回「外层 withTimeout 到点才收场」
+         * 「靠 close 收场」成为常规路径，而不是又落回「外层预算到点才收场」
          * ——后者报出来的预算数字是外层的，排查时会指错方向。
          */
         private const val READ_TIMEOUT_GRACE_MS = 800L
@@ -290,7 +289,7 @@ internal class DefaultResultProcessor(
         // ===== 12-09 夜（真机 18:40 段62 整条链 5 分钟静音的正解）=====
         // 现象：千问那笔 socket 连上后一个字节都没写出（插件侧单 socket+全局回调+零超时，
         // 并发时被上一笔的 restart/共享标志吞掉）。而取流是在**锁内**做的 readBytes，
-        // 阻塞读没有挂起点：外层 withTimeout 到点只把协程标记成已取消，打断不了这次读，
+        // 阻塞读没有挂起点：外层 withActiveTimeout 到点只把协程标记成已取消，打断不了这次读，
         // 于是 finally 的 unlock 永远轮不到 ⇒ 进程级全局解码锁被永久占用，
         // 之后每一笔都停在等锁（日志：18:40:52.490 起再无 req= / speed apply），
         // 段段空音频，一路哑到重启 App。
@@ -765,7 +764,7 @@ internal class DefaultResultProcessor(
                 logger.debug { "readBytes begin: kind=${ins.javaClass.simpleName}" }
                 // ===== 12-10 夜（用户实报「等满 20 秒才失败，白等一次重试」）=====
                 // 读流原来**没有任何独立超时**：`ins.readBytes()` 是阻塞读，
-                // 插件不写字节就一直挂着，唯一能打断它的是外层 `withTimeout(fetchBudgetMs)`。
+                // 插件不写字节就一直挂着，唯一能打断它的是外层 `withActiveTimeout(fetchBudgetMs)`。
                 // 而外层判的是「本笔总预算」（设置页 20s），到点直接整笔判死 ⇒
                 // retry()/兜底分支还没轮到就被取消。真机铁证（12-10 23:16 场次两笔）：
                 //   readBytes done: size=0, cost=19984ms   ← 等了整整 20 秒，一个字节都没来
@@ -784,7 +783,7 @@ internal class DefaultResultProcessor(
                 //   · 全份 debug.log 里没有一条 `readBytes 超时 15000ms`；
                 //   · 抛出来的仍是外层那份 `Timed out waiting for 19982 ms`。
                 // 成因是本文件 12-09 那条注释自己写过的：**阻塞读没有挂起点**。
-                // `withTimeoutOrNull(N) { it.readBytes() }` 到点只是给协程打上「已取消」，
+                // `withActiveTimeoutOrNull(N) { it.readBytes() }` 到点只是给协程打上「已取消」，
                 // 打断不了正卡在 `read()` 里的线程；协程要等 `read()` 自己返回才能看到取消。
                 // 而插件这个 JsBridgeInputStream 的上游不写字节，`read()` 就永不返回
                 // ⇒ 15s 那层的取消永远没有落点，一路耗到外层 20s 才由**关流**收场，
@@ -834,7 +833,11 @@ internal class DefaultResultProcessor(
                 val READ_TIMEOUT_CLAIMED = 1
                 val READ_FINISHED = 2
                 val readState = java.util.concurrent.atomic.AtomicInteger(READ_READING)
-                val cost = measureTimeMillis {
+                // 12-15：改 ActiveClock 计时——原来用 measureTimeMillis（墙钟），
+                // 读流期间撞进程冻结会把「获取成功 · X.Xs」印成几千秒，
+                // 与「冻结不计入」的口径冲突（用户已经为 5699s 报过一次）。
+                val costStartMs = ActiveClock.now()
+                val cost = run {
                     // watchdog：到点**先 close 底层流**（唯一能打断阻塞读的手段），再置状态。
                     // UNDISPATCHED：起协程的那一刻就进 block，保证 delay 已真正挂上。
                     val watchdog =
@@ -873,6 +876,7 @@ internal class DefaultResultProcessor(
                     }
                     // 已认领超时 ⇒ 关流引发的异常属于「我们自己打断」，不当作真错误上抛
                     if (readState.get() != READ_TIMEOUT_CLAIMED) readError?.let { throw it }
+                    ActiveClock.now() - costStartMs
                 }
                 // 判失败：外层 null（取消没落到读上）或 watchdog 已认领超时。
                 // ⚠️ 不能只判 null：watchdog 关流后 read() 会返回 -1，readBytes 可能正常返回

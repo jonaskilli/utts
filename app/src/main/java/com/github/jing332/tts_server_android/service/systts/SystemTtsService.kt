@@ -1838,8 +1838,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         // 就是 20s 的引擎闸砍的，60s 一次都没用上——用户直接问「20.1s 超时，
                         // 怎么写着 60s」。现在 budgetMs 填的就是那道闸，标签随之改成「单次上限」。
                         // 整段剩余仍印在后面（0 = 无段上下文，不印），两个数都是实际值。
+                        // 12-15：超时判定是 250ms 轮询，实际判死会比上限晚 ≤0.25s。
+                        // 若把「20.1s（单次上限 20s）」这种并排印出来，正是用户
+                        // 12-10/12-11 两次点名过的「两个数对不上」。小幅超出按上限印，
+                        // 大幅超出（>1s）说明判死的是另一道更早的闸，如实印。
+                        val shownElapsedMs =
+                            if (e.elapsedMs > e.budgetMs && e.elapsedMs - e.budgetMs <= 1_000L)
+                                e.budgetMs
+                            else e.elapsedMs
                         val head = "超时：" +
-                            String.format(java.util.Locale.US, "%.1fs", e.elapsedMs / 1000.0) +
+                            String.format(java.util.Locale.US, "%.1fs", shownElapsedMs / 1000.0) +
                             "（单次上限 " +
                             String.format(java.util.Locale.US, "%.0fs", e.budgetMs / 1000.0)
                         val frozenPart =

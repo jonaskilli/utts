@@ -121,9 +121,11 @@ open class PluginTtsProvider(
             // 每次重建 1~4 秒，期间新请求只能排队 —— 用户体感就是"跳段后要等一下才出声"。
             //
             // 折中：按取消的**来路**分档，只对"脏风险高"的那类作废引擎。
-            //   · 超时（TimeoutCancellationException，withTimeout 抛出，它是
+            //   · 超时（12-15 起是 ActiveTimeoutException，withActiveTimeout 抛出，
             //     CancellationException 的子类）→ 插件本身处理慢/卡住，引擎内部
             //     状态高度可疑：**照旧作废重建**，与旧行为完全一致。
+            //     ⚠️ 外层笔/段预算到点时取消儿子任务用的是私有 ActiveTimeoutSignal，
+            //     **不在 isActiveTimeout 白名单里** ⇒ 那条路走下面的「其它取消」，不销毁引擎。
             //   · 其它取消 = 用户主动停止/翻页/跳段、U阅 stop()、破窗重发 →
             //     这是我们自己的调度掐断的，插件通常停在干净位置：**只重置 state，
             //     保留引擎**，下一笔直接用，省掉 1~4 秒重建。
@@ -135,8 +137,8 @@ open class PluginTtsProvider(
             // 想恢复旧行为（一律作废）：删掉下面的 isTimeout 判断，回到无条件 removeEngine。
             val isTimeout = e.isActiveTimeout()
             // 12-11 复核 P5：本 provider 只会在「内层（引擎/插件）自己超时」时收到
-            // TimeoutCancellationException；若**外层**预算先到（段尾那种 outer<3s 的笔），
-            // 传进来的是普通取消 ⇒ 原来那行 WARN 不会打，debug.log 里就没有配对数值。
+            // 超时异常；若**外层**预算先到（段尾那种 outer<3s 的笔），传进来的是普通取消
+            // ⇒ 超时那行 WARN 不会打，debug.log 里就没有配对数值。
             // 这里补一行 DEBUG（不打 WARN，避免把「外层收尾」误报成插件超时）。
             if (!isTimeout) logger.debug {
                 "getAudio 被取消 ${ActiveClock.now() - t0}ms" +

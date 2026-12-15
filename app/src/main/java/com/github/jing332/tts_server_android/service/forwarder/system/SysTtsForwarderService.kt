@@ -77,7 +77,10 @@ class SysTtsForwarderService(
 
                 // 使用Android系统TTS(与 hunyuan 上游行为一致: engine 直接透传, 非法引擎名由系统回退默认)
                 return withContext(NonCancellable) {
-                    withActiveTimeoutOrNull(130000L) {
+                    // failed=true 表示「块自己判了失败并返回 null」，用来跟「130s 到点」区分：
+                    // 两者都是 null，不能混为一谈（否则失败会被误报成超时）。
+                    var failed = false
+                    val file = withActiveTimeoutOrNull(130000L) {
                         Log.d(TAG, "android tts init: ${params.engine}")
                         sendLog(com.github.jing332.common.LogLevel.DEBUG, "初始化引擎: ${params.engine}")
                         androidTts.init(params.engine)
@@ -99,11 +102,22 @@ class SysTtsForwarderService(
                         )
 
                         result.onFailure {
+                            failed = true
                             Log.e(TAG, "获取音频失败: $it")
                             sendLog(com.github.jing332.common.LogLevel.ERROR, "获取音频失败: $it")
                             return@withActiveTimeoutOrNull null
                         }.value
                     }
+                    // 12-15 复核：以前 130s 到点没人说一声，调用方只看到 null，
+                    // 与「获取失败」混在一起、无法区分。补一条明确留痕。
+                    if (file == null && !failed) {
+                        Log.e(TAG, "获取音频超时：130s 内未完成（含初始化+合成）")
+                        sendLog(
+                            com.github.jing332.common.LogLevel.ERROR,
+                            "获取音频超时：130s 内未完成（含初始化+合成）"
+                        )
+                    }
+                    file
                 }
             }
 
