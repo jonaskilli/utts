@@ -76,7 +76,6 @@ import com.github.jing332.tts_server_android.compose.TruncatedAnnotatedText
 import com.github.jing332.tts_server_android.compose.systts.role.softFillBarColor
 import com.github.jing332.tts_server_android.compose.theme.pluginChipColor
 import com.github.jing332.common.utils.limitByNameWidth
-import com.github.jing332.common.utils.limitDisplayLength
 import com.github.jing332.common.utils.toParamText
 import com.github.jing332.compose.widgets.AppSelectionDialog
 import com.github.jing332.database.dbm

@@ -111,7 +111,7 @@ internal fun Item(
     val limitNameLen by remember { AppConfig.limitNameLength }
     // 统一截断（12-06 改口径）：走 limitByNameWidth —— 按显示宽度限宽 + 只丢"显示不全"的段
     //（半截竖线「｜女」、半截括号「(P」一律整段不要），与日志/弹窗全站一口径。
-    // 旧实现走按码点截的 limitDisplayLength：中英一视同仁浪费宽度，且会留半截段。
+    // 旧实现走按码点截的 limitDisplayLength（12-15 已删）：中英一视同仁浪费宽度，且会留半截段。
     // 标记 emoji 拼在截断后名字后（同槽一起限长的口径见下 nameWithMarks）
     val limitedName = remember(name, limitNameLen) {
         if (limitNameLen == 0) name else name.limitByNameWidth(limitNameLen)

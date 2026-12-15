@@ -223,38 +223,6 @@ fun String.limitLength(max: Int): String {
 }
 
 /**
- * 显示名限长的统一截断（10-06 用户拍板默认 15 字，各处共享）：
- * 超长按**码点**取前 [max] 个（emoji/代理对不腰斩），再清尾——
- * ① 段回退：名字是 `主名 | 属性|属性` 结构时，截断落在最后一个竖线段中间
- *    会留半截尾巴（如「MINI_M」），回退到上一个段界；回退后剩余不足 6 字
- *    （信息太少）或正好切在段界（无残段）则不回退。
- *    半角 | 与全角｜都认——日志侧显示前会把半角转全角，其余处保持半角；
- * ② 剪掉悬空竖线/空格与切剩的半个代理对。
- * **不补省略号**（10-06 用户令：… 占一字宽，去掉可多显示一个字；截断落在
- * 段界上观感即"完整的短名"）。[suffix] 保留给确需提示截断的调用方。
- * 与旧 [limitLength] 的差异：旧版按 UTF-16 char 切、不清尾。
- */
-fun String.limitDisplayLength(max: Int, suffix: String = ""): String {
-    if (length <= max) return this
-    // 码点数守卫：emoji 占比高的字符串 UTF-16 长度会超 max、码点数却不足，
-    // 直接 offsetByCodePoints(0, max) 越界崩溃（JS 原型测试没暴露这坑）
-    if (codePointCount(0, length) <= max) return this
-    val cut = offsetByCodePoints(0, max)   // 按码点切，emoji 不腰斩
-    var head = substring(0, cut)
-    val lastBar = maxOf(head.lastIndexOf('|'), head.lastIndexOf('｜'))
-    if (lastBar > 0 && lastBar < head.length - 1) {
-        val kept = head.substring(0, lastBar)
-        if (kept.length >= 6) head = kept
-    }
-    head = head.trimEnd(' ', '|', '｜')
-    while (head.isNotEmpty() && Character.isHighSurrogate(head.last())) {
-        head = head.dropLast(1)
-    }
-    if (head.isEmpty()) head = substring(0, cut)
-    return head + suffix
-}
-
-/**
  * 插件名显示用的截断。**主规则是限宽**（空间有限），符号只是收尾规则。
  *
  * ## 预算（用户 11-10 定稿，别擅自改）
@@ -321,22 +289,71 @@ fun String.limitByDisplayWidth(budget: Int = 8): String {
 }
 
 /**
- * 显示名的「段边界」字符（12-15 统一，唯一出处）。
+ * 显示名的「段界」：切断点落在它上面，才算「这一段是完整的」（**唯一出处**）。
  *
  * 12-06 起只认竖线/间隔点（`｜|·・`），12-15 用户实拍「爱小川-对话男」「爱小荷-阅读女声-大模」
- * 后扩到**整套分隔与尾符号**：连字符、空白、斜线、逗号、括号、引号等都算段界。
+ * 后扩到连字符、空白、斜线、逗号、冒号、左括号。
  *
- * 为什么要和角色列表共用一套：同一件事（显示名被切断时丢掉半截段）在两处必须同一判据，
- * 否则「爱小川-对话男青年53」在日志里留半截、在角色卡里只剩「爱小川」——用户会当成两个 bug。
- * 容器不同只决定**切在哪**（日志=字数预算、角色卡=实测像素宽），不决定**怎么退**。
+ * 为什么日志（[limitByNameWidth]，字数预算）与角色列表（TruncatedAnnotatedText，实测像素）
+ * 必须共用一套：容器只决定**切在哪**，不决定**怎么退**。两套判据的后果是同一个名字在
+ * 日志里留半截、在角色卡里只剩前半段，用户会当成两个 bug。
  *
- * 判据只看“这个字是不是段界”，不看它本身好不好看；完整段一律不受影响。
+ * ## 哪些**不算**段界（12-15 复核补充，改之前先看）
+ * 只把「分隔两个语义段」的符号当段界，**词内符号不算**：
+ * - 英文点 `.`：`Mr.Wang`、`mr.wang` 里它是名字本体，切了只剩 `Mr`；
+ * - 撇号 `'`、引号：`O'Brien` 同理；
+ * - `+ # * ~`：`苏苏老师-Pro+` 的 `+` 是名字的一部分，不是分隔；
+ * - 右括号 `) ） ] 】`：它是**内容**，退掉就成了 `温柔桃子（经典版` 这种半截括号。
  */
-fun isDisplayNameSeparator(c: Char): Boolean =
-    c.isWhitespace() || c in "|｜·・,，、.。:：;；-—–~～/\\_*+#'\"“”‘’()（）[]【】<>《》"
+fun isNameSegmentBoundary(c: Char): Boolean =
+    c.isWhitespace() || c in "|｜·・-—–/／,，、:：;；！!？?（(【[《<「{"
 
-/** [limitByNameWidth] 认定的成对括号：全角 + 半角。 */
-private val NAME_BRACKET_PAIRS = listOf('（' to '）', '(' to ')')
+/** 退段界之后还可以继续退掉的悬空尾巴（段界 + 下划线与波浪号；**不含闭括号**）。 */
+private fun isSuspendedNameTail(c: Char): Boolean = isNameSegmentBoundary(c) || c in "_~～"
+
+/** 显示名里的成对括号（全角 + 半角；含书名号/方头括号这类常见的音色名写法）。 */
+private val NAME_BRACKET_PAIRS = listOf(
+    '（' to '）', '(' to ')', '【' to '】', '[' to ']', '《' to '》', '「' to '」', '{' to '}',
+)
+
+/**
+ * 显示名截断的「怎么退」——**唯一出处**。
+ *
+ * 调用方各自算好切断点 [cutEnd]（日志=字数预算、角色列表=实测像素），这里只回答
+ * 「保到哪个下标为止」。三步（顺序不能换）：
+ *
+ * ① **半截段整段丢**：落点后面那个字符不是段界 ⇒ 当前这一段被切断了 ⇒ 退到上一个段界之前。
+ *    用户原话：「爱小川-对话男xxx，后半截没显示全就应该只显示爱小川」。
+ *    找不到段界（整串一段，如 `微软翻译标准女声`）时保留原落点——宁可留半截，也不显示空框。
+ * ② **退掉悬空尾巴**：连续退掉段界/空白/下划线（`度小贤｜电台男主播｜资讯｜` 的尾竖线）。
+ *    闭括号不在退之列（12-15 复核实锤：退了就是半个括号）。
+ * ③ **半截括号整段丢**：保留部分里还有没闭合的左括号，从这个括号起整段丢掉
+ *    （用户 12-06 原话②「（pro）只显示（p 这肯定不允许」）。
+ *
+ * 返回 ≤ [cutEnd]，且不会为 0 以外的空串以外值；调用方按需再兜底。
+ */
+fun String.trimDisplayNameTail(cutEnd: Int): Int {
+    if (cutEnd <= 0) return 0
+    if (cutEnd >= length) return length
+    var end = cutEnd
+    // ① 半截段整段丢
+    if (!isNameSegmentBoundary(this[end])) {
+        var p = end - 1
+        while (p >= 0 && !isNameSegmentBoundary(this[p])) p--
+        if (p > 0) end = p
+    }
+    // ② 退悬空尾巴（含上一步退出来的连续段界）
+    while (end > 0 && isSuspendedNameTail(this[end - 1])) end--
+    // ③ 半截括号
+    for ((open, close) in NAME_BRACKET_PAIRS) {
+        val i = lastIndexOf(open, end - 1)
+        if (i >= 0) {
+            val tail = substring(i, end)
+            if (tail.count { it == open } > tail.count { it == close }) end = i
+        }
+    }
+    return if (end > 0) end else cutEnd
+}
 
 /**
  * 12-06：**显示名**（音色名）专用截断——按显示宽度限宽，只丢「显示不全」的段。
@@ -358,12 +375,11 @@ private val NAME_BRACKET_PAIRS = listOf('（' to '）', '(' to ')')
  * 内部换算成显示宽度 = charBudget × 2（一个全角字 = 2 宽）。这样中文仍是 N 字、
  * 英文/符号能多显示约一倍字母——正是用户要的「允许它有更多的字」。
  *
- * ## 三步（顺序不能换）
+ * ## 两步（顺序不能换）
  * ① 按显示宽度取候选；**放得下就原样返回**（完整括号、完整竖线段一律不动）。
- * ② 段界（12-06 只有竖线/间隔点，12-15 起见 [isDisplayNameSeparator]：连字符、空白、
- *    斜线、逗号、括号…一律算段界）：候选最后一段若在原文里还没到头（被切断），整段连同段界丢掉。
- * ③ 括号：候选里出现**没闭合**的括号（被切断），从这个括号起整段丢掉。
- * ④ 清末尾悬空符号；**不补省略号**（与插件名口径一致，10-06 定案）。
+ * ② 怎么退交给共享的 [trimDisplayNameTail]（段界见 [isNameSegmentBoundary]：
+ *    半截段整段丢、退悬空尾巴、半截括号整段丢）；**不补省略号**（与插件名口径一致，10-06 定案）。
+ *    角色列表的 TruncatedAnnotatedText 调同一个函数，只是把「切在哪」换成实测像素。
  *
  * ## 例子（预算 15 字 = 宽 30）
  * ```
@@ -404,43 +420,18 @@ fun String.limitByNameWidth(charBudget: Int = 15): String {
     // 少了它会把完整括号/完整竖线段也一起砍掉。
     if (out.length >= length) return this
 
-    // ② 段界（竖线/间隔点/连字符/空白…，见 isDisplayNameSeparator）：
-    //    被切断的那一段整段丢掉（反复直到最后一段是完整的）
-    fun segmentEnd(from: Int): Int {
-        for (i in from until length) if (isDisplayNameSeparator(this[i])) return i
-        return length
-    }
-    while (true) {
-        val p = out.indexOfLast { isDisplayNameSeparator(it) }
-        if (p <= 0) break
-        val shown = out.substring(p + 1)
-        val whole = substring(p + 1, segmentEnd(p + 1))
-        if (whole.length == shown.length) break
-        out = out.substring(0, p)
-    }
+    // ②③④ 怎么退交给共享实现 [trimDisplayNameTail]（段界丢半截段、退悬空尾巴、半截括号整段丢），
+    //      本函数只负责**切在哪**（字数预算）。角色列表用同一函数、只是切点换成实测像素。
+    out = substring(0, trimDisplayNameTail(out.length))
 
-    // ③ 括号被切断 → 从该括号起整段丢掉（半截括号绝对不允许：`(Pro)` 不能显示成 `(P`）
-    for ((open, close) in NAME_BRACKET_PAIRS) {
-        val i = out.lastIndexOf(open)
-        if (i >= 0) {
-            val tail = out.substring(i)
-            if (tail.count { it == open } > tail.count { it == close }) out = out.substring(0, i)
-        }
-    }
-
-    // ④ 代理对守卫：`for (c in this)` 是按 16-bit Char 迭代的，截断点可能正好落在
-    // emoji 中间，留下一个孤立的高位代理 ⇒ 渲染成乱码方块。与 limitDisplayLength
-    // 的守卫同款（StringUtils.kt:250）。
+    // ③ 代理对守卫：`for (c in this)` 是按 16-bit Char 迭代的，截断点可能正好落在
+    // emoji 中间，留下一个孤立的高位代理 ⇒ 渲染成乱码方块。
     // ⚠️ 同事的 limitByDisplayWidth 有同款缺陷，本次**没动它**——插件名极少带 emoji，
     // 改它属于另一笔口径变更，等需要时再说。
     while (out.isNotEmpty() && Character.isHighSurrogate(out.last())) {
         out = out.dropLast(1)
     }
 
-    // ⑤ 清末尾悬空符号
-    out = out.trimEnd(
-        ' ', '\u3000', '_', '-', '·', '|', '｜', '.', '。', ':', '：', ';', '；', '，', ',', '、'
-    )
     return out.ifEmpty { substring(0, minOf(length, 1)) }
 }
 
