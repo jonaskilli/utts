@@ -2407,16 +2407,20 @@ private fun CategoryChip(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(6.dp))
-            // 11-10：分类名同样去省略号、按整字截断（统一口径；分类名通常很短，
-            // 这里只是不再留 "…" 这条例外）
-            BoxWithConstraints {
-                TruncatedAnnotatedText(
-                    text = AnnotatedString(value.ifBlank { "—" }),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxWidth = maxWidth,
-                )
-            }
+            // 12-15 用户令「分类字段本来文字也短，没啥好截的，也不应该截」：
+            // 这里**不做截断**——分类名是固定枚举（女青年/男中年/旁白…最多 4 字），
+            // 灰底字段还有 104dp 最小宽，永远放得下；走截断只会在宽度紧张时把
+            // 「女青年」退成「女青」这种无意义结果。
+            // 兜底仍留 maxLines=1 + Clip：分类若是极长的自定义值，宁可裁在框外，
+            // 也不换行把 56dp 的行高顶破。
+            Text(
+                text = value.ifBlank { "—" },
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
             if (switchable) {
                 Spacer(Modifier.width(4.dp))
                 Icon(
