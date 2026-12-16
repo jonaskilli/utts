@@ -379,6 +379,57 @@ object CharacterRecordsFile {
         return changed
     }
 
+    /**
+     * 失效标签批量修复（12-17 用户令）：「分配失效」的唯一判据是——角色卡上的标签
+     * 在当前**启用配置集**里已经找不到任何一条（这正是角色列表显示「标签 + ⚠」的条件）。
+     * 只要还找得到，哪怕它换了分组、换成了另一条配置项、换了来源插件，都**一律不动**
+     *（用户原话：「如果换的分组有这个标签，那还用这个标签，不要换」）。
+     *
+     * 与 [reassignVoicesForTag] 的分工：那个只管「某一个标签被删空」，由删除入口显式调用；
+     * 这个不关心是什么动作导致的，只按最终启用集对全表扫一遍——换分组/批量启停/单条启停/
+     * 切标签/删配置项，全部收敛到这一条判据，不再逐场景打补丁。
+     *
+     * 逐条口径：
+     * - `voice` 为空 → 跳过（规则侧建卡/兜底分配本来就会处理，这里插手反而抢跑）；
+     * - `voice` 仍在启用集 → 跳过（用户令：有这个标签就继续用）；
+     * - 类别认不出（`narration`/`duihuaA`/`括号1-4`/插件音色 id）→ 跳过，见 [categoryBaseOf]；
+     * - 同类一个候选都没有（整类删空）→ 保持原状、继续显示 ⚠，交给朗读时规则降级链兜底
+     *  （不做跨类别降级：类别不变是硬要求）。
+     *
+     * 落盘只走一次 [saveRecords]（与 [reassignVoicesForTag] 同口径）。规则的整表回写竞态
+     * 由 gengxin 邮筒信封化 + 下次开口时的规则自愈覆盖，这里不逐条做 [verifyVoiceWritten]。
+     *
+     * @param enabledTags 当前**启用**配置项的标签全集（含备用项，与角色列表 ⚠ 判据同源）
+     * @return 实际改动的记录数（0 = 无事可做）；null = 有改动但落盘失败（调用方别记签名，下轮重试）
+     */
+    @Synchronized
+    fun reassignInvalidVoices(tagRuleId: String, enabledTags: Collection<String>): Int? {
+        val records = readRecords(tagRuleId)
+        if (records.isEmpty()) return 0
+        val valid = enabledTags.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        // 一条启用项都没有 = 全部配置被停用：此时任何候选都不存在，扫表只会白读盘
+        if (valid.isEmpty()) return 0
+        val pool = valid.toList()
+        var changed = 0
+        for (i in records.indices) {
+            val rec = records[i]
+            val current = rec.voice
+            if (current.isEmpty()) continue
+            if (current in valid) continue
+            val newVoice = pickCategoryVoice(current, records, i, pool) ?: continue
+            rec.obj.put("voice", newVoice)
+            changed++
+        }
+        if (changed > 0) {
+            val ok = saveRecords(tagRuleId, records)
+            fileLogger.info {
+                "失效标签重分配: ${changed} 张卡（启用标签 ${valid.size} 个，落盘=$ok）"
+            }
+            if (!ok) return null
+        }
+        return changed
+    }
+
     /** 「再次分配」：给单条记录换一个同类别发音人（≠当前）。成功四写落盘并返回新 tag；无候选 null。
      *
      * ⚠️ 11-19 用户实报「长按标签换声换错了人」后改按**角色名**定位，不再按下标：
@@ -949,6 +1000,8 @@ object CharacterRecordsFile {
             if (books.none { norm(it) == norm(newBook) }) books.add(newBook)
             saveBookList(tagRuleId, books)
             Log.i(TAG, "switchBook: $oldBook -> $newBook (${arr.length()} records)")
+            // 12-17：换书后当前书可能留着失效标签，强制重扫一次（见 InvalidVoiceReassigner.onBookSwitched）
+            InvalidVoiceReassigner.onBookSwitched()
             true
         } catch (e: Exception) {
             Log.w(TAG, "switchBook failed: ${e.message}")

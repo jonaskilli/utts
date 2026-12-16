@@ -386,6 +386,15 @@ fun RoleListScreen(
 
     fun reload() { version++ }
 
+    // 12-17：失效标签被后台即时重分配后，立刻重读文件刷新本页（否则要等下次进页才看到新标签）。
+    // 记住进页时的基线，只对进页之后的新改动 reload——进页首帧本身就会读一次文件。
+    val reassignVersion by com.github.jing332.tts_server_android.service.systts.help.InvalidVoiceReassigner.version
+        .collectAsStateWithLifecycle()
+    val reassignBaseline = remember { reassignVersion }
+    LaunchedEffect(reassignVersion) {
+        if (reassignVersion > reassignBaseline) reload()
+    }
+
     // 照插件 onLoadUI：①先跑 initializeFileSystem 自愈（cunfang 空→「默认」、角色数据同步进
     // shuming.<当前书>、当前书补进 liebiao.json 末尾、保证「默认」在列表、去重后落盘）
     // ②再按自动备份开关执行一次备份

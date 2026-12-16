@@ -168,6 +168,12 @@ class App : Application() {
                 }
             }
 
+            // 12-17 用户令：角色卡上的标签一旦在启用配置集里找不到，立刻同类别重分配。
+            // 挂 Room 表失效监听（配置表/规则表），任意写入口自动触发，见 InvalidVoiceReassigner。
+            runCatching {
+                com.github.jing332.tts_server_android.service.systts.help.InvalidVoiceReassigner.start()
+            }
+
             // 12-06 一次性清理：旧三层音频参数手调数据全部归零（用户令「清完吧」）。
             // 重构后代码已不读 audioParams，但库里仍残留当年调过的值，
             // 分布在配置项 JSON / 插件表 / 全局 SharedPreferences 三处。
