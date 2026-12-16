@@ -2517,7 +2517,23 @@ internal fun LogScreen(
             // 候选行 = 带正文的「请求音频」主行（与旧判据同源，避免把子行/规则裸行
             // 误当朗读段）。同段多笔 = 同一个 paraIndex 的多条主行，整组保留。
             val segKey = snap.segText.trim().take(12)
+            // ===== 12-16：只认**真正上屏**的行当候选 =====
+            //
+            // 现场（可作废的旧日志里核到）：124 章 53、56、57（卡面显示号）对应
+            // paraIndex 52、55、56，都是「一笔被取消 + 随后重合成成功」：
+            //   05:58:36.312 INFO（取消）→ 05:58:39.763 SUCCESS 〖已取消〗
+            //   05:58:41.171 INFO（重发）→ 05:58:47.605 SUCCESS 获取成功
+            // 取消卡被 LogGroups 按「取消不显示」整组丢弃，但 renderList（entries）
+            // 里仍留着它的请求行；entryToList 对它是 -1（不上屏）。
+            // 旧匹配扫描不看这个映射，把取消行也算进候选 ⇒ 候选列表里混进
+            // 用户看不到的卡，锚点（含吸顶「正在朗读」与行内标记）会落到那张隐藏行，
+            // 于是整段都不亮。这里先过滤掉不上屏的行；笔级选择见下方 paraSeq 匹配。
+            fun isDroppedRow(i: Int): Boolean =
+                builtGroups.entries.isNotEmpty() &&
+                    i in builtGroups.entryToList.indices &&
+                    builtGroups.entryToList[i] < 0
             fun matchesSeg(i: Int): Boolean {
+                if (isDroppedRow(i)) return false
                 val e = renderList[i]
                 // ===== 23:4x（用户令「预合成卡又回来了，你可以改了」）：允许同章预加载卡当锚 =====
                 //
@@ -2582,6 +2598,7 @@ internal fun LogScreen(
                 if (segKey.isBlank()) emptyList()
                 else {
                     val last = (renderList.lastIndex downTo 0).firstOrNull { i ->
+                        if (isDroppedRow(i)) return@firstOrNull false
                         val e = renderList[i]
                         // 23:4x：兜底路径同样放开 isPreload（理由见主判据处注释）——
                         // 跨章货卡已不落页，留下的同章卡章名与播放章相同，不会串位。
@@ -2593,41 +2610,28 @@ internal fun LogScreen(
             }
             // ===== 12-09（点卡起读）：笔级点亮 =====
             // U阅 在 readProgress.json 里随段号写了 subIndex（段内第几笔，0-based）。
-            // 落在候选范围内就**只点亮那一张**，**包括第 0 笔**：段首笔是每段最先经历、
-            // 持续最久的状态，若把它排除在外，用户看到的就是「先整段全亮、读到第 2 笔
-            // 才突然收窄」，与「只点亮正在念的那张卡」自相矛盾（12-09 复核 M1）。
             // -1 = 文件里没有该字段（旧版 U阅）→ 保留整段点亮的老口径；
-            // 越界 / 单笔段 → 同样退回整段（等价于单卡，不比改前差）。
-            // 为什么按下标序而不是按文本匹配：entryIdxList2 本来就是**该段全部主行
-            // 按日志先后**排好的（保序铁律：日志行序恒等于笔序），第 n 笔就是第 n 张。
-            // ⚠️ 已知局限（复核建议 3/5）：同段若出现**重复轮次**的卡（预载卡 + 播放重合成卡
-            // 并存），下标会整体错位、点亮邻笔。修法需要命令文件带上笔序（penIndex），
-            // 尚未落地——见待办。
-            // 12-09（复核建议 ⑨）：只认**最后一轮**。同一张卡被再点一次「从这段开始读」，
-            // 同一段的卡会出现两轮（旧轮在前、新轮在后），而 U阅 给的 subIndex 是当前轮的
-            // 笔号 ⇒ 直接 `entryIdxList2[subIndex]` 会点亮**旧轮**那张（正文一样，但跟随滚动
-            // 会跳到旧卡）。penCount = 本段笔数（U阅 从旁挂表取），取 takeLast(penCount)
-            // 就是"最后一轮的那几张卡"，无需猜轮次；没给/超范围时退回全列表（老口径）。
-            // ===== 12-16（用户实报「点某段播放有声、日志里那一段就是没高亮」，124 章 51~58 实锤）=====
-            //
-            // 现场：124 章 56 段在日志里有**两张同正文的卡**（05:58:47.890 / 05:58:50.651，
-            // 两个不同 reqId、正文逐字相同）；用户点播/朗读到该段时 readProgress 的
-            // segIndex=56、章名正确、playing=true（06:19:16 采样实锤），却看不到标记。
-            //
-            // 根因：U阅 给的 penCount 是「本段几笔」=1，而候选卡有 2 张（同一笔被合成两轮）。
-            // 旧逻辑 `takeLast(penCount)` 只留最后一张、`subIndex=0` 再取它 ⇒ **只点亮第二张**；
-            // 用户眼睛看的是列表里靠前的**第一张**，于是「这一段没有正在朗读」。
-            // 这不是笔序问题，是**重复轮次**：同段同文的两张卡都代表这一段，该一起亮。
-            //
-            // 判据：候选数 > penCount ⇒ 存在重复轮次 ⇒ 退回整段全亮（老口径）。
-            // 候选数 == penCount ⇒ 正常多笔，仍按 subIndex 只点亮正在念的那一笔（12-09 口径不变）。
-            val dupRounds = snap.penCount > 0 && entryIdxList2.size > snap.penCount
-            val lastRound = if (!dupRounds && snap.penCount > 0 && snap.penCount <= entryIdxList2.size) {
-                entryIdxList2.takeLast(snap.penCount)
-            } else entryIdxList2
-            val litIdxList = if (dupRounds || snap.subIndex < 0 || snap.subIndex >= lastRound.size) {
-                entryIdxList2
-            } else listOf(lastRound[snap.subIndex])
+            // 单笔段 / 无笔序 → 同样退回整段（等价于单卡，不比改前差）。
+            // 12-09 起按下标取 subIndex 那张卡；12-16 改为按日志行自带笔序 paraSeq 精确
+            // 匹配（原因见下）。同段多轮卡时取最新一轮（列表里最后出现的那张）。
+            // ===== 12-16（修「同段多笔亮点偏到第一笔 / 定位不准」）=====
+            // 旧做法是 `takeLast(penCount)[subIndex]` 按下标从候选里取卡。两处会偏：
+            //  ① 重读同一段时同段有两轮卡（旧轮 + 新轮），排序键是 遍→书→章→段→笔序→时间，
+            //     两轮会按笔交错成 p1旧,p1新,p2旧,p2新…，`takeLast(penCount)` 取到的
+            //     根本不是一轮的卡，subIndex=0 就落到别的笔上（表现＝亮在第一笔/邻笔）；
+            //  ② penCount 缺失（旧缓存无旁挂表）时 subIndex 默认 0，只按它点亮第一张。
+            // 现在直接认**日志行自己带的笔序** paraSeq（TextProcessor 分句时打的 n1/n2/…，
+            // 与 U阅 subIndex 同一支笔的编号，0-based subIndex +1 = paraSeq）。同一笔若
+            // 有多轮卡，取列表里最后出现的那张（最新一轮）点亮；没有 paraSeq（单笔段/旧日志）
+            // 就整段点亮。不再依赖下标与 penCount 的算术关系。
+            val litIdxList = run {
+                if (snap.subIndex < 0) return@run entryIdxList2
+                val targetPen = snap.subIndex + 1
+                val hasPenSeq = entryIdxList2.any { renderList[it].paraSeq > 0 }
+                if (!hasPenSeq) return@run entryIdxList2
+                val pick = entryIdxList2.lastOrNull { renderList[it].paraSeq == targetPen }
+                if (pick != null) listOf(pick) else entryIdxList2
+            }
             // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
             val anchorIdx = litIdxList.firstOrNull()
             // ===== 12-16 诊断（用户第三次报障的取证件，定位后整段删）=====
