@@ -107,6 +107,26 @@ object ReadProgressReader {
          * -1 = 旧版 U阅 没写 ⇒ 不做章校验，退回旧行为。
          */
         val bufferedAheadAtChapter: Int = -1,
+        /**
+         * 12-17（用户实报「清空日志、也没在朗读，顶部还显示书名章节和缓冲段数」）：
+         * U阅 侧**暂停**标记。
+         *
+         * ## 为什么需要这一列
+         * 12-15 之前「暂停」与「停止」在文件里写法相同（都只 `playing=false`、
+         * 其余字段全保留），读方分不出来，只能拿 [RAW_STALE_MS]（30 分钟）硬兜：
+         *   · 暂停 → 应该继续显示（用户 12-17「暂停保持」，备货还在跑、缓冲数在涨）；
+         *   · 停止 → 应该立刻收掉。
+         * 结果两种都挂在吸顶十几二十分钟，正是用户报的「不朗读还显示」。
+         *
+         * ## 三态判据（[readRaw] 的消费方按这个画）
+         *   playing=true                → 朗读中，显示（绿点呼吸）
+         *   playing=false && paused=true → 暂停，显示（静止灰点）
+         *   playing=false && paused=false → 停止，**不显示**
+         *
+         * -1 = 旧版 U阅 没写这一列 ⇒ **退回旧行为**（只看 playing/宽限，不比改前更差）。
+         * 用 Int 而不是 Boolean 正是为了保住这个「没有该列」的独立取值。
+         */
+        val paused: Int = -1,
     )
 
     /**
@@ -206,14 +226,33 @@ object ReadProgressReader {
 
     /**
      * 原样快照（11-15 新增）：**不看 playing**，只按 [RAW_STALE_MS] 判断新鲜度。
-     * 给吸顶区进度行用——停止朗读后仍要显示「合成进度：…」，同时朗读段由调用方
-     * 按 `snap.playing` 决定是否画。
+     * 给吸顶区进度行用。
+     *
+     * ===== 12-17 改：明确「停止」时不再放行（用户实报「没在朗读还显示书章和缓冲段数」）=====
+     *
+     * ## 旧口径为什么漏
+     * 11-15 的用户要求是「停止朗读时，合成进度行照样显示」，于是这里只看文件新鲜度。
+     * 但 12-15 之后「暂停」与「停止」在文件里写法相同（都 `playing=false`、读数全留），
+     * 读方只能靠 30 分钟宽限兜 ⇒ **点了停止也照样挂十几二十分钟**。
+     *
+     * ## 现口径（配合 U阅 `paused` 列）
+     *   · `paused=1`（暂停）→ 放行，读数照显示（用户 12-17「暂停保持」）；
+     *   · `paused=0`（停止）→ **返回 null**，吸顶进度行立刻收。
+     *     此时书章不丢：U阅 停止时特意保留了 book/chapterTitle，而吸顶书章行
+     *     走的是另一条数据链（日志 + 视野），与这里无关。
+     *   · `paused=-1`（旧版 U阅 没这列）→ 退回旧行为（只看新鲜度），不比改前更差。
+     *
+     * 宽限仍留 [RAW_STALE_MS]：暂停态下 U阅 万一被杀、来不及写任何标记，
+     * 最多挂 30 分钟后自然收，不会永久残留。
      */
     // 12-15 复核：readRaw 不吃 lastGood——它的宽限是 30 分钟，若文件长期解析不了
     //（0 字节/写入卡住）会把吸顶合成进度挂半小时旧值。read() 有 15 秒活跃门兜底，
     // 所以只有它用回退。
-    fun readRaw(): Snapshot? = rawSnapshot(allowFallback = false)?.takeIf {
-        System.currentTimeMillis() - it.atMs <= RAW_STALE_MS
+    fun readRaw(): Snapshot? = rawSnapshot(allowFallback = false)?.takeIf { s ->
+        if (System.currentTimeMillis() - s.atMs > RAW_STALE_MS) return@takeIf false
+        // 12-17：明确停止（paused=0 且有 at）⇒ 不再放行。旧版（-1）不受影响。
+        if (s.paused == 0 && !s.playing) return@takeIf false
+        true
     }
 
     /** 纯解析 + mtime/size 缓存，不做任何语义过滤。 */
@@ -251,6 +290,11 @@ object ReadProgressReader {
                 bufferedAheadSegs = obj.optInt("bufferedAheadSegs", -1),
                 bufferedAheadAtSeg = obj.optInt("bufferedAheadAtSeg", -1),
                 bufferedAheadAtChapter = obj.optInt("bufferedAheadAtChapter", -1),
+                // 12-17：U阅 是否处于暂停。缺列（旧版）= -1，与明确的 false(0) 分开，
+                // 否则新版一停读就会被当成「老版本」而继续挂 30 分钟宽限。
+                paused = if (obj.has("paused")) {
+                    if (obj.optBoolean("paused", false)) 1 else 0
+                } else -1,
             )
             cached = Cache(mtime, size, snap, SystemClock.elapsedRealtime())
             lastGood = snap

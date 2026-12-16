@@ -1842,6 +1842,13 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                                         if (armed) {
                                             pendingDeleteName = null
                                             vm.clearFile(f)
+                                            // 12-17 补漏：这里是**唯一**没复位视野书章的清空入口
+                                            //（全部清空两处、按书/章清理一处都有）。clearFile 会
+                                            // 立即 pull() 回读剩余文件——若删的是 system_tts.log，
+                                            // plugin/speech_rule 里的旧行仍带书章 ⇒ 回读后书章行
+                                            // 又挂着上次那本书。复位后由 LaunchedEffect(vm.logs.size)
+                                            // 用回读回来的真实内容重新兜底，不会空着也不会残留书本。
+                                            viewBookChapter = "" to ""
                                             fileCount = fileCount + 1   // 触发重新 listFiles
                                         } else {
                                             pendingDeleteName = f.name
