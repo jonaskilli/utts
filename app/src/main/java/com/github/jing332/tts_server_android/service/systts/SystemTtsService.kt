@@ -548,10 +548,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // 11:03:35.242 SUCCESS 获取成功 65.0 KB → 11:03:35.245 ERROR 超时 18.3s；
     // 11:04:04.445 SUCCESS 108.9 KB → 11:04:21.971 ERROR 超时 19.9s）。
     //
-    // 成因不是日志页拼错，而是**两个终局事件都真的被发出来了**：`getAudioStream` 读完字节
-    // 后立刻发 NormalEvent.ReadAllFromStream（=「获取成功」），而把它解码成 PCM 的那一步
-    // 卡在解码锁上，外层预算到点又发了 ErrorEvent.RequestTimeout。音频已经在手，
+    // 成因不是日志页拼错，而是**两个终局事件都真的被发出来了**：旧实现 `getAudioStream`
+    // 读完字节后立刻发 NormalEvent.ReadAllFromStream（=「获取成功」），而把它解码成 PCM
+    // 的那一步卡在解码锁上，外层预算到点又发了 ErrorEvent.RequestTimeout。音频已经在手，
     // 用户听到的是「没声音」，日志上却是「成功 + 超时」并列 —— 两边都不可信。
+    // 12-20：成功事件已改为解码/后处理真正返回 Ok 后才发（DefaultResultProcessor），
+    // 这条入口拦截继续兜住「成功之后几毫秒才到的迟到事件」。
     //
     // 口径：成功行落盘时把 reqId 记进本表；之后同一 reqId 的失败/超时事件**只落 debug**，
     // 不再刷红行。这样「成功」就是唯一终局，日志与音频事实一致。
@@ -1262,6 +1264,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 那是**独立事件**、在请求处理完之后才到；而 normalEvent 的 finally 早已把
         // MDC.remove("bookName") 执行掉了 ⇒ 这里 MDC.get() 取到的必然是空串，
         // 等于修复无效。事件自身带 request（含 bookName/chapterTitle），那才是可靠来源。
+        // 12-20：该事件虽改为解码成功后才发，但仍是独立事件、不在 MDC 作用域内，
+        // 所以仍需由调用方显式传书章。
         bookName: String = "",
         chapterTitle: String = "",
     ) {

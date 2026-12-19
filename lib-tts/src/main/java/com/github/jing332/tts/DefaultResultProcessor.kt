@@ -329,9 +329,29 @@ internal class DefaultResultProcessor(
             logger.debug { "fetch stream: kind=${ins.javaClass.simpleName}" }
             // 桥接流的 PCM 格式声明必须在 getAudioStream 包装/读尽前取出(非流式模式会重建流)
             val bridgePcmFormat = (ins as? JsBridgeInputStream)?.streamFormat
-            val stream = getAudioStream(ins, request, requestCostMs)
+            val fetched = getAudioStream(ins, request, requestCostMs)
                 .onFailure { return Err(it) }
                 .value
+            val stream = fetched.stream
+
+            // 12-20：成功事件必须等解码/后处理真正成功后再发。
+            // 旧实现 getAudioStream 读完字节就发 ReadAllFromStream（=「获取成功」），
+            // 解码失败时日志页已把这张卡定格成「成功」，随后重试/兜底的行反而散在卡外；
+            // 真机 06:18:38 老马那句就是「获取成功 240KB」后连续两次解码失败。
+            // 现在只有 processStreamLocked 返回 Ok 才发；失败走 onFailure 的 ErrorEvent。
+            // 零字节成功（size=0）照旧发事件：服务层靠它摘在途表（12-06 口径），
+            // 只是不落「获取成功」行；流式播放模式旧实现本就不发，这里同样不发。
+            fun dispatchSuccess(
+                result: Result<Unit, StreamProcessorError>,
+            ): Result<Unit, StreamProcessorError> {
+                if (result.isOk && fetched.emitSuccess) {
+                    dispatchOrdered(
+                        NormalEvent.ReadAllFromStream(request, fetched.size, fetched.costMs),
+                        request,
+                    )
+                }
+                return result
+            }
 
             // 先抓住"这一次要用的那把锁"：下面若发生自愈换锁，unlock 必须开同一把
             val lock = processMutex
@@ -391,8 +411,8 @@ internal class DefaultResultProcessor(
                 if (retryAcquired) {
                     holdSince = ActiveClock.now()
                     logger.warn { "自愈后重试解码：已拿到新锁，接着解这一笔（不再判失败）" }
-                    try {
-                        return processStreamLocked(
+                    val result = try {
+                        processStreamLocked(
                             stream = stream,
                             bridgePcmFormat = bridgePcmFormat,
                             request = request,
@@ -404,6 +424,8 @@ internal class DefaultResultProcessor(
                         retryLock.unlock()
                         holdSince = 0L
                     }
+                    // 解锁后再派发成功事件：事件处理里有日志落盘，别占着全局解码锁做 IO
+                    return dispatchSuccess(result)
                 }
                 // 连新锁都拿不到（极端：自愈期间又有一笔卡死）——仍如实报失败
                 logger.error { "自愈后重试仍拿不到解码锁，本笔放弃（req=${request.text.take(40)}）" }
@@ -415,8 +437,8 @@ internal class DefaultResultProcessor(
                     )
                 )
             }
-            try {
-                return processStreamLocked(
+            val result = try {
+                processStreamLocked(
                     stream = stream,
                     bridgePcmFormat = bridgePcmFormat,
                     request = request,
@@ -429,6 +451,8 @@ internal class DefaultResultProcessor(
                 lock.unlock()
                 holdSince = 0L
             }
+            // 解锁后再派发成功事件：事件处理里有日志落盘，别占着全局解码锁做 IO
+            return dispatchSuccess(result)
         } finally {
             closeOnCancel.cancel()
         }
@@ -749,13 +773,24 @@ internal class DefaultResultProcessor(
         context.event?.dispatch(event)
     }
 
+    /**
+     * 12-20：取流结果附带字节数与耗时，供解码成功后补发「获取成功」事件。
+     * 流式播放模式不在此处读尽字节（size=0），与旧行为一致：不发成功事件。
+     */
+    private data class FetchedStream(
+        val stream: InputStream,
+        val size: Int,
+        val costMs: Long,
+        val emitSuccess: Boolean,
+    )
+
     private suspend fun getAudioStream(
         ins: InputStream,
         request: RequestPayload,
         requestCostMs: Long = 0,
-    ): Result<InputStream, StreamProcessorError> = if (context.cfg.streamPlayEnabled()) {
+    ): Result<FetchedStream, StreamProcessorError> = if (context.cfg.streamPlayEnabled()) {
         dispatchOrdered(NormalEvent.HandleStream(request), request)
-        Ok(ins)
+        Ok(FetchedStream(ins, 0, 0, emitSuccess = false))
     } else {
         try {
             ins.use {
@@ -907,13 +942,16 @@ internal class DefaultResultProcessor(
                 }
                 logger.debug { "readBytes done: size=${bytes.size}, cost=${cost}ms" }
                 // 请求段(插件内部下载) + 读流段(body下载) 相加：
-                // ByteArray型插件前段为主、流式插件后段为主，两种形态都得到完整真实耗时
-                dispatchOrdered(
-                    NormalEvent.ReadAllFromStream(request, bytes.size, requestCostMs + cost),
-                    request,
+                // ByteArray型插件前段为主、流式插件后段为主，两种形态都得到完整真实耗时。
+                // 12-20：这里只返回数据，成功事件等解码/后处理返回 Ok 后再发（见 processStream）。
+                Ok(
+                    FetchedStream(
+                        ByteArrayInputStream(bytes),
+                        bytes.size,
+                        requestCostMs + cost,
+                        emitSuccess = true,
+                    )
                 )
-
-                Ok(ByteArrayInputStream(bytes))
             }
         } catch (e: Exception) {
             logger.error(e) { "readBytes error" }
