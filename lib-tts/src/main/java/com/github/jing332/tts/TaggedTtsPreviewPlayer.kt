@@ -9,7 +9,7 @@ import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.speech.EngineState
-import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
+import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -149,7 +149,7 @@ object TaggedTtsPreviewPlayer {
                             resolved.configuration.source,
                         )
                     }
-                    val bridgeFormat = (stream as? JsBridgeInputStream)?.streamFormat
+                    val bridgeFormat = stream.bridgeStreamFormat()
                     val bytes = stream.readBytes()
                     if (bytes.isEmpty()) {
                         toast(context, "试听失败：合成返回空音频")

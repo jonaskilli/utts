@@ -25,6 +25,7 @@ import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.StreamProcessorError.AudioDecoding
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
+import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
@@ -328,7 +329,10 @@ internal class DefaultResultProcessor(
             // 其余（OkHttp body / ByteArrayInputStream）close 唤不醒阻塞读。
             logger.debug { "fetch stream: kind=${ins.javaClass.simpleName}" }
             // 桥接流的 PCM 格式声明必须在 getAudioStream 包装/读尽前取出(非流式模式会重建流)
-            val bridgePcmFormat = (ins as? JsBridgeInputStream)?.streamFormat
+            // 12-20：ins 经 LatchedInputStream 保活包装后不再是 JsBridgeInputStream 本体，
+            // 直接 as? 取不到 streamStart 的裸 PCM 声明 ⇒ 裸 PCM 走 ExoPlayer 嗅探必报
+            // UnrecognizedInputFormatException（BreezeBlue 每句解码失败）。改走沿包装层取。
+            val bridgePcmFormat = ins.bridgeStreamFormat()
             val fetched = getAudioStream(ins, request, requestCostMs)
                 .onFailure { return Err(it) }
                 .value
@@ -953,6 +957,10 @@ internal class DefaultResultProcessor(
                     )
                 )
             }
+        } catch (e: CancellationException) {
+            // 12-20：用户停止/翻页/破窗的取消不是失败——内层已原样上抛，这里不能再被
+            // 外层 catch(Exception) 接住打成 ERROR「readBytes error」（会多出 3 条假失败）。
+            throw e
         } catch (e: Exception) {
             logger.error(e) { "readBytes error" }
             Err(StreamProcessorError.AudioSource(e.cause ?: e))

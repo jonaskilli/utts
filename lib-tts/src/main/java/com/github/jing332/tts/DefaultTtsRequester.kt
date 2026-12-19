@@ -5,6 +5,9 @@ import com.github.jing332.tts.synthesizer.ITtsRequester
 import com.github.jing332.tts.synthesizer.SystemParams
 import com.github.jing332.tts.synthesizer.TtsConfiguration
 import com.github.jing332.tts.speech.EngineState
+import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
+import com.github.jing332.tts.speech.plugin.engine.StreamFormatProvider
+import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import com.github.michaelbull.result.Err
 import com.github.michaelbull.result.Ok
 import com.github.michaelbull.result.Result
@@ -261,8 +264,13 @@ class DefaultTtsRequester(
 private class LatchedInputStream(
     private val delegate: java.io.InputStream,
     private val onRelease: () -> Unit,
-) : java.io.InputStream() {
+) : java.io.InputStream(), StreamFormatProvider {
     private val released = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // 12-20：保活包装不得吞掉桥接流的 PCM 格式声明（裸 PCM 无容器头，
+    // 上层靠 streamFormat 跳过 ExoPlayer 嗅探；不透传会让 BreezeBlue 等每句解码失败）。
+    override val streamFormat: JsBridgeInputStream.StreamFormat?
+        get() = delegate.bridgeStreamFormat()
 
     private fun releaseOnce() {
         if (released.compareAndSet(false, true)) {

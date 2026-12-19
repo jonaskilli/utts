@@ -21,7 +21,7 @@ import java.io.InputStream
  * 直到新数据/close/错误；close 后已入队数据仍可读完再返回 -1（EOF），
  * 与原管道语义一致。
  */
-class JsBridgeInputStream : InputStream() {
+class JsBridgeInputStream : InputStream(), StreamFormatProvider {
     companion object {
         private const val TAG = "JsBridgeInputStream"
         private val logger = KotlinLogging.logger(TAG)
@@ -97,7 +97,7 @@ class JsBridgeInputStream : InputStream() {
     /**
      * 流式 PCM 格式声明（小米 MiMo/硅基 CosyVoice2 等插件合成首块前调用，与 streaming 声明对应）
      */
-    var streamFormat: StreamFormat? = null
+    override var streamFormat: StreamFormat? = null
 
     data class StreamFormat(val encoding: String?, val sampleRate: Int, val channels: Int)
 
@@ -188,3 +188,16 @@ class JsBridgeInputStream : InputStream() {
         }
     }
 }
+
+/**
+ * 12-20：经保活包装（如 LatchedInputStream）后的桥接流仍能取到 streamStart 的
+ * PCM 格式声明。裸 PCM 无容器头，取不到声明会被 ExoPlayer 当容器嗅探，
+ * 报 UnrecognizedInputFormatException（BreezeBlue 等插件每句必败）。
+ */
+interface StreamFormatProvider {
+    val streamFormat: JsBridgeInputStream.StreamFormat?
+}
+
+/** 沿包装层取桥接流的 PCM 格式声明（12-20：修 LatchedInputStream 包装后 as? 失败）。 */
+fun InputStream.bridgeStreamFormat(): JsBridgeInputStream.StreamFormat? =
+    (this as? StreamFormatProvider)?.streamFormat

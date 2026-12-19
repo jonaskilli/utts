@@ -53,7 +53,7 @@ import com.github.jing332.tts.resolveTtsPlayback
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.speech.TextToSpeechProvider
-import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
+import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import com.github.jing332.tts.synthesizer.SystemParams
 import com.github.jing332.tts.synthesizer.TtsConfiguration
 import com.github.jing332.tts.synthesizer.TtsConfiguration.Companion.toVO
@@ -171,7 +171,7 @@ fun AuditionDialog(
                     )
                     // 插件桥接流可能在 streamStart 声明裸 PCM(与 isNeedDecode 配置矛盾),
                     // 格式声明读流前后都可取,但必须在 readBytes 之外单独引用
-                    val bridgePcmFormat = (stream as? JsBridgeInputStream)?.streamFormat
+                    val bridgePcmFormat = stream.bridgeStreamFormat()
                     val audio = stream.readBytes()
                     val declaredPcm =
                         bridgePcmFormat?.encoding?.startsWith("pcm", ignoreCase = true) == true
