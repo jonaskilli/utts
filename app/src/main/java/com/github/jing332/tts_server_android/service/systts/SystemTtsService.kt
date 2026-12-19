@@ -1960,8 +1960,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 untrackInflight(e.request.reqId)
                 val msg = e.cause?.message ?: ""
                 if (msg.startsWith("功能标签(")) {
-                    val tag = msg.substringAfter("功能标签(").substringBefore(")")
-                    logE(getString(R.string.functional_fallback_failed, tag))
+                    logE(getString(R.string.functional_fallback_failed))
                 } else {
                     // 老版式失败全文（10-11 用户令「第一次失败的格式要用以前的格式，
                     // 从时间文本到失败原因都是红的」）：错误串 + <br> + 请求全文

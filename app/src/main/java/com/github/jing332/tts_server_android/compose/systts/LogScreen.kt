@@ -1517,7 +1517,8 @@ internal class LogGroups(
                     // ——不建卡、不出丸（旧实现带 configId 的 ERROR 落到 openCard，凭空多出一张
                     // 「兜底 失败」卡）。放在 ERROR 分支之前，否则会先被失败全文条分支拦走。
                     e.message.replace(RE_HTML_TAG, "").trim().let {
-                        it.startsWith("功能标签(") && it.contains("兜底发音人重试失败")
+                        it == "兜底失败，本段已跳过" ||
+                            (it.startsWith("功能标签(") && it.contains("兜底发音人重试失败"))
                     } -> raw.add(Item.Bare(i))
                     // ⚠️ ERROR 结果子行（源错误）=失败终点（10-11 用户定稿「拿不准就按老版本」）：
                     // 源错误条目本就含请求全文（服务端老版格式：错误+<br>+正文+发音人信息），
@@ -4565,7 +4566,7 @@ private fun pillOf(e: LogEntry, entryIndex: Int, failedHeads: Set<Int> = emptySe
 
     val msg = e.message.replace(RE_HTML_TAG, "")
     // 12-20：功能标签兜底失败提示是纯日志说明，不属于任何一次请求的成败，不出丸
-    if (msg.contains("兜底发音人重试失败")) return null
+    if (msg.trim() == "兜底失败，本段已跳过" || msg.contains("兜底发音人重试失败")) return null
     return when {
         e.configId != 0L -> when {
             // ===== 11-28 定稿（用户「都照你推荐」）：撤除「预合成」丸，只留成功/失败 =====

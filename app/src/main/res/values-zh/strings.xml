@@ -535,7 +535,7 @@
     <string name="use_fallback_tts">使用兜底发音人：%1$s</string>
     <string name="systts_log_fallback_no_key">⚠ 降级兜底：未选当前密钥，规则分析无法进行</string>
     <string name="systts_log_fallback_key_bad">⚠ 降级兜底：密钥疑似失效（%1$s）</string>
-    <string name="functional_fallback_failed">功能标签(%1$s)兜底发音人重试失败，已跳过</string>
+    <string name="functional_fallback_failed">兜底失败，本段已跳过</string>
     <string name="reach_retry_limit">到达重试上限，跳过！</string>
     <string name="reach_retry_limit_preload">到达重试上限，由实时合成兜底</string>
     <string name="migration_data">迁移数据</string>
