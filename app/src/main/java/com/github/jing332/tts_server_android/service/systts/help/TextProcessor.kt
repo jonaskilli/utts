@@ -73,6 +73,20 @@ class TextProcessor : ITextProcessor {
             // 同步给全局：角色记录/发音人池/密钥等目录（SpeechRuleIds.DATA_DIR）跟着这条规则走，
             // 两条支线的数据互不覆盖。
             SpeechRuleIds.refresh(speechRule.ruleId)
+
+            // 12-19 用户令「以后标签失效立马就重新分配」：每笔合成前确定性扫一遍角色表，
+            // 把失效标签（启用配置里已经没有的 tag）按同类别改绑到有效发音人并写回磁盘，
+            // 再让下面的 reloadCharacterRecords 读进去。这样即便 Room 表失效通知没送到
+            // （节流、进程刚起、写库路径不经通知），朗读也不会拿失效标签去匹配、掉到兜底声。
+            //
+            // 为什么放这里：这是朗读链唯一必经的初始化入口，且下一行就会重读角色记录，
+            // 改完立刻生效。扫描口径与角色列表 ⚠ 判据同源（全部启用配置的 tag）。
+            runCatching {
+                val enabledTags = configs.values.mapNotNull { it.speechInfo.tag.trim().takeIf { t -> t.isNotEmpty() } }
+                InvalidVoiceReassigner.reassignNow(enabledTags, notify = false, force = true)
+            }.onFailure {
+                logger.warn { "失效标签重分配（合成前检查）失败: ${it.message}" }
+            }
             // 11-18（用户令「引擎没变就复用」）：签名未变不重建，保住规则内存态。
             // 签名含 code.hashCode()：规则内容被编辑后必换，避免跑着旧字节码。
             val ruleSig = speechRule.ruleId + "|" + speechRule.id + "|" + speechRule.version +

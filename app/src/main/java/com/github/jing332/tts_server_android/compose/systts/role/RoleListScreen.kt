@@ -100,6 +100,7 @@ import com.github.jing332.tts_server_android.compose.systts.common.VoiceOverflow
 import com.github.jing332.tts_server_android.compose.systts.common.VoicePickerDialog
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 import com.github.jing332.tts_server_android.service.systts.help.CharacterRecordsFile
+import com.github.jing332.tts_server_android.service.systts.help.InvalidVoiceReassigner
 import com.github.jing332.tts_server_android.service.systts.help.KeyListFile
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
 import kotlinx.coroutines.launch
@@ -324,8 +325,19 @@ fun RoleListScreen(
     LaunchedEffect(version, reloadKey) {
         val loaded = withIO {
             KeyListFile.writeFolderGuide(tagRuleId) // 文件说明.txt（幂等；RoleManagementScreen 与本页共用此加载链）
+            val groupsPre = dbm.systemTtsV2.getAllGroupWithTts()
+            // 12-19 用户令「以后标签失效立马就重新分配」：读角色表之前先做一次确定性重分，
+            // 保证这一帧渲染出来的就是带有效发音人的表——列表里不该出现「明晃晃的 ⚠」。
+            // 与 Room 监听共用签名：监听已修好则这里零开销；监听没送到（节流/未注册）这里兜住。
+            // notify=false：用户正看着这一页，重读结果就在眼前，不再多弹一条 toast。
+            runCatching {
+                val enabledTagsPre = groupsPre.flatMap { it.list }
+                    .filter { it.isEnabled }
+                    .mapNotNull { (it.config as? TtsConfigurationDTO)?.speechRule?.tag?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                InvalidVoiceReassigner.reassignNow(enabledTagsPre, notify = false, ruleId = tagRuleId, force = true)
+            }
             val recs = CharacterRecordsFile.readRecords(tagRuleId)
-            val groups = dbm.systemTtsV2.getAllGroupWithTts()
+            val groups = groupsPre
             val nameMap = LinkedHashMap<String, String>()
             val pluginMap = LinkedHashMap<String, String>()
             groups.forEach { g ->

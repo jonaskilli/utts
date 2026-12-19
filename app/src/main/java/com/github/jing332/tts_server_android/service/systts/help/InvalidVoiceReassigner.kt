@@ -81,9 +81,15 @@ object InvalidVoiceReassigner {
     /** 监听配置表/规则表的 Room 失效通知（任意写入口都会触发） */
     private val dbObserver = object : InvalidationTracker.Observer("system_tts_v2", "speech_rules") {
         override fun onInvalidated(tables: Set<String>) {
+            // 12-19 补诊断：此前监听是否真收到表变更在日志里不可见
+            // （只有「真改了卡」才打日志），排查「重启才生效」时无从判断哪一环断了。
+            logger.debug { "表失效通知: $tables → 排队重扫" }
             InvalidVoiceReassigner.onConfigChanged()
         }
     }
+
+    /** 序列化「确定性调用」与「监听触发」两条路径，避免同一时刻两边各扫一遍 */
+    private val scanLock = Any()
 
     /** 在 App.onCreate 调用一次；可重复调用（幂等） */
     fun start() {
@@ -95,6 +101,7 @@ object InvalidVoiceReassigner {
                 val ruleId = dbm.speechRuleDao.allEnabled.firstOrNull()?.ruleId
                 SpeechRuleIds.refresh(ruleId)
                 dbm.invalidationTracker.addObserver(dbObserver)
+                logger.info { "失效标签重分配：Room 表失效监听已注册（rule=$ruleId）" }
             }.onFailure {
                 logger.warn(it) { "失效标签重分配：监听注册失败（不影响配置写入）" }
             }
@@ -129,6 +136,58 @@ object InvalidVoiceReassigner {
         trigger.trySend(Unit)
     }
 
+    /**
+     * 确定性重分（12-19 用户令「以后标签失效立马就重新分配」）。
+     *
+     * ## 为什么光有 Room 监听不够
+     * 监听是**异步 + 300ms 防抖 + 签名去重**三件事叠起来的：任一环没走通（设备休眠时
+     * 回调迟到、App 刚启动还没注册、写库路径不触发失效通知），用户就会在角色列表看到
+     * ⚠、朗读时听到兜底声——12-19 用户实报的正是这个：听了一路兜底，点开列表几个失效
+     * 发音人明晃晃挂着，重启才好。监听只能是「省一次扫」的优化，不能是唯一触发点。
+     *
+     * 所以在两个「确定会发生」的时点直接调本函数：
+     *  - 打开角色列表前（保证看到的那一刻就不带 ⚠）；
+     *  - 每笔合成前的 [TextProcessor.init]（保证朗读用的一定是修好的表，
+     *    且规则随后 `reloadCharacterRecords()` 读到的就是修好的表）。
+     *
+     * @param enabledTags 当前启用配置项的标签全集（口径与角色列表 ⚠ 判据同源）
+     * @param force 跳过「启用标签集签名」去重，无条件扫一遍角色表。确定性调用一律 true：
+     *   签名只认「启用标签集合变没变」，而失效卡也可能在集合没变时冒出来——朗读链自己换书
+     *   （规则 JS 内部切槽并整表写回主表）走的就是这条，App 侧签名毫不知情。只读一次十几 KB
+     *   的 JSON、无改动不落盘，代价远低于「用户看到 ⚠ / 听到兜底声」。
+     * @return 实际改动张数（0 = 无事可做 / 落盘失败）
+     */
+    fun reassignNow(
+        enabledTags: Collection<String>,
+        notify: Boolean = true,
+        ruleId: String = SpeechRuleIds.RULE_ID,
+        force: Boolean = false,
+    ): Int {
+        val tags = enabledTags.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (tags.isEmpty()) return 0
+        return synchronized(scanLock) {
+            val sig = signatureOf(ruleId, tags)
+            if (!force && sig == lastSignature) return@synchronized 0
+            val changed = CharacterRecordsFile.reassignInvalidVoices(ruleId, tags)
+            if (changed == null) {
+                // 落盘失败：不记签名，下一笔再试
+                logger.warn { "失效标签重分配落盘失败，等待下一轮重试（rule=$ruleId）" }
+                return@synchronized 0
+            }
+            lastSignature = sig
+            if (changed > 0) {
+                logger.info {
+                    "失效标签即时重分配: $changed 张卡（rule=$ruleId, 启用标签 ${tags.size} 个，确定性调用）"
+                }
+                version.value++
+                if (notify) notifyUser(changed)
+            } else {
+                logger.debug { "失效标签检查: 无需改动（rule=$ruleId, 启用标签 ${tags.size} 个）" }
+            }
+            changed
+        }
+    }
+
     private fun runOnce() {
         val ruleId = SpeechRuleIds.RULE_ID
         // 口径与角色列表的 ⚠ 判据、朗读链 TtsRepository.getAllTts() 完全一致：
@@ -141,22 +200,8 @@ object InvalidVoiceReassigner {
             lastSignature = signatureOf(ruleId, enabledTags)
             return
         }
-        val sig = signatureOf(ruleId, enabledTags)
-        if (sig == lastSignature) return
-
-        val changed = CharacterRecordsFile.reassignInvalidVoices(ruleId, enabledTags)
-        if (changed == null) {
-            // 有改动但落盘失败：不记签名，下一轮通知/重启后再试
-            logger.warn { "失效标签重分配落盘失败，等待下一轮重试（rule=$ruleId）" }
-            return
-        }
-        // 签名在成功扫完之后才落：中途抛异常（文件被占等）下一轮还能重试
-        lastSignature = sig
-        if (changed > 0) {
-            logger.info { "失效标签即时重分配: $changed 张卡（rule=$ruleId, 启用标签 ${enabledTags.size} 个）" }
-            version.value++
-            notifyUser(changed)
-        }
+        // 与确定性调用同一条实现：签名在成功扫完之后才落，中途抛异常（文件被占等）下一轮还能重试
+        reassignNow(enabledTags)
     }
 
     /** 签名 = 规则 id + 启用标签全集（排序去序，只关心「集合变没变」） */

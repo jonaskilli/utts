@@ -411,14 +411,34 @@ object CharacterRecordsFile {
         if (valid.isEmpty()) return 0
         val pool = valid.toList()
         var changed = 0
+        // 12-19：分档计数。此前只在「真有改动」时打日志 ⇒「机制没触发」与「触发了但判不该改」
+        // 在日志里完全一样，只能靠重启后是否恢复倒推（12-19 排查就卡在这里）。
+        var invalidSeen = 0
+        var noCategory = 0
+        var noCandidate = 0
         for (i in records.indices) {
             val rec = records[i]
             val current = rec.voice
             if (current.isEmpty()) continue
             if (current in valid) continue
-            val newVoice = pickCategoryVoice(current, records, i, pool) ?: continue
+            invalidSeen++
+            if (categoryBaseOf(current) == null) {
+                noCategory++
+                continue
+            }
+            // 整类删空 / 同类只剩自己：pickCategoryVoice 返回 null，
+            // 不跨类别降级，保持原样继续 ⚠（只计数，不落盘）
+            val newVoice = pickCategoryVoice(current, records, i, pool)
+            if (newVoice == null) {
+                noCandidate++
+                continue
+            }
             rec.obj.put("voice", newVoice)
             changed++
+        }
+        fileLogger.debug {
+            "失效标签扫描: 角色 ${records.size} 条，失效 $invalidSeen 条，重分 $changed 条，" +
+                "类别认不出 $noCategory 条，同类无候选 $noCandidate 条（启用标签 ${valid.size} 个）"
         }
         if (changed > 0) {
             val ok = saveRecords(tagRuleId, records)
