@@ -1,6 +1,13 @@
 package com.github.jing332.tts_server_android.compose.settings
 
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Speed
@@ -20,6 +27,9 @@ import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,13 +40,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastRoundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.github.jing332.compose.widgets.AppDialog
 import com.github.jing332.compose.widgets.TextFieldDialog
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.conf.AppConfig
@@ -397,6 +410,114 @@ internal fun ColumnScope.SysttsSettingsScreen(
         show = !search.active(),
         showHeader = false,
     ) {
+    // ===== 12-21 尾音检测 =====
+    // 12-21 用户令：设置列表里只放一个「检测尾音」入口（跟 U阅 的「检测尾音」弹窗一样，
+    // 一个界面把总开关和 4 个参数全包了），不把 5 个控件摊在列表里。
+    // 放在稳定性区第一项：它默认开启、直接决定每段听感是否「没念完就跳」，重要程度最高；
+    // 重试次数/请求超时/看门狗等调参项放它后面。
+    var showTailCheckDialog by remember { mutableStateOf(false) }
+    SettingItem(search, "尾音", "tail", "检测", "截断", "戛然而止", "打回", "重合成", "阈值", "门限", "豁免") {
+        BasePreferenceWidget(
+            onClick = { showTailCheckDialog = true },
+            title = { Text(stringResource(id = R.string.tail_check)) },
+            subTitle = { Text(stringResource(id = R.string.tail_check_summary)) },
+            icon = { Icon(Icons.Default.StackedLineChart, null) },
+            // 弹窗行不分叉跳页（10-09 口径：进新页面才出 ›）
+            showChevron = false,
+        ) {
+            Text(
+                stringResource(
+                    id = if (SystemTtsConfig.isTailCheckEnabled.value) R.string.tail_check_status_on
+                    else R.string.tail_check_status_off
+                ),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            )
+        }
+    }
+    if (showTailCheckDialog) {
+        // 草稿态：确定才写回配置，取消保持原值（U阅 弹窗同为「确定才保存」）
+        var tailEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
+        var tailRetryText by remember { mutableStateOf(SystemTtsConfig.tailCheckMaxRetry.value.toString()) }
+        var tailHardCutText by remember { mutableStateOf(SystemTtsConfig.tailCheckHardCutDb.value.toInt().toString()) }
+        var tailAudibleText by remember { mutableStateOf(SystemTtsConfig.tailCheckAudibleDb.value.toInt().toString()) }
+        var tailMinDurationText by remember { mutableStateOf(SystemTtsConfig.tailCheckMinDurationMs.value.toString()) }
+        AppDialog(
+            onDismissRequest = { showTailCheckDialog = false },
+            title = { Text(stringResource(id = R.string.tail_check)) },
+            content = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = stringResource(id = R.string.tail_check_enable),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Switch(
+                            checked = tailEnabled,
+                            onCheckedChange = { tailEnabled = it },
+                        )
+                    }
+                    Text(
+                        text = stringResource(id = R.string.tail_check_dialog_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp, end = 8.dp, bottom = 6.dp),
+                    )
+                    TailCheckNumberRow(
+                        label = stringResource(id = R.string.tail_check_retry),
+                        value = tailRetryText,
+                        onValueChange = { v -> tailRetryText = v.filter { it.isDigit() }.take(2) },
+                        summary = stringResource(id = R.string.tail_check_retry_summary),
+                    )
+                    TailCheckNumberRow(
+                        label = stringResource(id = R.string.tail_check_hard_cut_db),
+                        value = tailHardCutText,
+                        onValueChange = { v -> tailHardCutText = v.filter { it.isDigit() }.take(2) },
+                        summary = stringResource(id = R.string.tail_check_hard_cut_db_summary),
+                    )
+                    TailCheckNumberRow(
+                        label = stringResource(id = R.string.tail_check_audible_db),
+                        value = tailAudibleText,
+                        onValueChange = { v -> tailAudibleText = v.filter { it.isDigit() }.take(2) },
+                        summary = stringResource(id = R.string.tail_check_audible_db_summary),
+                    )
+                    TailCheckNumberRow(
+                        label = stringResource(id = R.string.tail_check_min_duration_ms),
+                        value = tailMinDurationText,
+                        onValueChange = { v -> tailMinDurationText = v.filter { it.isDigit() }.take(4) },
+                        summary = stringResource(id = R.string.tail_check_min_duration_ms_summary),
+                    )
+                }
+            },
+            buttons = {
+                TextButton(onClick = { showTailCheckDialog = false }) {
+                    Text(stringResource(id = R.string.cancel))
+                }
+                TextButton(onClick = {
+                    // 输入框可能被留空/清掉：按各字段默认值兜底并钳到 UI 允许区间
+                    SystemTtsConfig.isTailCheckEnabled.value = tailEnabled
+                    SystemTtsConfig.tailCheckMaxRetry.value =
+                        (tailRetryText.toIntOrNull() ?: 2).coerceIn(0, 5)
+                    SystemTtsConfig.tailCheckHardCutDb.value =
+                        (tailHardCutText.toIntOrNull() ?: 8).coerceIn(5, 40).toFloat()
+                    SystemTtsConfig.tailCheckAudibleDb.value =
+                        (tailAudibleText.toIntOrNull() ?: 5).coerceIn(3, 30).toFloat()
+                    SystemTtsConfig.tailCheckMinDurationMs.value =
+                        (tailMinDurationText.toIntOrNull() ?: 200).coerceIn(100, 2000)
+                    showTailCheckDialog = false
+                }) {
+                    Text(stringResource(id = R.string.ok))
+                }
+            },
+        )
+    }
+
     var maxRetry by remember { SystemTtsConfig.maxRetryCount }
     val maxRetryValue =
         if (maxRetry == 0) stringResource(id = R.string.no_retries) else maxRetry.toString()
@@ -532,88 +653,6 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
-    // ===== 12-21 尾音检测 =====
-    // 放在「稳定性」区：它解决的是「合成出来的音频末尾被截断」这类故障，
-    // 与「重试/超时/兜底」同属一套「对着不完美结果补救」的语义。
-    var tailCheckEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
-    SettingItem(search, "尾音", "tail", "检测", "截断", "戛然而止") {
-        SwitchPreference(
-            title = { Text(stringResource(R.string.tail_check)) },
-            subTitle = { Text(stringResource(R.string.tail_check_summary)) },
-            checked = tailCheckEnabled,
-            onCheckedChange = { tailCheckEnabled = it },
-            icon = { Icon(Icons.Default.StackedLineChart, null) }
-        )
-    }
-
-    if (tailCheckEnabled) {
-        var tailRetry by remember { SystemTtsConfig.tailCheckMaxRetry }
-        val tailRetryValue =
-            if (tailRetry == 0) stringResource(id = R.string.no_retries) else tailRetry.toString()
-        SettingItem(search, "尾音", "tail", "打回", "次数", "重合成") {
-            SliderPreference(
-                title = { Text(stringResource(id = R.string.tail_check_retry)) },
-                subTitle = { Text(stringResource(id = R.string.tail_check_retry_summary)) },
-                value = tailRetry.toFloat(),
-                onValueChange = { tailRetry = it.fastRoundToInt() },
-                valueRange = 0f..5f,
-                steps = 4,
-                icon = { Icon(Icons.Default.Repeat, null) },
-                label = tailRetryValue,
-            )
-        }
-
-        // 与「目标响度」同一写法：remember { MutableState<Float> } + by，赋值即写回配置
-        // （即调即存）；UI 侧保持 Float，免得依赖 Double 版 fastRoundToInt 的重载解析。
-        var tailHardCut by remember { SystemTtsConfig.tailCheckHardCutDb }
-        val tailHardCutLabel = "${tailHardCut.fastRoundToInt()} dB"
-        SettingItem(search, "尾音", "tail", "硬切", "阈值") {
-            SliderPreference(
-                title = { Text(stringResource(id = R.string.tail_check_hard_cut_db)) },
-                subTitle = { Text(stringResource(id = R.string.tail_check_hard_cut_db_summary)) },
-                value = tailHardCut,
-                onValueChange = { tailHardCut = it.fastRoundToInt().toFloat() },
-                valueRange = 5f..40f,
-                steps = 34,
-                icon = { Icon(Icons.Default.AccessTime, null) },
-                label = tailHardCutLabel,
-            )
-        }
-
-        var tailAudible by remember { SystemTtsConfig.tailCheckAudibleDb }
-        val tailAudibleLabel = "${tailAudible.fastRoundToInt()} dB"
-        SettingItem(search, "尾音", "tail", "可听", "门限") {
-            SliderPreference(
-                title = { Text(stringResource(id = R.string.tail_check_audible_db)) },
-                subTitle = { Text(stringResource(id = R.string.tail_check_audible_db_summary)) },
-                value = tailAudible,
-                onValueChange = { tailAudible = it.fastRoundToInt().toFloat() },
-                valueRange = 3f..30f,
-                steps = 26,
-                icon = { Icon(Icons.Default.AccessTime, null) },
-                label = tailAudibleLabel,
-            )
-        }
-
-        var tailMinDuration by remember { SystemTtsConfig.tailCheckMinDurationMs }
-        val tailMinDurationLabel = "${tailMinDuration}ms"
-        SettingItem(search, "尾音", "tail", "豁免", "时长") {
-            SliderPreference(
-                title = { Text(stringResource(id = R.string.tail_check_min_duration_ms)) },
-                subTitle = { Text(stringResource(id = R.string.tail_check_min_duration_ms_summary)) },
-                value = tailMinDuration.toFloat(),
-                // 100ms 步进吸附，与段间停顿同一套手感
-                onValueChange = { tailMinDuration = (it / 100f).fastRoundToInt() * 100 },
-                valueRange = 100f..2000f,
-                steps = 18,
-                buttonSteps = 100f,
-                buttonLongSteps = 500f,
-                icon = { Icon(Icons.Default.AccessTime, null) },
-                label = tailMinDurationLabel,
-            )
-        }
-    }
-
     var watchdogSeconds by remember { SystemTtsConfig.timeoutWatchdogSeconds }
     val watchdogValue = if (watchdogSeconds == 0) stringResource(id = R.string.disabled) else "${watchdogSeconds}s"
     SettingItem(search, "看门狗", "watchdog", "超时保护", "超时") {
@@ -629,5 +668,43 @@ internal fun ColumnScope.SysttsSettingsScreen(
     }
 
     } // 稳定性区收尾
+    }
+}
+
+/**
+ * 尾音检测弹窗里的一行数字输入：左侧名称 + 右侧数字框 + 下方一行说明（照 U阅 的弹窗布局）。
+ * 键盘固定数字（与 U阅 的 TYPE_CLASS_NUMBER 对齐），过滤非数字由调用方 onValueChange 收口。
+ */
+@Composable
+private fun TailCheckNumberRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    summary: String,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = label,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                modifier = Modifier.width(96.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
+        }
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
