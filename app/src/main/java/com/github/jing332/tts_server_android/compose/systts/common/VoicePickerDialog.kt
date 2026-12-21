@@ -275,7 +275,8 @@ fun VoicePickerDialog(
     // 拿它的 tag 会让面板顶部分类显示成别的发音人类别（与角色行上的失效标签对不上）。
     val displayTag = if (anchorMissing && anchorTag.isNotBlank()) anchorTag else config.speechRule.tag
     val displayCategory = extractTagCategory(
-        ruleTags?.get(displayTag) ?: config.speechRule.tagName
+        ruleTags?.get(displayTag)
+            ?: if (anchorMissing && anchorTag.isNotBlank()) anchorTag else config.speechRule.tagName
     )
     // 添加角色 / 释放并固定两种模式都走绑定候选链路（分类下拉+池子∩启用候选），只是落库分支不同
     val addMode = createIfMissing || releaseOwnerName.isNotBlank()
