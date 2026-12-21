@@ -474,8 +474,8 @@ fun VoicePickerDialog(
     //    （标签还有启用配置就必须留在池子里）；
     // ③ 10-04 改（用户拍板）：标签删空时**立即**给当前书受影响角色改绑同类别新发音人
     //    （reassignVoicesForTag，选声照 1003 assignVoice）；不再等朗读时规则自愈。
-    //    同类无候选（整类删空）按朗读规则降组顺序兜底（年龄优先级→同性别全量→兜底标签），
-    //    不再让角色长期停在「tag + ⚠」。
+    //    同类无候选（整类删空）时保持原状继续「tag + ⚠」（不再跨类别降级）；
+    //    仅特殊男/特殊女例外，改用「男青年」「女青年」分类里的启用发音人。
     fun deletePreviewedConfig(target: SystemTtsV2) {
         val targetDto = target.config as? TtsConfigurationDTO ?: return
         val targetTag = targetDto.speechRule.tag
