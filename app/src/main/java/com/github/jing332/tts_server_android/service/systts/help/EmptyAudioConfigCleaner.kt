@@ -20,15 +20,17 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  * status=2，最后由插件桥接层把零音频报上来。不是超时、断线、API 错误、变量没填、插件未适配。
  * 超时/WebSocket错误/API错误/`No data written` 等一律不在此列。
  *
- * 另外收紧了四道闸，宁可这次不删，不能误删：
+ * 另外收紧了几道闸，宁可这次不删，不能误删：
  *  1. 报错消息里带的 pluginId 必须与当前配置项一致，且异常链里确实有 Rhino（插件 JS 桥接层）；
- *  2. 只删**已保存且库里 pluginId+voice 仍然匹配**的配置项；试听广场/未保存草稿/临时音色不删；
- *  3. 同一个配置项要**两次独立请求**都出现该错误、且首尾相隔至少 1 分钟才删
- *     （同一笔请求内部的重试只算一次；只连续两秒失败不算“一直报错”），
- *     中途成功出过非空音频就清零；
- *  4. 还要有**同一插件的另一个音色最近 3 分钟内成功出声**作见证；
+ *  2. 只删**已保存且库里完整音源（pluginId/voice/locale/参数/变量 data）仍然匹配**的配置项；
+ *     试听草稿、试听广场/未保存音色不删；核对与删除在同一事务内完成；
+ *  3. 同一个配置项要**两次独立请求**都出现该错误、首尾相隔 1–10 分钟才删
+ *     （同一笔请求内部的重试只算一次；只连续两秒失败不算“一直报错”；
+ *     失败状态 30 分钟过期，跨度超 10 分钟重新起算），中途成功出过非空音频就整项清零；
+ *  4. 还要有**同一插件的另一个音色在本配置开始失败之后、最近 3 分钟内成功出声**作见证；
  *     同一插件的其他声音也报错/从未成功，则说明是插件或服务端整体问题，不删。
- * 另外，60 秒内如果有**别的配置项**也报同一错误，视为服务端/网络整体异常，同样不删。
+ * 另外，60 秒内如果有**别的配置项**也报同一错误，视为服务端/网络整体异常：清空全部失败计数
+ * 并进入 2 分钟冷却期，冷却期内不计数、不删除。
  *
  * 删除收尾照抄角色页手动删配置项：删库 → 清引擎缓存 → 标签无启用配置时移除并重分角色 →
  * 刷新角色列表版本与 TTS 服务配置。只有删除确实发生时才通知，不误报。
@@ -38,6 +40,7 @@ object EmptyAudioConfigCleaner {
 
     private const val REQUIRED_FAIL_WAVES = 2
     private const val MIN_FAIL_SPAN_MS = 60_000L
+    private const val MAX_FAIL_SPAN_MS = 10 * 60_000L
     private const val FAIL_STATE_TTL_MS = 30 * 60_000L
     private const val SAME_ATTEMPT_DEDUPE_MS = 2_000L
     private const val MULTI_CONFIG_WINDOW_MS = 60_000L
@@ -220,6 +223,12 @@ object EmptyAudioConfigCleaner {
 
             val ns = state ?: FailState()
             if (state == null) ns.firstFailAt = now
+            // 只认“持续报错”：跨度超过 MAX_FAIL_SPAN_MS 的孤立旧失败不与本次拼接，
+            // 以本次失败作为新窗口起点重新计数（随后还要再过 1 分钟且再失败一次）。
+            if (state != null && now - ns.firstFailAt > MAX_FAIL_SPAN_MS) {
+                ns.waves = 0
+                ns.firstFailAt = now
+            }
             ns.waves++
             ns.lastAttemptId = attemptId
             ns.lastFailAt = now
@@ -276,11 +285,10 @@ object EmptyAudioConfigCleaner {
         synchronized(lock) {
             lastGoodByPlugin[pluginId] = LastGood(voice, now)
             if (configId != 0L) {
-                val key = Key(configId, snapshot)
-                failStates.remove(key)
-                if (failStates.keys.none { it.configId == configId }) {
-                    recentFailByConfig.remove(configId)
-                }
+                // 同一配置项无论之前失败时是哪份草稿/音源快照，成功一次就整项清零；
+                // 避免“改了参数成功后又改回旧快照，旧失败计数续上”。
+                failStates.keys.removeAll { it.configId == configId }
+                recentFailByConfig.remove(configId)
             }
         }
     }
@@ -294,25 +302,41 @@ object EmptyAudioConfigCleaner {
 
     /** 调用方已持有 [lock]。删前重新核对库里的配置项仍是同一插件同一音色。 */
     private fun deleteIfStillMatches(key: Key): DeletedConfig? {
-        // DAO 声明 get 非空，但 Room 查不到行时实际会返回 null；显式标注可空以消除
-        // “elvis always returns left”警告，同时保住查不到时的兜底。
-        val entry: SystemTtsV2? = dbm.systemTtsV2.get(key.configId)
-        if (entry == null) {
-            failStates.remove(key)
-            return null
+        // 查库、核对完整音源、按 id 删除放进同一事务：避免“刚核对完就被界面保存成正常音色、
+        // 随后仍按旧核对结果删掉更新后的行”。
+        var foundEntry: SystemTtsV2? = null
+        var foundSource: PluginTtsSource? = null
+        var mismatch = false
+        dbm.runInTransaction {
+            // DAO 声明 get 非空，但 Room 查不到行时实际会返回 null；显式标注可空以消除
+            // “elvis always returns left”警告，同时保住查不到时的兜底。
+            val entry: SystemTtsV2? = dbm.systemTtsV2.get(key.configId)
+            if (entry == null) return@runInTransaction
+            val dto = entry.config as? TtsConfigurationDTO
+            val dbSource = dto?.source as? PluginTtsSource
+            if (dto == null || dbSource == null || dbSource.snapshot() != key.source) {
+                mismatch = true
+                return@runInTransaction
+            }
+            dbm.systemTtsV2.delete(entry)
+            foundEntry = entry
+            foundSource = dbSource
         }
-        val dto = entry.config as? TtsConfigurationDTO
-        val dbSource = dto?.source as? PluginTtsSource
-        if (dto == null || dbSource == null || dbSource.snapshot() != key.source) {
+        val entry = foundEntry
+        val dbSource = foundSource
+        if (entry == null || dbSource == null) {
             logger.warn {
-                "空音频配置 ${key.configId} 删除前核对失败：库中插件/音色/变量等完整音源已变化，取消删除"
+                if (mismatch) {
+                    "空音频配置 ${key.configId} 删除前核对失败：库中插件/音色/变量等完整音源已变化，取消删除"
+                } else {
+                    "空音频配置 ${key.configId} 删除前核对失败：库中已不存在该配置，取消删除"
+                }
             }
             failStates.remove(key)
             return null
         }
 
-        val tag = dto.speechRule.tag
-        dbm.systemTtsV2.delete(entry)
+        val tag = (entry.config as? TtsConfigurationDTO)?.speechRule?.tag ?: ""
         runCatching { CachedEngineManager.removeEngine(dbSource) }
 
         var reassigned = 0
