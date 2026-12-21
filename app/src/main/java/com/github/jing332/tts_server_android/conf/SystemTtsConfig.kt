@@ -209,6 +209,69 @@ object SystemTtsConfig {
         initialValue = 3
     )
 
+    // ========== 尾音检测（12-21 新增） ==========
+    // 合成音频末尾「戛然而止」（服务端截断）时打回重合成。
+    // 判定在 DefaultResultProcessor 里做，算法见 lib-tts 的 AudioTailChecker
+    // （U阅 detectAbruptTail 同源移植），默认参数与 SynthesizerConfig 的兜底值必须一致。
+
+    /**
+     * 尾音检测总开关。
+     *
+     * 默认 **关闭**：开启后每笔非流式合成要先把整段 PCM 缓冲下来再判尾音，
+     * 内存与首次出声都会多一点点开销；先让用户在「稳定性」页显式打开。
+     * 开启后对**流式播放模式**与**本地音效**自动跳过（见 DefaultResultProcessor.tailCheckConfigFor）。
+     */
+    val isTailCheckEnabled = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "isTailCheckEnabled",
+        initialValue = false
+    )
+
+    /**
+     * 尾音不合格后打回重合成的最多次数（0 = 只检测记录、不打回）。
+     *
+     * 默认 **2**：这个次数**不占**「最大重试次数」的预算（那是网络失败的账），
+     * 打回也只是同音色再合成一次、不换备用音色。给 2 次足够避开偶发截断，
+     * 又不会让该段一直等下去（每多一次就多等一次合成时长）。
+     */
+    val tailCheckMaxRetry = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailCheckMaxRetry",
+        initialValue = 2
+    )
+
+    /**
+     * 可听门限（dB）：窗电平高出底噪多少算「还能听见」。
+     * 调小 → 更容易认定还在出声（打回变多）；调大 → 更容易认定已结束。
+     */
+    val tailCheckAudibleDb = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailCheckAudibleDb",
+        initialValue = 5f
+    )
+
+    /**
+     * 硬切判定阈值（dB）：同时决定两条判据——
+     *  · 规则1 的绝对阈值 = -60dBFS - (本值 - 8)；
+     *  · 规则2/3 的绝对电平门槛固定不随本值变（-42 / -35 dBFS）。
+     * 调小 → 更严格、打回更多（可能误判正常尾音）；调大 → 更宽松、漏判变多。
+     */
+    val tailCheckHardCutDb = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailCheckHardCutDb",
+        initialValue = 8f
+    )
+
+    /**
+     * 豁免时长（毫秒）：短于该时长的音频不检测。
+     * 短句的尾音衰减占总时长比例大，去判「戛然而止」误判率高。
+     */
+    val tailCheckMinDurationMs = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailCheckMinDurationMs",
+        initialValue = 200
+    )
+
     // ========== 响度均衡配置 ==========
 
     /** 响度均衡总开关，默认开启 */

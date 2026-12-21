@@ -21,7 +21,9 @@ import kotlinx.coroutines.sync.Mutex
 import com.github.jing332.common.audio.exo.SampleRateResampleProcessor
 import com.github.jing332.common.utils.rootCause
 import com.github.jing332.common.utils.toByteArray
+import com.github.jing332.database.entities.systts.source.LocalTtsSource
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
+import com.github.jing332.tts.util.AudioTailChecker
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.StreamProcessorError.AudioDecoding
 import com.github.jing332.tts.speech.plugin.engine.JsBridgeInputStream
@@ -47,6 +49,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import kotlin.jvm.Throws
@@ -130,6 +133,40 @@ internal class DefaultResultProcessor(
          */
         private const val MIN_READ_TIMEOUT_FLOOR_MS = 1_500L
 
+        /**
+         * 尾音检测开启时，把成品 PCM 分块交给调用方的大小（字节）。
+         * 96KB ＝ 24kHz·16bit·单声道 2 秒；与旧实现「处理器每轮输出一块」的量级同阶，
+         * 不改变 SystemTtsService 侧 `audioAvailable` 的分片节奏。
+         */
+        private const val TAIL_FLUSH_CHUNK_BYTES = 96_000
+
+    }
+
+    /**
+     * 这一次请求要不要做尾音检测；要则返回检测参数。
+     *
+     * 不检测的三类（都是「尾音天生不自然」或「没有尾音」的音频，检测只会误判）：
+     *  1. 开关关闭；
+     *  2. **流式播放模式**：`streamPlayEnabled` 下是边下边解边播，没有「整段末尾」可判，
+     *     强行缓冲等于把流式变成非流式（首句出声延迟会退回到整段合成时长）；
+     *  3. **本地音效 / 本地 TTS**（[LocalTtsSource]）：音效本来就是硬切素材，
+     *     本地 TTS 的音频不可重合成也无网络截断风险。
+     *
+     * 另外极短文本（去标点后少于 2 个字，如「哦」「嗯」）不检测：
+     * 这类音频全程只占一两个包络窗，规则 2/3 的「贴尾」判据没有统计意义，
+     * 而它们本来也没有可感知的尾音。
+     */
+    private fun tailCheckConfigFor(request: RequestPayload): AudioTailChecker.Config? {
+        if (!context.cfg.tailCheckEnabled()) return null
+        if (context.cfg.streamPlayEnabled()) return null
+        if (request.config.source is LocalTtsSource) return null
+        val effectiveChars = request.text.count { it.isLetterOrDigit() }
+        if (effectiveChars < 2) return null
+        return AudioTailChecker.Config(
+            audibleAboveFloorDb = context.cfg.tailCheckAudibleDb(),
+            hardCutAboveFloorDb = context.cfg.tailCheckHardCutDb(),
+            minDurationMs = context.cfg.tailCheckMinDurationMs(),
+        )
     }
 
     /** 当前持锁方从何时开始持有（ActiveClock；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
@@ -423,6 +460,8 @@ internal class DefaultResultProcessor(
                             targetSampleRate = targetSampleRate,
                             callback = callback,
                             requestCostMs = requestCostMs,
+                            sourceSize = fetched.size,
+                            sourceCostMs = fetched.costMs,
                         )
                     } finally {
                         retryLock.unlock()
@@ -449,6 +488,8 @@ internal class DefaultResultProcessor(
                     targetSampleRate = targetSampleRate,
                     callback = callback,
                     requestCostMs = requestCostMs,
+                    sourceSize = fetched.size,
+                    sourceCostMs = fetched.costMs,
                 )
             } finally {
                 // 解的一定是上面锁住的那把：自愈换锁后 processMutex 已不是它，不能解新的
@@ -477,12 +518,24 @@ internal class DefaultResultProcessor(
         targetSampleRate: Int,
         callback: PcmAudioDataListener,
         requestCostMs: Long,
+        // 取流阶段原始字节数与耗时：仅尾音打回时用于还原「获取成功」日志
+        sourceSize: Int = 0,
+        sourceCostMs: Long = 0,
     ): Result<Unit, StreamProcessorError> {
         val config = request.config
         logger.debug {
             "req=${request.text}, sampleRate=${config.audioFormat.sampleRate}, targetSampleRate=${targetSampleRate}"
         }
 
+
+        // ===== 12-21 尾音检测 =====
+        // 开启时先把「原始解码 PCM」（判尾音用，与 U阅 同口径：必须在变速/去静音之前量）
+        // 和「处理后的成品 PCM」（合格才交给调用方）各自缓冲起来。
+        // 不合格就整次丢弃、不写任何缓存，由 AbstractMixSynthesizer 同音色打回重合成。
+        val tailCheckCfg = tailCheckConfigFor(request)
+        val tailCheckActive = tailCheckCfg != null
+        val rawTailBuffer = if (tailCheckActive) ByteArrayOutputStream() else null
+        val pendingOutput = if (tailCheckActive) ByteArrayOutputStream() else null
         try {
             // 响度均衡：始终开启，计算当前发音人的增益
             val loudnessInfo = SpeakerLoudnessManager.infoFor(config)
@@ -656,6 +709,13 @@ internal class DefaultResultProcessor(
              */
             fun emit(out: ByteBuffer) {
                 val bytes = out.toByteArray()
+                if (pendingOutput != null) {
+                    // 尾音检测开启：成品先攒着，检测通过再一次性交给调用方；
+                    // 不合格时整次丢弃（调用方收到 TailAbrupt 后走重合成），
+                    // 避免半截音频先写进 U阅 的临时文件。
+                    if (bytes.isNotEmpty()) pendingOutput.write(bytes)
+                    return
+                }
                 if (bytes.isEmpty()) {
                     callback.receive(ByteBuffer.wrap(bytes))
                     return
@@ -664,6 +724,16 @@ internal class DefaultResultProcessor(
             }
 
             fun handle(pcm: ByteBuffer?) {
+                // 尾音检测采集原始解码 PCM（在任何处理管线之前）。duplicate 不影响主链路消费。
+                if (rawTailBuffer != null && pcm != null) {
+                    val dup = pcm.duplicate()
+                    val len = dup.remaining()
+                    if (len > 0) {
+                        val arr = ByteArray(len)
+                        dup.get(arr)
+                        rawTailBuffer.write(arr)
+                    }
+                }
                 // 语速采样器一旦本段需要就始终挂上（它要统计整段语音时长，不能中途摘）
                 val attachSpeedSampler = needsSpeedAnalysis
                 val attachSampler = needsLoudnessAnalysis && !samplerAttached
@@ -713,6 +783,55 @@ internal class DefaultResultProcessor(
                     Err(StreamProcessorError.AudioSource(e.rootCause))
                 else
                     Err(StreamProcessorError.AudioDecoding(e))
+            }
+
+            // ===== 尾音检测（在响度/语速学习之前）=====
+            // 不合格：丢弃本次成品 PCM，返回 TailAbrupt 交给合成器打回重试；
+            // 合格：把缓冲的成品按块发给调用方（与未开启时的输出内容一致）。
+            if (tailCheckActive && tailCheckCfg != null &&
+                rawTailBuffer != null && pendingOutput != null
+            ) {
+                val raw = rawTailBuffer.toByteArray()
+                val output = pendingOutput.toByteArray()
+                val result = AudioTailChecker.check(raw, inputSampleRate, inputChannelCount, tailCheckCfg)
+                if (result.abrupt && output.isNotEmpty()) {
+                    // ⚠️ 数字先格式化再插值：正文里若含 `%`，对拼接后的整串调 `format()` 会抛
+                    // IllegalFormatException（小说正文出现百分号并不罕见）。
+                    val tailLvl = "%.1f".format(result.tailLevelDb)
+                    logger.warn {
+                        "尾音检测不合格（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
+                            "时长=${result.durationMs}ms, 输出=${output.size}B）：${request.text.take(30)}"
+                    }
+                    // 丢弃本次的响度/语速采样，避免被拒的音频污染学习值
+                    if (samplerAttached) loudnessSamplingProcessor.resetStats()
+                    if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
+                    return Err(
+                        StreamProcessorError.TailAbrupt(
+                            tailLevelDb = result.tailLevelDb,
+                            reason = result.reason,
+                            pcm = output,
+                            sourceSize = sourceSize,
+                            costMs = sourceCostMs,
+                        )
+                    )
+                }
+                run {
+                    val tailLvl = "%.1f".format(result.tailLevelDb)
+                    logger.debug {
+                        "尾音检测通过（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
+                            "时长=${result.durationMs}ms）：${request.text.take(30)}"
+                    }
+                }
+                if (output.isEmpty()) {
+                    callback.receive(ByteBuffer.wrap(output))
+                } else {
+                    var off = 0
+                    while (off < output.size) {
+                        val len = minOf(TAIL_FLUSH_CHUNK_BYTES, output.size - off)
+                        callback.receive(ByteBuffer.wrap(output, off, len))
+                        off += len
+                    }
+                }
             }
 
             // 记录响度：采样器在管线中已算好累加值（手调后、增益前），这里只取结果。

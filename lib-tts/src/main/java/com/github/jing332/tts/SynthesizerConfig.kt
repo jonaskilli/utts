@@ -37,4 +37,25 @@ data class SynthesizerConfig(
     // 响度均衡目标响度（dBFS）：12-06 起由设置页给出，取代旧的 loudnessMaxGain 倍数口径。
     // 不在此处读取管理器内部常量，保持「设置层给值、算法层收敛」的单向依赖。
     var loudnessTargetDb: ValueProvider<Float> = { -17f },
+
+    // ==================== 尾音检测（12-21 新增）====================
+    // 合成音频末尾「戛然而止」（服务端截断）时打回重合成。判定放在
+    // DefaultResultProcessor（原始解码 PCM，早于变速/去静音），算法见 AudioTailChecker。
+    // 这几个 provider 的默认值与 SystemTtsConfig 的默认值**必须一致**，
+    // 否则会出现「设置页没动过、引擎却按另一套值跑」的错位（12-07 复核踩过同型问题）。
+
+    /** 尾音检测总开关。默认关闭：开启后每笔都要缓冲整段 PCM，先让用户显式打开。 */
+    var tailCheckEnabled: ValueProvider<Boolean> = { false },
+
+    /** 打回重合成的最多次数（0 = 只检测记录、不打回）。 */
+    var tailCheckMaxRetry: ValueProvider<Int> = { 2 },
+
+    /** 可听门限：高出底噪多少 dB 算「还能听见」。 */
+    var tailCheckAudibleDb: ValueProvider<Double> = { 5.0 },
+
+    /** 硬切判定阈值：末尾电平高出底噪多少 dB 判为戛然而止（同时决定规则1 的绝对阈值）。 */
+    var tailCheckHardCutDb: ValueProvider<Double> = { 8.0 },
+
+    /** 豁免时长：短于该毫秒数的音频不检测。 */
+    var tailCheckMinDurationMs: ValueProvider<Int> = { 200 },
 )

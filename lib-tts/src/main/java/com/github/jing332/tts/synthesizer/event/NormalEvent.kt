@@ -53,4 +53,30 @@ sealed interface NormalEvent : Event {
     ) : NormalEvent
 
     data class BgmCurrentPlaying(val source: BgmSource) : NormalEvent
+
+    /**
+     * 12-21：尾音检测打回重合成（合成音频末尾戛然而止，多半是服务端截断）。
+     *
+     * 单独一条事件而不是复用「重试」：两者语义不同——重试是「没合成出来」，
+     * 尾音打回是「合成出来了但收尾被切」，且它不消耗重试预算、不换音色。
+     * 服务层据此在日志页落一条 WARN 子行（带 MDC，能挂回自己那张卡）。
+     */
+    data class TailRetry(
+        val request: RequestPayload,
+        /** 本次是第几次打回（1-based） */
+        val attempt: Int,
+        /** 最多打回几次 */
+        val maxAttempt: Int,
+        /** 命中的判定规则：rule1/rule2/rule3 */
+        val reason: String,
+        /** 末尾终止电平（dBFS，越低越接近静音） */
+        val tailLevelDb: Double,
+    ) : NormalEvent
+
+    /** 12-21：尾音打回次数用尽、仍不合格，最终选用历次里尾音最好的那次交付 */
+    data class TailGiveUp(
+        val request: RequestPayload,
+        val maxAttempt: Int,
+        val tailLevelDb: Double,
+    ) : NormalEvent
 }

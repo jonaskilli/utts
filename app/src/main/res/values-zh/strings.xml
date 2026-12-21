@@ -523,6 +523,16 @@
     <string name="silent_audio_summary">去除音频中的静音、停顿部分</string>
     <string name="segment_pause">段间停顿</string>
     <string name="segment_pause_summary">段间插入固定静音，不受语速影响</string>
+    <string name="tail_check">检测尾音</string>
+    <string name="tail_check_summary">合成音频末尾被截断时自动重新合成</string>
+    <string name="tail_check_retry">打回次数</string>
+    <string name="tail_check_retry_summary">尾音不合格后重新合成的最多次数，0 = 只检测不重合成</string>
+    <string name="tail_check_hard_cut_db">硬切判定阈值（dB）</string>
+    <string name="tail_check_hard_cut_db_summary">调小 = 更严格、打回更多（可能误判正常尾音）；调大 = 更宽松</string>
+    <string name="tail_check_audible_db">可听门限（dB）</string>
+    <string name="tail_check_audible_db_summary">调小 = 更容易认定还在出声；调大 = 更容易认定已结束</string>
+    <string name="tail_check_min_duration_ms">豁免时长（毫秒）</string>
+    <string name="tail_check_min_duration_ms_summary">短于该时长的音频不检测（短句尾音占比大，误判率高）</string>
     <string name="prefetch_concurrency">播放并发数</string>
     <string name="prefetch_concurrency_summary">一次播放请求拆出的多段同时请求/解码的路数（也决定引擎实例池大小）。默认 3（实测 40.2 段/分、成功率 97%）；调高可提升长段吞吐，过高可能被服务端限流。不影响后台预热。</string>
     <string name="loading_audio_stream">加载流：%1$s</string>

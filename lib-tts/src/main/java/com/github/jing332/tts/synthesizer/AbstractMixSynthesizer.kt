@@ -512,6 +512,12 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 这样「一段最长 60s」才恒成立，U阅 65s 的保险丝永远在它之外。
         // 0 = 调用方没给段上下文（单笔/旧调用方）→ 退回旧的按笔口径。
         segmentDeadlineMs: Long = 0,
+        // 12-21 尾音打回：已打回次数 / 目前「尾音最好」的那次的成品 PCM 与末尾电平。
+        // 与重试链解耦——尾音打回**不消耗** maxRetries（那是网络失败的预算），
+        // 也**不切备用音色**（换嗓子解决不了服务端截断，用户还会听到音色漂移）。
+        tailRetry: Int = 0,
+        bestTailPcm: ByteArray? = null,
+        bestTailLevel: Double = Double.POSITIVE_INFINITY,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
@@ -641,6 +647,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     eventGate = eventGate, segmentKey = segmentKey,
                     // 12-09：兜底也吃段预算——它是这个段的一部分，不是另起一段
                     segmentDeadlineMs = segmentDeadlineMs,
+                    // 12-21：尾音打回的进度与「尾音最好」的那次随之透传，切换音色后不清零
+                    tailRetry = tailRetry,
+                    bestTailPcm = bestTailPcm,
+                    bestTailLevel = bestTailLevel,
                 )
             } else {
                 val next = retries + 1
@@ -665,6 +675,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 12-09：重试**共享**段预算——否则每次重试都重置计时，
                     // 「一段最长 60s」又变成「每笔每次重试各 50s」，U阅 照样先判死
                     segmentDeadlineMs = segmentDeadlineMs,
+                    // 12-21：尾音打回进度透传（同音色重试链上不清零）
+                    tailRetry = tailRetry,
+                    bestTailPcm = bestTailPcm,
+                    bestTailLevel = bestTailLevel,
                 )
             }
         }
@@ -873,6 +887,85 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         }
 
         processResult.onFailure { e ->
+            // ===== 12-21 尾音检测打回 =====
+            // 与其它失败**分开处理**：这不是「没合成出来」，而是「合成出来的尾音被截断」。
+            //  · 不消耗重试预算、不切备用音色：换嗓子不解决服务端截断，只会让音色漂移；
+            //  · 同音色重合成，最多 cfg.tailCheckMaxRetry() 次；
+            //  · 全程记录「尾音最好（末尾电平最低）」的那一次，打回用尽后发它，
+            //    保证不会因为一直不合格而整段没声音。
+            if (e is StreamProcessorError.TailAbrupt) {
+                val tailPcm = e.pcm
+                val tailLevel = e.tailLevelDb
+                val keepPcm = if (tailLevel < bestTailLevel) tailPcm else bestTailPcm
+                val keepLevel = if (tailLevel < bestTailLevel) tailLevel else bestTailLevel
+                val maxTailRetry = context.cfg.tailCheckMaxRetry().coerceAtLeast(0)
+                if (tailRetry < maxTailRetry) {
+                    // ⚠️ 数字先格式化再插值：正文含 `%` 时对整串 format() 会抛异常
+                    val lvl = "%.1f".format(tailLevel)
+                    logger.warn {
+                        "尾音打回：第 ${tailRetry + 1}/$maxTailRetry 次重合成（reason=${e.reason}, " +
+                            "末尾电平=${lvl}dBFS）：${request.text.take(30)}"
+                    }
+                    event(
+                        NormalEvent.TailRetry(
+                            request,
+                            attempt = tailRetry + 1,
+                            maxAttempt = maxTailRetry,
+                            reason = e.reason,
+                            tailLevelDb = tailLevel,
+                        ),
+                        request,
+                    )
+                    // 本次的流已经读完/作废，递归前先关掉，避免漏 fd
+                    runCatching { stream.close() }
+                    return requestAndProcess(
+                        sink, params, config, retries, maxRetries,
+                        roleName = roleName, failoverFromTag = failoverFromTag,
+                        bookName = bookName, chapterTitle = chapterTitle,
+                        reqId = request.reqId,
+                        paraIndex = paraIndex, paraTotal = paraTotal,
+                        paraSeq = paraSeq, paraSeqTotal = paraSeqTotal,
+                        eventGate = eventGate, segmentKey = segmentKey,
+                        segmentDeadlineMs = segmentDeadlineMs,
+                        tailRetry = tailRetry + 1,
+                        bestTailPcm = keepPcm,
+                        bestTailLevel = keepLevel,
+                    )
+                }
+                // 打回用尽：优先发「尾音最好」的那次（没有可用 Pcm 时退回本次的）
+                val fallbackPcm = keepPcm ?: tailPcm
+                runCatching { stream.close() }
+                if (fallbackPcm.isEmpty()) {
+                    // 极端：一次都没拿到可发的音频，按普通失败走原逻辑
+                    logger.error {
+                        "尾音打回用尽且无可用音频（reason=${e.reason}）：${request.text.take(30)}"
+                    }
+                    return retry(forceStandby = false)
+                }
+                run {
+                    val lvl = "%.1f".format(keepLevel)
+                    logger.warn {
+                        "尾音打回用尽（$maxTailRetry 次仍不合格，reason=${e.reason}, " +
+                            "选用末尾电平=${lvl}dBFS 的那次）：${request.text.take(30)}"
+                    }
+                }
+                event(
+                    NormalEvent.TailGiveUp(
+                        request,
+                        maxAttempt = maxTailRetry,
+                        tailLevelDb = keepLevel,
+                    ),
+                    request,
+                )
+                sink.trySendBlocking(ChannelPayload.Bytes(fallbackPcm))
+                // 与正常成功路径同口径补一条「获取成功」：这一笔确实交付了可用音频，
+                // 日志页不能因为「尾音不完美」就显示成失败。
+                event(
+                    NormalEvent.ReadAllFromStream(request, e.sourceSize, e.costMs),
+                    request,
+                )
+                return
+            }
             event(ErrorEvent.ResultProcessor(request, e), request)
             // 12-12（用户令「不能解决也得改善」）：读流阶段的失败也要分档——
             // 撞单飞锁「请等待当前请求完成」与内容类拒收都发生在**这里**，不在取流那条路。
@@ -883,6 +976,9 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                 is StreamProcessorError.HandleError -> e.error
                 is StreamProcessorError.AudioSource -> e.error
                 is StreamProcessorError.AudioDecoding -> e.error
+                // 尾音打回在上面已单独 return，理论上到不了这里；
+                // 真到了（未来新增分支漏接）也按「解码类失败」走原重试，不静默丢段。
+                is StreamProcessorError.TailAbrupt -> IllegalStateException("tail abrupt")
             }
             // 12-12 复核修（复核员点名，我自己核过）：读流失败这条分支原本**不关流**，
             // 而上面超时分支（790/797 行）都关了。正常情况下 retry() 会 removeEngine 顺带

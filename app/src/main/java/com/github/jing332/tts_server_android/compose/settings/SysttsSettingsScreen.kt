@@ -532,6 +532,88 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
+    // ===== 12-21 尾音检测 =====
+    // 放在「稳定性」区：它解决的是「合成出来的音频末尾被截断」这类故障，
+    // 与「重试/超时/兜底」同属一套「对着不完美结果补救」的语义。
+    var tailCheckEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
+    SettingItem(search, "尾音", "tail", "检测", "截断", "戛然而止") {
+        SwitchPreference(
+            title = { Text(stringResource(R.string.tail_check)) },
+            subTitle = { Text(stringResource(R.string.tail_check_summary)) },
+            checked = tailCheckEnabled,
+            onCheckedChange = { tailCheckEnabled = it },
+            icon = { Icon(Icons.Default.StackedLineChart, null) }
+        )
+    }
+
+    if (tailCheckEnabled) {
+        var tailRetry by remember { SystemTtsConfig.tailCheckMaxRetry }
+        val tailRetryValue =
+            if (tailRetry == 0) stringResource(id = R.string.no_retries) else tailRetry.toString()
+        SettingItem(search, "尾音", "tail", "打回", "次数", "重合成") {
+            SliderPreference(
+                title = { Text(stringResource(id = R.string.tail_check_retry)) },
+                subTitle = { Text(stringResource(id = R.string.tail_check_retry_summary)) },
+                value = tailRetry.toFloat(),
+                onValueChange = { tailRetry = it.fastRoundToInt() },
+                valueRange = 0f..5f,
+                steps = 4,
+                icon = { Icon(Icons.Default.Repeat, null) },
+                label = tailRetryValue,
+            )
+        }
+
+        // 与「目标响度」同一写法：remember { MutableState<Float> } + by，赋值即写回配置
+        // （即调即存）；UI 侧保持 Float，免得依赖 Double 版 fastRoundToInt 的重载解析。
+        var tailHardCut by remember { SystemTtsConfig.tailCheckHardCutDb }
+        val tailHardCutLabel = "${tailHardCut.fastRoundToInt()} dB"
+        SettingItem(search, "尾音", "tail", "硬切", "阈值") {
+            SliderPreference(
+                title = { Text(stringResource(id = R.string.tail_check_hard_cut_db)) },
+                subTitle = { Text(stringResource(id = R.string.tail_check_hard_cut_db_summary)) },
+                value = tailHardCut,
+                onValueChange = { tailHardCut = it.fastRoundToInt().toFloat() },
+                valueRange = 5f..40f,
+                steps = 34,
+                icon = { Icon(Icons.Default.AccessTime, null) },
+                label = tailHardCutLabel,
+            )
+        }
+
+        var tailAudible by remember { SystemTtsConfig.tailCheckAudibleDb }
+        val tailAudibleLabel = "${tailAudible.fastRoundToInt()} dB"
+        SettingItem(search, "尾音", "tail", "可听", "门限") {
+            SliderPreference(
+                title = { Text(stringResource(id = R.string.tail_check_audible_db)) },
+                subTitle = { Text(stringResource(id = R.string.tail_check_audible_db_summary)) },
+                value = tailAudible,
+                onValueChange = { tailAudible = it.fastRoundToInt().toFloat() },
+                valueRange = 3f..30f,
+                steps = 26,
+                icon = { Icon(Icons.Default.AccessTime, null) },
+                label = tailAudibleLabel,
+            )
+        }
+
+        var tailMinDuration by remember { SystemTtsConfig.tailCheckMinDurationMs }
+        val tailMinDurationLabel = "${tailMinDuration}ms"
+        SettingItem(search, "尾音", "tail", "豁免", "时长") {
+            SliderPreference(
+                title = { Text(stringResource(id = R.string.tail_check_min_duration_ms)) },
+                subTitle = { Text(stringResource(id = R.string.tail_check_min_duration_ms_summary)) },
+                value = tailMinDuration.toFloat(),
+                // 100ms 步进吸附，与段间停顿同一套手感
+                onValueChange = { tailMinDuration = (it / 100f).fastRoundToInt() * 100 },
+                valueRange = 100f..2000f,
+                steps = 18,
+                buttonSteps = 100f,
+                buttonLongSteps = 500f,
+                icon = { Icon(Icons.Default.AccessTime, null) },
+                label = tailMinDurationLabel,
+            )
+        }
+    }
+
     var watchdogSeconds by remember { SystemTtsConfig.timeoutWatchdogSeconds }
     val watchdogValue = if (watchdogSeconds == 0) stringResource(id = R.string.disabled) else "${watchdogSeconds}s"
     SettingItem(search, "看门狗", "watchdog", "超时保护", "超时") {

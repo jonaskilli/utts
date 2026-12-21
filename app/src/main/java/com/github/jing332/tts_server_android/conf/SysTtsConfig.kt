@@ -152,6 +152,46 @@ object SysTtsConfig {
             SystemTtsConfig.prefetchConcurrency.value = value
         }
 
+    // ========== 尾音检测（12-21 新增） ==========
+
+    /** 尾音检测总开关（默认关闭；开启后流式播放模式与本地音效自动跳过） */
+    var isTailCheckEnabled: Boolean
+        get() = SystemTtsConfig.isTailCheckEnabled.value
+        set(value) {
+            SystemTtsConfig.isTailCheckEnabled.value = value
+        }
+
+    /** 尾音不合格后打回重合成的最多次数（0 = 只检测记录、不打回） */
+    var tailCheckMaxRetry: Int
+        get() = SystemTtsConfig.tailCheckMaxRetry.value
+        set(value) {
+            SystemTtsConfig.tailCheckMaxRetry.value = value
+        }
+
+    // dB 门槛用 Float 存储（与 loudnessTargetDb 同一路 DataSaver 类型，已在本机型验证可用），
+    // 对外仍用 Double：检测算法内部的电平比较全是 Double，避免调用侧到处 toFloat()。
+
+    /** 可听门限（dB）：高出底噪多少算「还能听见」 */
+    var tailCheckAudibleDb: Double
+        get() = SystemTtsConfig.tailCheckAudibleDb.value.toDouble()
+        set(value) {
+            SystemTtsConfig.tailCheckAudibleDb.value = value.toFloat()
+        }
+
+    /** 硬切判定阈值（dB）：末尾电平高出底噪多少判为戛然而止（同时决定规则1 的绝对阈值） */
+    var tailCheckHardCutDb: Double
+        get() = SystemTtsConfig.tailCheckHardCutDb.value.toDouble()
+        set(value) {
+            SystemTtsConfig.tailCheckHardCutDb.value = value.toFloat()
+        }
+
+    /** 豁免时长（毫秒）：短于该时长不检测 */
+    var tailCheckMinDurationMs: Int
+        get() = SystemTtsConfig.tailCheckMinDurationMs.value
+        set(value) {
+            SystemTtsConfig.tailCheckMinDurationMs.value = value
+        }
+
     // ========== 响度均衡配置 ==========
 
     /** 响度均衡目标响度（dBFS）。12-06 起取代旧的 loudnessMaxGain 倍数口径 */

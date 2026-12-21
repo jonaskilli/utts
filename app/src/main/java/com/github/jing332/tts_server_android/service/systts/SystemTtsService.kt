@@ -321,7 +321,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         audioParams = { AudioParams() },
                         loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
                         segmentPauseMs = { SysTtsConfig.segmentPauseMs },
-                        prefetchConcurrency = { SysTtsConfig.prefetchConcurrency }
+                        prefetchConcurrency = { SysTtsConfig.prefetchConcurrency },
+                        // 12-21 尾音检测：默认关闭；默认值必须与 SystemTtsConfig 一致
+                        tailCheckEnabled = { SysTtsConfig.isTailCheckEnabled },
+                        tailCheckMaxRetry = { SysTtsConfig.tailCheckMaxRetry },
+                        tailCheckAudibleDb = { SysTtsConfig.tailCheckAudibleDb },
+                        tailCheckHardCutDb = { SysTtsConfig.tailCheckHardCutDb },
+                        tailCheckMinDurationMs = { SysTtsConfig.tailCheckMinDurationMs }
                     )
                     textProcessor = mTextProcessor
                 }
@@ -1924,6 +1930,18 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 val name = e.source.path.split("/").lastOrNull() ?: e.source.path
                 logI(getString(R.string.current_playing_bgm, "${e.source.volume}, ${name}"))
             }
+
+            // 12-21：尾音检测打回（合成出来的音频末尾被截断，同音色重新合成）。
+            // 必须压 MDC —— 否则这行落成无主裸行，挂不回自己那张卡（12-10 兜底行踩过）。
+            is NormalEvent.TailRetry -> withRequestMdc(e.request) {
+                val lvl = "%.1f".format(e.tailLevelDb)
+                logW("尾音被打断（${e.reason}，末尾 ${lvl}dBFS），重新合成第 ${e.attempt}/${e.maxAttempt} 次")
+            }
+
+            is NormalEvent.TailGiveUp -> withRequestMdc(e.request) {
+                val lvl = "%.1f".format(e.tailLevelDb)
+                logW("尾音 ${e.maxAttempt} 次重合成仍被打断，改用其中尾音最完整的一次（末尾 ${lvl}dBFS）")
+            }
         }
     }
 
@@ -2083,6 +2101,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             processor.error.toString() + "<br>" + e.request.text()
                         )
                     )
+
+                    // 12-21：尾音不合格本来由合成器就地打回重合成（NormalEvent.TailRetry /
+                    // TailGiveUp），不会走到这里。留一条兜底：真漏到这里说明打回链没接上，
+                    // 也**不能**当成失败卡红——音频是有的，只是收尾不完美。
+                    is StreamProcessorError.TailAbrupt -> {
+                        val lvl = "%.1f".format(processor.tailLevelDb)
+                        logW(
+                            "尾音不合格（${processor.reason}，末尾 ${lvl}dBFS）且未被重合成拦截" +
+                                "<br>" + e.request.text()
+                        )
+                    }
                 }
             }
         }
