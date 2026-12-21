@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RestartAlt
@@ -416,32 +417,38 @@ internal fun ColumnScope.SysttsSettingsScreen(
     // 一个界面把总开关和 4 个参数全包了），不把 5 个控件摊在列表里。
     // 放在稳定性区第一项：它默认开启、直接决定每段听感是否「没念完就跳」，重要程度最高；
     // 重试次数/请求超时/看门狗等调参项放它后面。
+    var tailCheckEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
     var showTailCheckDialog by remember { mutableStateOf(false) }
     SettingItem(search, "尾音", "tail", "检测", "截断", "戛然而止", "打回", "重合成", "阈值", "门限", "豁免") {
         BasePreferenceWidget(
+            // 点整行（文字/图标）打开参数弹窗；右侧开关直接开/关（12-21 用户令：
+            // 开关放外面、右侧加展开箭头）
             onClick = { showTailCheckDialog = true },
             title = { Text(stringResource(id = R.string.tail_check)) },
             subTitle = { Text(stringResource(id = R.string.tail_check_summary)) },
             icon = { Icon(Icons.Default.StackedLineChart, null) },
-            // 弹窗行不分叉跳页（10-09 口径：进新页面才出 ›）
-            showChevron = false,
         ) {
-            Text(
-                stringResource(
-                    id = if (SystemTtsConfig.isTailCheckEnabled.value) R.string.tail_check_status_on
-                    else R.string.tail_check_status_off
-                ),
-                style = MaterialTheme.typography.titleMedium.copy(
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = tailCheckEnabled,
+                    onCheckedChange = { tailCheckEnabled = it },
+                    colors = SwitchDefaults.colors(
+                        uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                    ),
                 )
-            )
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
     if (showTailCheckDialog) {
         // 草稿态：应用才写回配置，取消保持原值；布局与「全局音频参数」弹窗同一套
         // （AppDialog + LabelSlider：左列名称/当前值，右侧 − 滑杆 ＋），不照搬 U阅 的
         // 旧式 EditText 行——UTTS 的弹窗有自己的观感。
-        var tailEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
+        var tailEnabled by remember { mutableStateOf(SystemTtsConfig.isTailCheckEnabled.value) }
         var tailRetry by remember { mutableIntStateOf(SystemTtsConfig.tailCheckMaxRetry.value) }
         var tailHardCut by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckHardCutDb.value) }
         var tailAudible by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckAudibleDb.value) }
