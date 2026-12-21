@@ -63,7 +63,11 @@ data class SpeechRuleInfo(
     fun resetTag() {
         tag = ""
         tagName = ""
-        mutableTagData.clear()
+        // 12-21 复核修复：原来是 mutableTagData.clear()，而 mutableTagData 是
+        // `tagData as MutableMap` 的强转视图——`.copy()` 出来的浅拷贝与原对象共享同一个
+        // Map 实例，clear() 会连坐原实体（甚至同一份 config JSON 解码出的其它行）。
+        // 改成重新绑定一个空 Map：只动自己的引用，绝不触碰别人的数据。
+        tagData = emptyMap()
     }
 
     fun isTagDataEmpty(): Boolean = tagData.filterValues { it.isNotEmpty() }.isEmpty()

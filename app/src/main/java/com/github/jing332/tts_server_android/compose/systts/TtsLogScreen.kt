@@ -506,10 +506,14 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         // （derivedStateOf 跨快照后每次读都可能产出新 List 实例，只靠引用判等挡不住，
         //  静置也会 4 次/秒换掉列表。）
         var lastKey: List<Any?>? = null
+        // 首拍立刻建（进页首帧不额外等 250ms），之后无论建没建成一律节流。
+        // 12-21 复核：原来只在 logUi != null 时才 delay——加载期若日志持续流入，
+        // 后台构建的结果被 `src === rawDisplayLogs` 判定过期而丢弃，循环就会**无间隔**
+        // 立刻重建下一份：页面长时间停在「正在加载日志…」且 CPU 打满。
+        var firstBeat = true
         while (true) {
-            // logUi 还没建起来（首帧大列表走后台）时不等合批，立刻建第一份；
-            // 建好后恢复正常 250ms 节流。
-            if (logUi != null) delay(LOG_UI_BATCH_MS)
+            if (!firstBeat) delay(LOG_UI_BATCH_MS)
+            firstBeat = false
             val key: List<Any?> = listOf(
                 vm.logs.size, vm.logs.lastOrNull()?.time,
                 vm.pluginLogs.size, vm.speechRuleLogs.size,
@@ -910,7 +914,10 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
 
     // 搜索词变化 → 跳到最近一条匹配(高亮由 LogScreen 渲染)；列表本身已实时过滤，
     // 跳转目标按归组映射换算：命中卡内任一行即落到整张卡
-    LaunchedEffect(searchQuery) {
+    // 12-21 复核：除搜索词外还要盯 logUi——加载期（logUi==null 或后台正在建）输入搜索词时
+    // displayLogs 还是空的/旧的，找不到命中项；logUi 随后发布但 searchQuery 没变，
+    // 这个 effect 原本不会重跑，跳转就丢了。带上 logUi：发布那一刻补跳一次。
+    LaunchedEffect(searchQuery, logUi) {
         val q = searchQuery.trim()
         if (q.isNotEmpty()) {
             // 11-18：优先跳「正文命中」的最后一处；没有正文命中才退回全部命中

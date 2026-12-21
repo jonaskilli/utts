@@ -198,11 +198,14 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
                             .mapNotNull { systts ->
                                 val cfg = systts.config as? TtsConfigurationDTO
                                     ?: return@mapNotNull null
-                                cfg.speechRule.apply {
-                                    configId = systts.id
-                                    voice = cfg.source.voice
-                                    displayName = systts.displayName
-                                }
+                                // 12-21 复核修复：原来是 cfg.speechRule.apply{...} 就地写。
+                                // config 可能来自解码缓存、被多行共享（同一份 JSON 会拿到同一个实例），
+                                // 就地写会把 A 行的 id/发音人盖到 B 行上。copy() 出新实例再填。
+                                cfg.speechRule.copy(
+                                    configId = systts.id,
+                                    voice = cfg.source.voice,
+                                    displayName = systts.displayName,
+                                )
                             }
                         // 标签扩容：扫描所有配置项（不限启用），补齐超出基础数量的标签
                         expandSpeechRuleTagsIfNeeded(rule, effectiveGroups.flatMap { it.list })

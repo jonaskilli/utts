@@ -128,9 +128,16 @@ class LocalTtsUI() : IConfigUI() {
                         sampleRateStr = it
                     } else {
                         sampleRateStr = it.toInt().toString()
-                        onSystemTtsChange(systemTts.copy(config = config.copy(audioFormat = config.audioFormat.apply {
-                            this.sampleRate = it.toInt()
-                        })))
+                        // 12-21 复核修复：原来用 audioFormat.apply { sampleRate = ... } 就地改。
+                        // config 可能来自 SystemTtsV2 的解码缓存、被多行共享，就地改会串改别人
+                        // （且写回 DB 时把旧 JSON 的键值对写脏）。BasicAudioFormat 是 data class，用 copy。
+                        onSystemTtsChange(
+                            systemTts.copy(
+                                config = config.copy(
+                                    audioFormat = config.audioFormat.copy(sampleRate = it.toInt())
+                                )
+                            )
+                        )
                     }
                 }
             )

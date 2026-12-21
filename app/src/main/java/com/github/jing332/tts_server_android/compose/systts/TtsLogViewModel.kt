@@ -371,7 +371,16 @@ class TtsLogViewModel : ViewModel() {
                 // 直接跳到补书章这一步（其内部全有书章时也会原样返回）。
                 // 12-21 二改：DEBUG 关闭时 D 级行压根不在列表里（见 routeEntry / pullInner
                 // 的装载期闸），所以空级别选择时 keep 必然恒真，不必再判 showDebug。
-                if (levels.isEmpty()) return inheritMissingBookChapter(logs)
+                if (levels.isEmpty()) {
+                    // 12-21 二改（复核）：快路径必须交**独立实例**。inheritMissingBookChapter
+                    // 在全有书章/全无书章时会原样返回传入的列表——那就是 vm 自持、会被原地
+                    // 追加的 SnapshotStateList。下游靠「列表实例变了没」判要不要重建归组
+                    // （TtsLogScreen 合批循环 src !== cur.logs、LogUiBuildCache 的 c.logs === src），
+                    // 同一个活实例原地增删会被当成「没变化」，旧归组就配给了新内容。
+                    // toList() 只复制引用（1.1 万条 ≈ 90KB、亚毫秒），换掉这个隐患很值。
+                    val fast = inheritMissingBookChapter(logs)
+                    return if (fast === logs) fast.toList() else fast
+                }
                 return inheritMissingBookChapter(logs.filter { keep(it) })
             }
 

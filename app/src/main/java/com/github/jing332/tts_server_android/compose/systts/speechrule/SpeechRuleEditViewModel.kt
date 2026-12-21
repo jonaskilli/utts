@@ -64,11 +64,12 @@ class SpeechRuleEditViewModel(val app: Application) : AndroidViewModel(app) {
                     .mapNotNull { systts ->
                         val cfg = systts.config as? TtsConfigurationDTO
                             ?: return@mapNotNull null
-                        cfg.speechRule.apply {
-                            configId = systts.id
-                            voice = cfg.source.voice
-                            displayName = systts.displayName
-                        }
+                        // 12-21 复核修复：同上，就地写共享 config 会串行（copy 出新实例）
+                        cfg.speechRule.copy(
+                            configId = systts.id,
+                            voice = cfg.source.voice,
+                            displayName = systts.displayName,
+                        )
                     }
                 // 13-13：试运行传 poolOnly=true——编辑器只要分句/分角色结果，**不该写角色表**。
                 // 复核指出：这里是第三个引擎实例（常驻 mRuleEngine、bookName 为空），
