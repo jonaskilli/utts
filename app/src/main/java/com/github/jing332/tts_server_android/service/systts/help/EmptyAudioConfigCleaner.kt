@@ -3,6 +3,7 @@ package com.github.jing332.tts_server_android.service.systts.help
 import android.os.SystemClock
 import com.github.jing332.database.dbm
 import com.github.jing332.database.entities.systts.SpeechRuleIds
+import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.CachedEngineManager
@@ -202,7 +203,10 @@ object EmptyAudioConfigCleaner {
                 return null
             }
 
-            return deleteIfStillMatches(key)
+            // 清理失败不能把异常带进朗读/试听的主链路；宁可本次不删，也不影响播报。
+            return runCatching { deleteIfStillMatches(key) }.onFailure { e ->
+                logger.error(e) { "自动删除空音频配置 ${key.configId} 时出错" }
+            }.getOrNull()
         }
     }
 
@@ -234,7 +238,10 @@ object EmptyAudioConfigCleaner {
 
     /** 调用方已持有 [lock]。删前重新核对库里的配置项仍是同一插件同一音色。 */
     private fun deleteIfStillMatches(key: Key): DeletedConfig? {
-        val entry = dbm.systemTtsV2.get(key.configId) ?: run {
+        // DAO 声明 get 非空，但 Room 查不到行时实际会返回 null；显式标注可空以消除
+        // “elvis always returns left”警告，同时保住查不到时的兜底。
+        val entry: SystemTtsV2? = dbm.systemTtsV2.get(key.configId)
+        if (entry == null) {
             failStates.remove(key)
             return null
         }
@@ -256,23 +263,28 @@ object EmptyAudioConfigCleaner {
 
         var reassigned = 0
         if (tag.isNotBlank()) {
-            val stillEnabled = dbm.systemTtsV2.allEnabled.any { item ->
-                val d = item.config as? TtsConfigurationDTO ?: return@any false
-                d.speechRule.tag == tag
-            }
-            if (!stillEnabled) {
-                CharacterRecordsFile.removeFromPool(SpeechRuleIds.RULE_ID, tag)
-                val enabledTags = dbm.systemTtsV2.allEnabled.mapNotNull { item ->
-                    (item.config as? TtsConfigurationDTO)?.speechRule?.tag
-                        ?.takeIf { it.isNotEmpty() }
-                }.toSet()
-                reassigned = CharacterRecordsFile.reassignVoicesForTag(
-                    SpeechRuleIds.RULE_ID, tag, enabledTags
-                )
-                if (reassigned > 0) {
-                    // 角色列表收集 version：不通知的话，文件已重分但列表仍显示旧标签。
-                    InvalidVoiceReassigner.markRoleDataChanged()
+            // 库里的配置项已经删掉，后续角色池/重分即使失败也不能反过来让调用方以为没删。
+            runCatching {
+                val stillEnabled = dbm.systemTtsV2.allEnabled.any { item ->
+                    val d = item.config as? TtsConfigurationDTO ?: return@any false
+                    d.speechRule.tag == tag
                 }
+                if (!stillEnabled) {
+                    CharacterRecordsFile.removeFromPool(SpeechRuleIds.RULE_ID, tag)
+                    val enabledTags = dbm.systemTtsV2.allEnabled.mapNotNull { item ->
+                        (item.config as? TtsConfigurationDTO)?.speechRule?.tag
+                            ?.takeIf { it.isNotEmpty() }
+                    }.toSet()
+                    reassigned = CharacterRecordsFile.reassignVoicesForTag(
+                        SpeechRuleIds.RULE_ID, tag, enabledTags
+                    )
+                    if (reassigned > 0) {
+                        // 角色列表收集 version：不通知的话，文件已重分但列表仍显示旧标签。
+                        InvalidVoiceReassigner.markRoleDataChanged()
+                    }
+                }
+            }.onFailure { e ->
+                logger.error(e) { "空音频配置 ${key.configId} 已删除，但角色池/重分收尾失败" }
             }
         }
 

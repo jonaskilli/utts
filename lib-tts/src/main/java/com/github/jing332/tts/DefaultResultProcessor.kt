@@ -375,6 +375,15 @@ internal class DefaultResultProcessor(
                 .value
             val stream = fetched.stream
 
+            // 12-21：统计真正交给播放端的 PCM 字节数。流式播放模式没有
+            // ReadAllFromStream 成功事件，成功后用 AudioDelivered 静默事件告诉服务层
+            // “该插件有可用音色”，供空音频配置清理的见证闸使用。
+            var deliveredBytes = 0
+            val countingCallback = PcmAudioDataListener { pcm ->
+                if (pcm.remaining() > 0) deliveredBytes += pcm.remaining()
+                callback.receive(pcm)
+            }
+
             // 12-20：成功事件必须等解码/后处理真正成功后再发。
             // 旧实现 getAudioStream 读完字节就发 ReadAllFromStream（=「获取成功」），
             // 解码失败时日志页已把这张卡定格成「成功」，随后重试/兜底的行反而散在卡外；
@@ -388,6 +397,11 @@ internal class DefaultResultProcessor(
                 if (result.isOk && fetched.emitSuccess) {
                     dispatchOrdered(
                         NormalEvent.ReadAllFromStream(request, fetched.size, fetched.costMs),
+                        request,
+                    )
+                } else if (result.isOk && deliveredBytes > 0) {
+                    dispatchOrdered(
+                        NormalEvent.AudioDelivered(request, deliveredBytes),
                         request,
                     )
                 }
@@ -458,7 +472,7 @@ internal class DefaultResultProcessor(
                             bridgePcmFormat = bridgePcmFormat,
                             request = request,
                             targetSampleRate = targetSampleRate,
-                            callback = callback,
+                            callback = countingCallback,
                             requestCostMs = requestCostMs,
                             sourceSize = fetched.size,
                             sourceCostMs = fetched.costMs,
@@ -486,7 +500,7 @@ internal class DefaultResultProcessor(
                     bridgePcmFormat = bridgePcmFormat,
                     request = request,
                     targetSampleRate = targetSampleRate,
-                    callback = callback,
+                    callback = countingCallback,
                     requestCostMs = requestCostMs,
                     sourceSize = fetched.size,
                     sourceCostMs = fetched.costMs,

@@ -150,12 +150,14 @@ fun AuditionDialog(
             // attempt 每次开弹窗都从 0 起，重开后会与上次同 id 而被去重。
             val auditionAttemptId = "audition-${systts.id}-${System.nanoTime()}"
             fun autoDeleteMessage(e: Throwable): String? {
-                val deleted = EmptyAudioConfigCleaner.onFailure(
-                    configId = systts.id,
-                    source = auditionSource,
-                    cause = e,
-                    attemptId = auditionAttemptId,
-                ) ?: return null
+                val deleted = runCatching {
+                    EmptyAudioConfigCleaner.onFailure(
+                        configId = systts.id,
+                        source = auditionSource,
+                        cause = e,
+                        attemptId = auditionAttemptId,
+                    )
+                }.getOrNull() ?: return null
                 return if (deleted.reassignedRoles > 0)
                     context.getString(
                         R.string.empty_audio_config_deleted_reassigned,
@@ -198,7 +200,9 @@ fun AuditionDialog(
                     val bridgePcmFormat = stream.bridgeStreamFormat()
                     val audio = stream.readBytes()
                     if (audio.isNotEmpty()) {
-                        EmptyAudioConfigCleaner.onAudioSuccess(systts.id, auditionSource)
+                        runCatching {
+                            EmptyAudioConfigCleaner.onAudioSuccess(systts.id, auditionSource)
+                        }
                     }
                     val declaredPcm =
                         bridgePcmFormat?.encoding?.startsWith("pcm", ignoreCase = true) == true

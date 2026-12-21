@@ -1874,6 +1874,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     )
                 )
 
+            // 流式播放模式成功交付非空 PCM：只记录“插件可用音色”见证，不写日志行。
+            is NormalEvent.AudioDelivered -> notifyEmptyAudioSuccess(e.request)
+
             is NormalEvent.StandbyTts -> {
                 // ===== 12-10 夜（用户实报「兜底那行挂到了别人的卡上」）=====
                 // 这行原本是**裸 logI**，没压 MDC ⇒ 落盘成 `| | | § | | | | | | |`
@@ -1956,12 +1959,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun maybeAutoDeleteEmptyAudioConfig(request: RequestPayload, cause: Throwable?) {
         val configId = (request.config.tag as? SystemTtsV2)?.id ?: 0L
         val source = request.config.source as? PluginTtsSource ?: return
-        val deleted = EmptyAudioConfigCleaner.onFailure(
-            configId = configId,
-            source = source,
-            cause = cause,
-            attemptId = request.reqId,
-        ) ?: return
+        val deleted = runCatching {
+            EmptyAudioConfigCleaner.onFailure(
+                configId = configId,
+                source = source,
+                cause = cause,
+                attemptId = request.reqId,
+            )
+        }.onFailure { e ->
+            logger.warn(e) { "空音频配置自动清理检查失败（不影响朗读）" }
+        }.getOrNull() ?: return
         if (deleted.reassignedRoles > 0) {
             toast(
                 R.string.empty_audio_config_deleted_reassigned,
@@ -1977,7 +1984,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun notifyEmptyAudioSuccess(request: RequestPayload) {
         val configId = (request.config.tag as? SystemTtsV2)?.id ?: 0L
         val source = request.config.source as? PluginTtsSource ?: return
-        EmptyAudioConfigCleaner.onAudioSuccess(configId, source)
+        runCatching { EmptyAudioConfigCleaner.onAudioSuccess(configId, source) }
+            .onFailure { e -> logger.warn(e) { "记录空音频清理成功见证失败" } }
     }
 
     private fun errorEvent(e: ErrorEvent) {

@@ -15,6 +15,16 @@ sealed interface NormalEvent : Event {
         val costTime: Long,
     ) : NormalEvent
 
+    /**
+     * 12-21：流式播放模式成功交付了非空 PCM。
+     * 该模式不发 [ReadAllFromStream]（日志页「获取成功」口径保持不变），
+     * 这条静默事件只用于服务层记录「该插件有可用音色」的见证，不写日志行。
+     */
+    data class AudioDelivered(
+        val request: RequestPayload,
+        val size: Int,
+    ) : NormalEvent
+
     data class HandleStream(
         val request: RequestPayload,
     ) : NormalEvent
