@@ -156,13 +156,35 @@ interface SystemTtsV2Dao {
         return list
     }
 
-    fun updateAllOrder() {
-        getAllGroupWithTts().forEachIndexed { index, groupWithSystemTts ->
-            val g = groupWithSystemTts.group
-            if (g.order != index) updateGroupOrder(g.id, index)
+    /**
+     * 只取分组 / 配置项的 id 与 order 两列（12-21 性能修）。
+     *
+     * 旧实现用 `getAllGroupWithTts()` 整表读：每条 system_tts_v2 的 config 列都是
+     * JSON，走 TypeConverter 逐条反序列化（2000+ 项时是启动期最大的一笔开销之一），
+     * 而本函数只做一件事——把 order 归位，根本不需要 config 内容。
+     * 现在走纯列查询：不碰 config 列、不反序列化。
+     */
+    @Query("SELECT groupId, `order` FROM SystemTtsGroup ORDER BY `order`")
+    fun getGroupOrders(): List<SystemTtsGroupOrderRow>
 
-            groupWithSystemTts.list.sortedBy { it.order }.forEachIndexed { subIndex, systemTts ->
-                if (systemTts.order != subIndex) updateItemOrder(systemTts.id, subIndex)
+    /** 不带 ORDER BY：SQLite 按 rowid 顺序返回，与旧 `getAllGroupWithTts()` 的 @Relation 行序一致 */
+    @Query("SELECT id, groupId, `order` FROM system_tts_v2")
+    fun getItemOrders(): List<SystemTtsItemOrderRow>
+
+    fun updateAllOrder() {
+        val groups = getGroupOrders()
+        groups.forEachIndexed { index, g ->
+            if (g.order != index) updateGroupOrder(g.groupId, index)
+        }
+        val itemsByGroup = HashMap<Long, MutableList<SystemTtsItemOrderRow>>()
+        for (row in getItemOrders()) {
+            itemsByGroup.getOrPut(row.groupId) { ArrayList() }.add(row)
+        }
+        for (g in groups) {
+            val rows = itemsByGroup[g.groupId] ?: continue
+            // sortedBy 是稳定排序，与旧实现 groupWithSystemTts.list.sortedBy { it.order } 一致
+            rows.sortedBy { it.order }.forEachIndexed { subIndex, row ->
+                if (row.order != subIndex) updateItemOrder(row.id, subIndex)
             }
         }
     }
@@ -176,3 +198,16 @@ interface SystemTtsV2Dao {
     fun updateGroupOrder(id: Long, order: Int)
 
 }
+
+/** `updateAllOrder()` 轻量投影：分组表只需 id 与 order */
+data class SystemTtsGroupOrderRow(
+    val groupId: Long,
+    val order: Int,
+)
+
+/** `updateAllOrder()` 轻量投影：配置项表只需 id / groupId / order（不读 config JSON） */
+data class SystemTtsItemOrderRow(
+    val id: Long,
+    val groupId: Long,
+    val order: Int,
+)

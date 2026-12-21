@@ -201,6 +201,44 @@ private class LogUiSnapshot(
     val markPending: Boolean = true,
 )
 
+/** 首帧 / 加载中占位：空归组（LogGroups 内部各数组默认空，可直接用） */
+private val EmptyLogGroups = LogGroups(items = emptyList(), entryToList = IntArray(0))
+
+/**
+ * 12-21：上屏快照的**进程级**缓存（单槽）。
+ *
+ * 问题：日志页是 HorizontalPager 的一页，滑到设置页时 Pager 会销毁本页组合；
+ * 滑回日志页时 `remember(vm)` 重建，首帧又会**在主线程同步** `LogGroups.build`
+ *（1.17 万行真机几十~几百 ms），正是「点开日志页要等几秒」的最后一环。
+ * 而日志数据本身（VM 的 filteredLogs）没变，两页往返时列表实例是同一个。
+ *
+ * 所以把上次发布的 (列表, 归组, 参数) 成对缓存：重建页时若列表引用与参数完全
+ * 相同，直接复用，零重算；日志有变化时引用不同自然不命中，走后台重建。
+ * 命中判据同时检查 `logs === src` 与三项参数，保证不会把旧归组配给新列表
+ *（12-15 的成对不变量）。
+ */
+private object LogUiBuildCache {
+    // 弱引用：页面销毁后别把上万条日志 + 归组数组钉在进程里（VM 可能已 clear）。
+    @Volatile
+    private var last: java.lang.ref.WeakReference<LogUiSnapshot>? = null
+
+    fun find(
+        src: List<LogEntry>,
+        fallbackBook: String,
+        fallbackChapter: String,
+        markPending: Boolean,
+    ): LogUiSnapshot? {
+        val c = last?.get() ?: return null
+        return if (c.logs === src && c.fallbackBook == fallbackBook &&
+            c.fallbackChapter == fallbackChapter && c.markPending == markPending
+        ) c else null
+    }
+
+    fun put(snapshot: LogUiSnapshot) {
+        last = java.lang.ref.WeakReference(snapshot)
+    }
+}
+
 
 // ===== 12-11（用户实报「点日志页的播放／从这段朗读，卡片整页一闪一闪，闪好几下」）=====
 //
@@ -298,46 +336,6 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         // 12-15：从任意入口退出错误视图（筛选键/「最新」/回原位 clearFilter）都解冻。
         if (!errorsOnlyNow) errorHeaderFreeze = null
     }
-    // 正在朗读的书章（只读）：「筛着 A 书却在读 B」跳转提示条用（吸顶书章 20:2x
-    // 终裁永远跟视线，不再消费本字段）。
-    // 来源=播放快照 ReadProgressReader.read()（playing=true 且 15s 内有心跳）。
-    // 20:0x 曾短暂用于吸顶「停底部=朗读章」，同日终裁撤回；保留快照来源——
-    // 日志尾含预加载笔，会被备货探头带成下一章（20:08 实拍），快照才是
-    // 「正在朗读」的可靠口径。停读时快照 null → 空串，提示条自然隐藏。
-    // 11-23 22:0x（用户 18:35 截图实锤「黄条说正在朗读 A 书，实际在听 B 书」）：
-    // 快照的书名会跟「正在朗读的那一段」打架——同一份 readProgress.json 里
-    // book=旧书、chapterTitle/segIndex=新书。U阅 侧已改成书名与章名同源落盘
-    // （ReadProgressFile.report 收 bookName/chapterTitle 两个入参），这里再加一道
-    // **显示侧自洽校验**：拿快照的 (章名, 段号) 去日志里找那一段，日志的书名是
-    // 合成请求时随 MDC 落的标（与章名/段号同源，可信），对不上就以日志为准。
-    // 查不到（该段命中缓存、没有卡）就保持快照值——不比改前更差。
-    // 只扫末尾 400 条：日志可能上万条，段切换会频繁触发本 derivedStateOf。
-    val readingBookChapter by remember(vm) {
-        derivedStateOf {
-            val snap = com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.read()
-            if (snap == null) return@derivedStateOf "" to ""
-            var book = snap.book
-            val chapter = snap.chapterTitle
-            if (book.isNotBlank() && chapter.isNotBlank() && snap.segIndex >= 0) {
-                val logs = vm.logs
-                val from = (logs.size - 400).coerceAtLeast(0)
-                var i = logs.lastIndex
-                while (i >= from) {
-                    val e = logs[i]
-                    if (e.bookName.isNotBlank() && e.chapterTitle == chapter &&
-                        e.paraIndex == snap.segIndex
-                    ) {
-                        if (e.bookName != book) book = e.bookName
-                        break
-                    }
-                    i--
-                }
-            }
-            book to chapter
-        }
-    }
-    val readingBook = readingBookChapter.first
-    val readingChapter = readingBookChapter.second
     // 书籍切换弹窗（11-10 方案 A）：点书籍条右侧「切换书」打开，只改日志查看范围。
     // 非空=弹窗打开，值为点进来的那本书（用于高亮当前书）
     var bookPickerFor by remember { mutableStateOf<String?>(null) }
@@ -470,26 +468,37 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 现在把 LogGroups.build 挪到 Dispatchers.Default，并且**把列表和归组装进同一个
     // 状态对象、一次换齐**：任何一帧里 list 与 groups 都是同一次构建的一对，
     // 索引空间不会一半新一半旧（locate/搜索/滚动跟随都依赖这一点）。
-    // 首帧仍同步建一次（避免空白），之后所有更新都走后台。
+    // 12-21：首帧不再无脑同步建组（1.17 万行真机几十~几百 ms，点开日志页「转圈」的
+    // 最后一环）。顺序：① 进程级缓存命中（两页往返，列表实例没变）直接复用；
+    // ② 空列表同步建空组（零成本，等价于原来的空首帧）；③ 其它情况先置 null，
+    // 由下方 LaunchedEffect 立即在 Default 线程建，期间界面显示加载态。
     var logUi by remember(vm) {
         val first = rawDisplayLogs
-        mutableStateOf(
-            LogUiSnapshot(
-                logs = first,
-                groups = LogGroups.build(
-                    first,
-                    fallbackBook = pinnedFallback?.bookName.orEmpty(),
-                    fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
-                    markPending = !logNarrowed,
-                ),
-                fallbackBook = pinnedFallback?.bookName.orEmpty(),
-                fallbackChapter = pinnedFallback?.chapterTitle.orEmpty(),
-                markPending = !logNarrowed,
-            )
-        )
+        val fbBook = pinnedFallback?.bookName.orEmpty()
+        val fbChap = pinnedFallback?.chapterTitle.orEmpty()
+        val pending = !logNarrowed
+        val initial = LogUiBuildCache.find(first, fbBook, fbChap, pending)
+            ?: if (first.isEmpty()) {
+                LogUiSnapshot(
+                    logs = first,
+                    groups = LogGroups.build(
+                        first,
+                        fallbackBook = fbBook,
+                        fallbackChapter = fbChap,
+                        markPending = pending,
+                    ),
+                    fallbackBook = fbBook,
+                    fallbackChapter = fbChap,
+                    markPending = pending,
+                ).also { LogUiBuildCache.put(it) }
+            } else {
+                null
+            }
+        mutableStateOf(initial)
     }
-    val displayLogs = logUi.logs
-    val logGroups = logUi.groups
+    // logUi 短暂为 null 时给下游空值：顶栏/吸顶用默认空组（空串/0），列表区显示加载态。
+    val displayLogs = logUi?.logs ?: emptyList()
+    val logGroups = logUi?.groups ?: EmptyLogGroups
 
     // 后台重建：合批节流只决定「什么时候认新列表」，构建本身在 Default 线程。
     LaunchedEffect(vm) {
@@ -498,7 +507,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         //  静置也会 4 次/秒换掉列表。）
         var lastKey: List<Any?>? = null
         while (true) {
-            delay(LOG_UI_BATCH_MS)
+            // logUi 还没建起来（首帧大列表走后台）时不等合批，立刻建第一份；
+            // 建好后恢复正常 250ms 节流。
+            if (logUi != null) delay(LOG_UI_BATCH_MS)
             val key: List<Any?> = listOf(
                 vm.logs.size, vm.logs.lastOrNull()?.time,
                 vm.pluginLogs.size, vm.speechRuleLogs.size,
@@ -508,7 +519,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 vm.showPluginLogs.value, vm.showSpeechRuleLogs.value,
                 vm.showDebugLogs.value, vm.selectedLevels.joinToString(","),
             )
-            if (key != lastKey) {
+            // logUi 为 null 时必须继续尝试（构建期间列表被搜索等改动丢弃时，
+            // 变化键可能不变，若只看 key 会永远停在加载态并空转）。
+            if (logUi == null || key != lastKey) {
                 lastKey = key
                 val src = rawDisplayLogs
                 val fb = pinnedFallback
@@ -516,10 +529,11 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 val fbChap = fb?.chapterTitle.orEmpty()
                 val narrowed = logNarrowed
                 val pending = !narrowed
+                val cur = logUi
                 // 12-15 复核：不能只看列表实例——结构等价但 markPending/兜底书章变了
                 // （进出错误视图时 filteredLogs 可能返回同一实例）也要重建。
-                if (src !== logUi.logs || fbBook != logUi.fallbackBook ||
-                    fbChap != logUi.fallbackChapter || pending != logUi.markPending
+                if (cur == null || src !== cur.logs || fbBook != cur.fallbackBook ||
+                    fbChap != cur.fallbackChapter || pending != cur.markPending
                 ) {
                     val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         LogGroups.build(
@@ -532,7 +546,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                     // 构建期间列表可能又变了：只发布「仍是最新那一次」的结果，
                     // 否则会把更旧的列表盖回界面（索引空间也跟着回退）。
                     if (src === rawDisplayLogs) {
-                        logUi = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+                        val snap = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+                        logUi = snap
+                        LogUiBuildCache.put(snap)
                     }
                 }
             }
@@ -541,14 +557,18 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
 
     // 搜索词一变**立刻**放行（打字要跟手）：合批循环最快也要等 250ms 才轮到下一拍。
     LaunchedEffect(searchQuery) {
+        // 首次组合（搜索词为空、logUi 尚未建好）由上面的合批循环立刻建，
+        // 这里不重复启动第二份大列表构建。
+        if (logUi == null && searchQuery.isEmpty()) return@LaunchedEffect
         val src = rawDisplayLogs
         val fb = pinnedFallback
         val fbBook = fb?.bookName.orEmpty()
         val fbChap = fb?.chapterTitle.orEmpty()
         val narrowed = logNarrowed
         val pending = !narrowed
-        if (src !== logUi.logs || fbBook != logUi.fallbackBook ||
-            fbChap != logUi.fallbackChapter || pending != logUi.markPending
+        val cur = logUi
+        if (cur == null || src !== cur.logs || fbBook != cur.fallbackBook ||
+            fbChap != cur.fallbackChapter || pending != cur.markPending
         ) {
             val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 LogGroups.build(
@@ -559,7 +579,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 )
             }
             if (src === rawDisplayLogs) {
-                logUi = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+                val snap = LogUiSnapshot(src, built, fbBook, fbChap, pending)
+                logUi = snap
+                LogUiBuildCache.put(snap)
             }
         }
     }
@@ -571,7 +593,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         derivedStateOf {
             val q = searchQuery.trim()
             if (q.isEmpty()) 0
-            else logUi.logs.count { it.matchesQuery(q) }
+            else logUi?.logs.orEmpty().count { it.matchesQuery(q) }
         }
     }
 
@@ -581,7 +603,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         derivedStateOf {
             val q = searchQuery.trim()
             if (q.isEmpty()) 0
-            else logUi.logs.count { it.matchesBody(q) }
+            else logUi?.logs.orEmpty().count { it.matchesBody(q) }
         }
     }
 
@@ -619,6 +641,51 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             }
         }
     )
+    // 正在朗读的书章（只读）：「筛着 A 书却在读 B」跳转提示条用（吸顶书章 20:2x
+    // 终裁永远跟视线，不再消费本字段）。
+    // 来源=播放快照（playing=true 且 15s 内有心跳）。
+    // 20:0x 曾短暂用于吸顶「停底部=朗读章」，同日终裁撤回；保留快照来源——
+    // 日志尾含预加载笔，会被备货探头带成下一章（20:08 实拍），快照才是
+    // 「正在朗读」的可靠口径。停读时快照 null → 空串，提示条自然隐藏。
+    // 11-23 22:0x（用户 18:35 截图实锤「黄条说正在朗读 A 书，实际在听 B 书」）：
+    // 快照的书名会跟「正在朗读的那一段」打架——同一份 readProgress.json 里
+    // book=旧书、chapterTitle/segIndex=新书。U阅 侧已改成书名与章名同源落盘
+    // （ReadProgressFile.report 收 bookName/chapterTitle 两个入参），这里再加一道
+    // **显示侧自洽校验**：拿快照的 (章名, 段号) 去日志里找那一段，日志的书名是
+    // 合成请求时随 MDC 落的标（与章名/段号同源，可信），对不上就以日志为准。
+    // 查不到（该段命中缓存、没有卡）就保持快照值——不比改前更差。
+    // 只扫末尾 400 条：日志可能上万条，段切换会频繁触发本 derivedStateOf。
+    //
+    // 12-21（点开日志页 ~3 秒才出内容）：旧实现这里是 derivedStateOf 直接调
+    // `ReadProgressReader.read()`——那会对 /storage/emulated/0 的 readProgress.json
+    // 做 exists/lastModified/length 甚至 readText，属于**组合期主线程 IO**（FUSE 上
+    // 一次 stat 可能卡几十~几百 ms）。上面 playingSnap 已在 IO 线程读同一文件、
+    // 带 mtime/size 缓存与 FileObserver，直接复用它的快照值即可，语义完全一致。
+    val readingBookChapter by remember(vm) {
+        derivedStateOf {
+            val snap = playingSnap ?: return@derivedStateOf "" to ""
+            var book = snap.book
+            val chapter = snap.chapterTitle
+            if (book.isNotBlank() && chapter.isNotBlank() && snap.segIndex >= 0) {
+                val logs = vm.logs
+                val from = (logs.size - 400).coerceAtLeast(0)
+                var i = logs.lastIndex
+                while (i >= from) {
+                    val e = logs[i]
+                    if (e.bookName.isNotBlank() && e.chapterTitle == chapter &&
+                        e.paraIndex == snap.segIndex
+                    ) {
+                        if (e.bookName != book) book = e.bookName
+                        break
+                    }
+                    i--
+                }
+            }
+            book to chapter
+        }
+    }
+    val readingBook = readingBookChapter.first
+    val readingChapter = readingBookChapter.second
     // ===== 11-14 合成侧三值（进度行数据源）=====
     // 数据来自快照的合成前沿字段（U阅 合成循环每笔提交时刷新，见 ReadProgressFile.
     // reportSynthFront）；「多合几段」= 前沿段号 - 播放段号，仅同章时可减（预取跨章时
@@ -781,7 +848,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 kotlinx.coroutines.withTimeoutOrNull(600) {
                     // 读 logUi.logs（状态）而不是 composition 捕获的 displayLogs 快照，
                     // 否则 snapshotFlow 永远看到旧值、等不到追上。
-                    androidx.compose.runtime.snapshotFlow { logUi.logs.size }
+                    androidx.compose.runtime.snapshotFlow { logUi?.logs?.size ?: 0 }
                         .first { it >= fullList.size }
                 }
             }
@@ -1359,7 +1426,13 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             jumpToLiveTick = jumpToLiveTick,
             // 12-10 白：「错误」筛选态下的空列表是**正常**的（这份日志没有失败行），
             // 不能再写「列表为空」让人以为日志丢了。
-            emptyText = if (vm.isErrorsOnly()) stringResource(R.string.empty_errors_only) else null,
+            // 12-21：首帧大列表改为后台建组，期间列表为空——给一句明确加载态而不是
+            // 误报「暂无日志」。
+            emptyText = when {
+                logUi == null -> "正在加载日志…"
+                vm.isErrorsOnly() -> stringResource(R.string.empty_errors_only)
+                else -> null
+            },
             // 12-06（用户定稿）：单击=从这段开始朗读，长按=播放本段音频，
             // 「重新合成」已删（用户判断 UTTS 里没用）。
             //

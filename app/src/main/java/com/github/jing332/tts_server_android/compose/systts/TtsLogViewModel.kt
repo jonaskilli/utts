@@ -349,6 +349,11 @@ class TtsLogViewModel : ViewModel() {
                 //（空音频占位/使用兜底发音人，落盘时 MDC 为空）。
                 if (isErrorsOnlyView(levels))
                     return inheritMissingBookChapter(keepWholeFailedCards(logs, showDebug))
+                // 12-21：默认视图且无任何过滤条件时，耗时全在 `filter { keep(it) }` 复制
+                // 上万条引用上（真机主日志 1.17 万行 / 6300 条空书章行，走这里的频率极高：
+                // 每次进日志页、每次新日志到达的合并）。条件都放行时它就是恒真过滤，
+                // 直接跳到补书章这一步（其内部全有书章时也会原样返回）。
+                if (levels.isEmpty() && showDebug) return inheritMissingBookChapter(logs)
                 return inheritMissingBookChapter(logs.filter { keep(it) })
             }
 
@@ -1432,8 +1437,28 @@ class TtsLogViewModel : ViewModel() {
                 } else {
                     entries
                 }
+                // 12-21：上万条主日志先在本协程（IO 线程）完成「相邻同因折叠」，
+                // 再在主线程一次性 `addAll` 入列。
+                //
+                // 旧写法 `withMain { toAdd.forEach { routeEntry(it) } }` 在主线逐条写
+                // SnapshotStateList：11700 次写入 + 失效通知，是点开日志页「转圈 ~3 秒」
+                // 的主因之一（另见 TtsLogScreen 首帧同步 LogGroups.build）。
+                // 折叠逻辑与 routeEntry 主流程分支一致（mergeInto / isRetryRow / 指纹），
+                // 只是落进普通 ArrayList；`logs` 为空（首次进页 / 清空后重读）时语义
+                // 与逐条完全等价（toAdd 已 ≤ MAX_LOGS，旧循环也不会触发批量裁剪）。
+                // 非空时（页面存活期间点清空重读等）仍走旧路径，保持与现有相邻折叠一致。
+                val folded = ArrayList<LogEntry>(toAdd.size)
+                for (e in toAdd) {
+                    if (mergeInto(folded, e) == null) folded.add(e)
+                }
                 withMain {
-                    toAdd.forEach { routeEntry(it) }
+                    if (logs.isEmpty()) {
+                        logs.addAll(folded)
+                        lastArrival = logs.lastOrNull()
+                        lastArrivalKind = 0
+                    } else {
+                        toAdd.forEach { routeEntry(it) }
+                    }
                 }
             }
         }.onFailure {
