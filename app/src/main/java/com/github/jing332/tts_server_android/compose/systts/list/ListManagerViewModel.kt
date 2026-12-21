@@ -75,12 +75,22 @@ class ListManagerViewModel : ViewModel() {
         private const val SNAPSHOT_MIN_INTERVAL_MS = 3000L
         private var lastSnapshotAtMs = 0L
 
+        /**
+         * 派生数据（分组树 + 分池）的落盘副本，与列表快照配套。
+         * 冷启动首帧直接读它，跳过 358ms 的现算（详见 [ConfigListDerivedDisk]）。
+         */
+        private const val DERIVED_FILE = "list_manager_derived.bin"
+
         /** 页面打开时刻（elapsedRealtime），供 Screen 侧打首帧耗时 */
         @Volatile
         var pageOpenedAtMs = 0L
 
         private fun snapshotFile(): File? = runCatching {
             File(App.context.cacheDir, SNAPSHOT_FILE)
+        }.getOrNull()
+
+        private fun derivedFile(): File? = runCatching {
+            File(App.context.cacheDir, DERIVED_FILE)
         }.getOrNull()
 
         private fun writeSnapshot(list: List<GroupWithSystemTts>) {
@@ -155,12 +165,20 @@ class ListManagerViewModel : ViewModel() {
     /**
      * 后台算派生数据 → 一次发布。列表与派生同拍，界面只看到「圈一下 → 完整列表」，
      * 不会中途变样（两段式曾把 jread 树形分组整组弄不见，别改回去）。
+     *
+     * @param precomputed 冷启动从盘上读回来的派生（[ConfigListDerivedDisk.load]）；
+     *        传了就跳过现算——冷启动第一次现算要 358ms（解释执行/JIT 未热），
+     *        而这份结果正是上一轮渲染用的同一棵树，不必重算。
      */
-    private suspend fun publishList(list: List<GroupWithSystemTts>) {
-        val derived = withContext(Dispatchers.Default) { ConfigListDerivedCache.compute(list) }
+    private suspend fun publishList(
+        list: List<GroupWithSystemTts>,
+        precomputed: ConfigListDerived? = null,
+    ): ConfigListDerived {
+        val derived = precomputed ?: withContext(Dispatchers.Default) { ConfigListDerivedCache.compute(list) }
         _derived.value = derived
         _list.value = list
         _isInitialized.value = true
+        return derived
     }
 
     init {
@@ -182,8 +200,16 @@ class ListManagerViewModel : ViewModel() {
                 readSnapshot()?.let { snap ->
                     cachedFullList = snap
                     val tPaint = SystemClock.elapsedRealtime()
-                    publishList(snap)
-                    perfLog("config list: snapshot first paint, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen (derived+publish=${SystemClock.elapsedRealtime() - tPaint}ms) groups=${snap.size} items=${snap.sumOf { g -> g.list.size }}")
+                    // 三轮回补：派生也落盘了，读回来即可发布，首帧不再等 358ms 现算
+                    val restored = ConfigListDerivedDisk.load(derivedFile(), snap)
+                    val tRestore = SystemClock.elapsedRealtime() - tPaint
+                    publishList(snap, restored)
+                    perfLog(
+                        "config list: snapshot first paint, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen " +
+                            "(derived=${if (restored != null) "disk ${tRestore}ms" else "compute"}, " +
+                            "publish=${SystemClock.elapsedRealtime() - tPaint}ms) " +
+                            "groups=${snap.size} items=${snap.sumOf { g -> g.list.size }}"
+                    )
                 }
             }
             // 顺序整理挪到独立协程：它要整表读一遍并可能逐行写，此前串在列表链路前面，
@@ -255,15 +281,19 @@ class ListManagerViewModel : ViewModel() {
                             filterList(visible, key, searchType, enabledIds, markRuleId)
                         }
                         val tPub = SystemClock.elapsedRealtime()
-                        publishList(result)
+                        val published = publishList(result)
                         val nowMs = SystemClock.elapsedRealtime()
                         val derivedMs = nowMs - tPub
                         if (key.isBlank()) {
                             cachedFullList = result
-                            // 落盘快照给下次冷启动用：节流 3s，且只在 IO 线程写
+                            // 落盘快照 + 派生给下次冷启动用：节流 3s，且只在 IO 线程写。
+                            // 两份同批写，首帧读回来才自洽（读侧还会逐组/逐条校验，不符就丢弃）
                             if (nowMs - lastSnapshotAtMs >= SNAPSHOT_MIN_INTERVAL_MS) {
                                 lastSnapshotAtMs = nowMs
-                                launch(Dispatchers.IO) { writeSnapshot(result) }
+                                launch(Dispatchers.IO) {
+                                    writeSnapshot(result)
+                                    ConfigListDerivedDisk.save(derivedFile(), result, published)
+                                }
                             }
                         }
                         // 首次必打（写日志结论只看这条）；之后只打慢的重算，避免搜索输入逐键刷屏
