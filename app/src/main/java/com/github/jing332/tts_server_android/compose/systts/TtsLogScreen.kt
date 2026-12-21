@@ -472,6 +472,10 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 最后一环）。顺序：① 进程级缓存命中（两页往返，列表实例没变）直接复用；
     // ② 空列表同步建空组（零成本，等价于原来的空首帧）；③ 其它情况先置 null，
     // 由下方 LaunchedEffect 立即在 Default 线程建，期间界面显示加载态。
+    // 12-21 二次：首屏计时起点（本 composable 第一次组合的时刻）与"已报过一次"闸。
+    // 与 VM 的 pull 明细拼起来，就是"点开 → 出内容"的完整时间线；只打一两行，不进热路径。
+    val perfT0 = remember(vm) { android.os.SystemClock.elapsedRealtime() }
+    val perfReported = remember(vm) { java.util.concurrent.atomic.AtomicBoolean(false) }
     var logUi by remember(vm) {
         val first = rawDisplayLogs
         val fbBook = pinnedFallback?.bookName.orEmpty()
@@ -479,6 +483,12 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
         val pending = !logNarrowed
         val initial = LogUiBuildCache.find(first, fbBook, fbChap, pending)
             ?: if (first.isEmpty()) {
+                // 12-21 二次：这一行就是「从零到有」的起点证据——进页首帧日志列表还是空的
+                // （磁盘回读没回来），下面按"加载中"渲染，不再误报「列表为空」。
+                android.util.Log.i(
+                    TtsLogViewModel.PERF_TAG,
+                    "log page first composition: logs=0 pull=${!vm.loadedOnce.value}",
+                )
                 LogUiSnapshot(
                     logs = first,
                     groups = LogGroups.build(
@@ -539,6 +549,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 if (cur == null || src !== cur.logs || fbBook != cur.fallbackBook ||
                     fbChap != cur.fallbackChapter || pending != cur.markPending
                 ) {
+                    val buildT0 = android.os.SystemClock.elapsedRealtime()
                     val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         LogGroups.build(
                             src,
@@ -547,12 +558,22 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                             markPending = pending,
                         )
                     }
+                    val buildMs = android.os.SystemClock.elapsedRealtime() - buildT0
                     // 构建期间列表可能又变了：只发布「仍是最新那一次」的结果，
                     // 否则会把更旧的列表盖回界面（索引空间也跟着回退）。
                     if (src === rawDisplayLogs) {
                         val snap = LogUiSnapshot(src, built, fbBook, fbChap, pending)
                         logUi = snap
                         LogUiBuildCache.put(snap)
+                        // 首屏一行：点开日志页到「有内容」的真实毫秒数 = 读盘 + 建组 + 发布。
+                        // 之后只在建组超过 150ms 时补一行（朗读中 4 次/秒重建，别刷屏）。
+                        if (perfReported.compareAndSet(false, true) || buildMs >= 150) {
+                            android.util.Log.i(
+                                TtsLogViewModel.PERF_TAG,
+                                "log ui: ready=${android.os.SystemClock.elapsedRealtime() - perfT0}ms " +
+                                    "afterOpen logs=${src.size} items=${built.items.size} build=${buildMs}ms",
+                            )
+                        }
                     }
                 }
             }
@@ -1448,10 +1469,12 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             // 12-21：首帧大列表改为后台建组，期间列表为空——给一句明确加载态而不是
             // 误报「暂无日志」。
             emptyText = when {
-                logUi == null -> "正在加载日志…"
+                logUi == null || !vm.loadedOnce.value -> "正在加载日志…"
                 vm.isErrorsOnly() -> stringResource(R.string.empty_errors_only)
                 else -> null
             },
+            // 装载中给圆圈（与配置列表同观感）；装载完确实没有日志才写空态文案。
+            loading = logUi == null || !vm.loadedOnce.value,
             // 12-06（用户定稿）：单击=从这段开始朗读，长按=播放本段音频，
             // 「重新合成」已删（用户判断 UTTS 里没用）。
             //

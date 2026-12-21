@@ -1,5 +1,6 @@
 package com.github.jing332.tts_server_android.compose.systts
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -21,11 +22,13 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileWriter
 import java.text.SimpleDateFormat
-import java.util.Locale
 
 class TtsLogViewModel : ViewModel() {
     companion object {
         const val TAG = "TtsLogViewModel"
+
+        /** 12-21 二次：性能回读埋点的统一 tag（一次进页一行，`adb logcat -s PerfLog`） */
+        const val PERF_TAG = "PerfLog"
 
         /**
          * 12-09 夜：错误视图「整卡筛出」的孤儿行时间窗判据专用格式化器。
@@ -191,6 +194,16 @@ class TtsLogViewModel : ViewModel() {
     }
 
     val logs = mutableStateListOf<LogEntry>()
+
+    /**
+     * 磁盘回读是否**已经跑完一次**（12-21 二次）。
+     *
+     * 界面用它区分两个都"空列表"的状态：
+     *  · `false` = 还在读盘 ⇒ 显示圆圈 + 「正在加载日志…」（与配置列表同观感）；
+     *  · `true` 且列表仍空 = 确实没有日志 ⇒ 才写「列表为空」。
+     * 过去两者共用空态分支，真机上就是「明明有 1.17 万行，页面先写几秒"列表为空"」。
+     */
+    val loadedOnce = mutableStateOf(false)
 
     // 插件/朗读规则日志独立缓冲（防刷屏/防OOM，09-08 保留）：始终记录、不挤占主列表窗口；
     // 勾选"插件日志/朗读规则日志"= 在主时间流中追加显示该缓冲（用户 09-09：恢复 09-08 改前的
@@ -1142,6 +1155,26 @@ class TtsLogViewModel : ViewModel() {
         )
     }
 
+    /**
+     * 12-21 二次：**解析前**按字面判断「这一行的级别列是 DEBUG」。
+     *
+     * 只为省掉"解析出来又丢掉"的成本：DEBUG 关掉时（默认），真机 1.17 万行里 6373 行
+     * 是插件 console.debug，占全部解析量的一半以上。判据是 logback pattern
+     * `%d{…} | %-5level | …` 的定长列：时间 23 字符（下标 0~22）+ ` | `(23~25)
+     * ⇒ 级别从 26 起恰好 5 字符（`%-5level`），31~33 是第二个 ` | `。
+     * 真机 10,824 行语料逐行比对：与 ` | DEBUG | ` 字面判据 **0 处不一致**。
+     *
+     * 只做保守判断：认不出（列位置不对、老格式、正文含 ` | ` 打乱）就返回 false，
+     * 交给正常解析——**宁可多解析一行，也不能错丢一行**。
+     */
+    private fun rawLineIsDebug(line: String): Boolean {
+        if (line.length < 34) return false
+        if (line[4] != '-' || line[7] != '-' || line[10] != ' ' || line[13] != ':' || line[16] != ':') return false
+        if (line[23] != ' ' || line[24] != '|' || line[25] != ' ') return false
+        if (line[31] != ' ' || line[32] != '|' || line[33] != ' ') return false
+        return line.regionMatches(26, "DEBUG", 0, 5)
+    }
+
     private fun toLogEntry(line: String): LogEntry {
         // 11-13 修「获取成功」孤行（用户实报：上一行请求音频已有成功标志，下一行又
         // 单独一条获取成功）：logS 落盘时 indent **没写进行格式**（见
@@ -1380,10 +1413,15 @@ class TtsLogViewModel : ViewModel() {
     @Suppress("DEPRECATION")
     suspend fun pull() {
         if (!pulling.compareAndSet(false, true)) return
+        // 12-21 二次：真的开始重读了，界面回到"加载中"（清空后重读也是同一条路）。
+        loadedOnce.value = false
         try {
             pullInner()
         } finally {
             pulling.set(false)
+            // 12-21 二次：界面靠这个标记区分「磁盘还没读完」与「读完了确实没有日志」。
+            // 放在 finally：读盘失败也要放开——否则页面会永远停在加载圈上。
+            loadedOnce.value = true
         }
     }
 
@@ -1406,6 +1444,44 @@ class TtsLogViewModel : ViewModel() {
         // 硬切会把「正文在、规则行没了」的边界切反。
         var windowStartMs = 0L
         val entriesBuf = ArrayList<LogEntry>(4096)
+        // ===== 12-21 二次：把「几秒」拆成分段耗时，别猜 =====
+        //
+        // 用户实报「重启 TTS 后点开日志页，从零到有几秒钟」。离线语料实测
+        //（10,824 行，本机 ARM）：正则判新行 7ms + split 解析 58ms + 时间戳解析
+        // 61ms（旧实现每行 new SimpleDateFormat）⇒ **解析总共两三百毫秒，撑不起"几秒"**。
+        // 所以耗时只可能在：读盘、排序、折叠、主线程发布、LogGroups.build、首帧组合。
+        // 这几段各自打一行 PerfLog（一次进页一行，噪声可接受），真机跑一次就能定位，
+        // 不必再靠估算反复试。
+        val perfT0 = SystemClock.elapsedRealtime()
+        var perfRead = 0L
+        var perfParse = 0L
+        var perfSort = 0L
+        var perfFold = 0L
+        var perfPublish = 0L
+        var perfRawLines = 0
+        // DEBUG 关掉时 D 级行**解析前**就丢：真机 1.17 万行里 6373 行（54%）是插件
+        // console.debug，原先要先把它们完整 parse 成 LogEntry、再在归列前过滤掉——
+        // 等于为不看的内容付全部解析成本。这里按级别列的字面判一下（` | DEBUG | `）。
+        val wantDebug = showDebugLogs.value
+
+        // 读 + 解析一份文件，并累计分段耗时（局部函数直接改上面的 var）。
+        fun readAndParse(f: File, take: Long): List<LogEntry> {
+            val t0 = SystemClock.elapsedRealtime()
+            val raw = mergeContinuationLines(readLogLines(f, take))
+            val t1 = SystemClock.elapsedRealtime()
+            val out = ArrayList<LogEntry>(raw.size)
+            for (line in raw) {
+                if (!wantDebug && rawLineIsDebug(line)) continue
+                val e = runCatching { toLogEntry(line) }.getOrNull() ?: continue
+                out.add(e)
+            }
+            val t2 = SystemClock.elapsedRealtime()
+            perfRead += t1 - t0
+            perfParse += t2 - t1
+            perfRawLines += raw.size
+            return out
+        }
+
         runCatching {
             // ===== 12-08：主日志 = 「最新一份 + 滚动备份里仍在上限内的部分」=====
             //
@@ -1431,26 +1507,22 @@ class TtsLogViewModel : ViewModel() {
                 if (remaining <= 0L) break
                 val take = minOf(f.length(), remaining)
                 remaining -= take
-                val lines = mergeContinuationLines(readLogLines(f, take))
-                entriesBuf += lines.mapNotNull { line ->
-                    runCatching { toLogEntry(line) }.getOrNull()
-                }
+                entriesBuf += readAndParse(f, take)
             }
             if (file.exists()) {
-                val lines = mergeContinuationLines(readLogLines(file, MAX_LOG_READ_BYTES))
-                entriesBuf += lines.mapNotNull { line ->
-                    runCatching { toLogEntry(line) }.getOrNull()
-                }
+                entriesBuf += readAndParse(file, MAX_LOG_READ_BYTES)
             }
             // 多文件拼装后必须重新按时间归并：稳定排序，同毫秒保持「旧备份 → 新文件」的盘上先后。
-            // ⚠️ 解析不出时间的行要**沉到末尾**：parseLogTimeMs 失败返回 0L，直接 sortedBy
+            // ⚠️ 解析不出时间的行要**沉到末尾**：parseLogTimeMsOrZero 失败返回 0L，直接 sortedBy
             // 会把它们排到所有正常行之前 ⇒ 真机表现是页面最上方冒出几条无时间戳的碎行。
             // 12-08 复核指出真实命中源：逗号毫秒 `yyyy-MM-dd HH:mm:ss,123`、以及无毫秒的
             // 19 字符时间戳——它们过了长度检查但 isLenient=false 必然解析失败。
+            val sortT0 = SystemClock.elapsedRealtime()
             val entries = if (oldFiles.isEmpty()) entriesBuf
             else entriesBuf.sortedBy {
-                parseLogTimeMs(it.time).let { t -> if (t > 0L) t else Long.MAX_VALUE }
+                parseLogTimeMsOrZero(it.time).let { t -> if (t > 0L) t else Long.MAX_VALUE }
             }
+            perfSort = SystemClock.elapsedRealtime() - sortT0
             if (entries.isNotEmpty()) {
                 // 窗口起点 = 主日志这次装入的**最早**时间（不是首条时间）。
                 //
@@ -1459,7 +1531,7 @@ class TtsLogViewModel : ViewModel() {
                 // 但并发度>1 时理论上可能出现）。若首条恰是一条时间略晚的行，
                 // 窗口起点就会偏晚 ⇒ 规则行被多切掉几条。取 min 成本可忽略，
                 // 且语义正确：窗口就是「这次装入了哪些时间范围的行」。
-                val times = entries.map { parseLogTimeMs(it.time) }.filter { it > 0L }
+                val times = entries.map { parseLogTimeMsOrZero(it.time) }.filter { it > 0L }
                 windowStartMs = times.minOrNull() ?: 0L
                 // 先截到内存窗口上限（保留**最新**的 [MAX_LOGS] 条）再入列。
                 // 否则 routeEntry 逐条追加时会反复触发 pushEntry 的 `repeat(overflow){ removeAt(0) }`
@@ -1473,7 +1545,6 @@ class TtsLogViewModel : ViewModel() {
                 // 12-21：DEBUG 关闭（默认）时 D 级行**不进内存**。真机 1.17 万行里 6373 行
                 // 是插件 console.debug（getAudio 请求 / segmap 写入 / close），用户不看、
                 // 也不该占列表与归组的开销；分析读磁盘文件，不受影响。
-                val wantDebug = showDebugLogs.value
                 val picked = if (wantDebug) toAdd else toAdd.filter { acceptsMainList(it) }
                 // 12-21：上万条主日志先在本协程（IO 线程）完成「相邻同因折叠」，
                 // 再在主线程一次性 `addAll` 入列。
@@ -1485,10 +1556,13 @@ class TtsLogViewModel : ViewModel() {
                 // 只是落进普通 ArrayList；`logs` 为空（首次进页 / 清空后重读）时语义
                 // 与逐条完全等价（toAdd 已 ≤ MAX_LOGS，旧循环也不会触发批量裁剪）。
                 // 非空时（页面存活期间点清空重读等）仍走旧路径，保持与现有相邻折叠一致。
+                val foldT0 = SystemClock.elapsedRealtime()
                 val folded = ArrayList<LogEntry>(picked.size)
                 for (e in picked) {
                     if (mergeInto(folded, e) == null) folded.add(e)
                 }
+                perfFold = SystemClock.elapsedRealtime() - foldT0
+                val pubT0 = SystemClock.elapsedRealtime()
                 withMain {
                     if (logs.isEmpty()) {
                         logs.addAll(folded)
@@ -1498,6 +1572,7 @@ class TtsLogViewModel : ViewModel() {
                         picked.forEach { routeEntry(it) }
                     }
                 }
+                perfPublish = SystemClock.elapsedRealtime() - pubT0
             }
         }.onFailure {
             logs.add(LogEntry(level = LogLevel.ERROR, message = it.stackTraceToString()))
@@ -1520,31 +1595,15 @@ class TtsLogViewModel : ViewModel() {
         //（无 configId/roleName，也不带 § 书章段）。单独解析成本很低，不必并进上面的主解析。
         consoleFile(isPlugin = true)?.let { pullConsoleFile(it, isPlugin = true, windowStartMs = windowStartMs) }
         consoleFile(isPlugin = false)?.let { pullConsoleFile(it, isPlugin = false, windowStartMs = windowStartMs) }
-    }
 
-    /**
-     * 把「yyyy-MM-dd HH:mm:ss.SSS」解析成毫秒时间戳。
-     *
-     * 只为 [pull] 算「主日志窗口起点」用。**解析失败返回 0 = 不限窗口**（退回旧行为），
-     * 宁可多显示也不误删——这个函数只用来做「同窗对齐」这一层优化，不能成为丢数据的原因。
-     *
-     * 只认完整格式：主日志（SysttsFilter 的 dateFormatter）与 console 落盘
-     * （SysttsLogger 的 consoleTimeFmt）都是 `yyyy-MM-dd HH:mm:ss.SSS`，两处同源。
-     */
-    private fun parseLogTimeMs(time: String): Long {
-        val t = time.trim()
-        if (t.length < 19 || t[4] != '-') return 0L
-        return runCatching {
-            // SimpleDateFormat 非线程安全 ⇒ 每次新建；只在 pull() 的同一线程上用
-            //（主日志逐条算时间 + console 掐前缀）。
-            // 12-08 整份读之后，这个函数从「≤1500 次」涨到「≤4 万次」：每次 1 个
-            // SimpleDateFormat + 一次解析，实测 4 万次约 40~80 ms，仍在可接受范围，
-            // 而它跑在 Dispatchers.IO 的后台线程上、不卡首帧，所以暂不引入 ParsePosition 快解。
-            // 真到了卡首帧的地步再换——那时应当先砍倒灌条数，而不是优化这里。
-            SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
-                .apply { isLenient = false }
-                .parse(t)?.time ?: 0L
-        }.getOrDefault(0L)
+        // 一次进页一行：`adb`/debug.log 里按 PerfLog 过滤即可看到各段真实毫秒数。
+        // 留着不是临时埋点——日后"慢"再来问，先读这一行，不必重新猜一遍。
+        Log.i(
+            PERF_TAG,
+            "pull total=${SystemClock.elapsedRealtime() - perfT0}ms read=${perfRead}ms " +
+                "parse=${perfParse}ms raw=$perfRawLines sort=${perfSort}ms fold=${perfFold}ms " +
+                "publish=${perfPublish}ms debug=$wantDebug"
+        )
     }
 
     /**
@@ -1632,7 +1691,7 @@ class TtsLogViewModel : ViewModel() {
             if (windowStartMs > 0L) {
                 val cutoff = windowStartMs - CONSOLE_WINDOW_SLACK_MS
                 while (startIdx < entries.size) {
-                    val ms = parseLogTimeMs(entries[startIdx].time)
+                    val ms = parseLogTimeMsOrZero(entries[startIdx].time)
                     // ms==0（没时间戳）视为无法判断 ⇒ 停在这里，剩下的全保留
                     if (ms == 0L || ms >= cutoff) break
                     startIdx++

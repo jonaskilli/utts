@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
@@ -2481,6 +2482,12 @@ internal fun LogScreen(
     // 用途：**「错误」筛选态下本来就该空**（没有失败行），若还写「列表为空」，
     // 用户会以为是日志丢了/筛选又坏了。上层按 vm.isErrorsOnly() 传专用文案。
     emptyText: String? = null,
+    // 12-21 二次（用户实报「重启 TTS 后日志页从零到有几秒」）：
+    // **装载中**与「确实没有日志」是两件事，过去共用同一个空态分支——磁盘回读还没
+    // 回来时列表自然是空的，于是先画了几秒「列表为空」，用户看到的是"明明有日志
+    // 却说没有"。装载中给圆圈 + 加载文案（与配置列表同一观感，那个页面
+    // ListManagerScreen 用的就是 CircularProgressIndicator），装载完且真的没有才写空态。
+    loading: Boolean = false,
 ) {
     // 12-12 晚：底栏改固定，本页不再需要「到底是否回显」的豁免
     //（11-17 那个 showAtBottom=false 是为了避开「到底→弹回→遮挡最后一条」的震荡，
@@ -3106,10 +3113,26 @@ internal fun LogScreen(
 
         if (list.isEmpty())
             Box(Modifier.align(Alignment.Center)) {
-                Text(
-                    text = emptyText ?: stringResource(R.string.empty_list),
-                    style = MaterialTheme.typography.titleMedium
-                )
+                if (loading) {
+                    // 装载中：圆圈 + 文案（配置列表同款观感）。没有这一支时这里会先写
+                    // 「列表为空」，等回读完成再消失——正是"从零到有"的观感来源。
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Text(
+                            text = emptyText ?: stringResource(R.string.empty_list),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                } else {
+                    Text(
+                        text = emptyText ?: stringResource(R.string.empty_list),
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
             }
 
         // 排版实验 1008（用户 10-08 拍板①）：成员行 forceColor 压制撤除，kidBody 色系
@@ -4812,43 +4835,6 @@ private fun sameChapterTitle(a: String, b: String): Boolean {
     // ⚠️ 不能用 Regex("\\s+")：JVM 默认只认 ASCII 空白，不匹配全角空格 U+3000/NBSP，
     // 而章名差异最常见的就是全角空格。用 Kotlin 的 isWhitespace（认 U+3000）。
     return a.filterNot { it.isWhitespace() } == b.filterNot { it.isWhitespace() }
-}
-
-/**
- * 12-15：日志时间串 → 毫秒（`yyyy-MM-dd HH:mm:ss.SSS`，UTC 视角，只用于差值比较）。
- *
- * 原实现两处热点：`withinSeconds` 每比较一次就 new SimpleDateFormat；
- * `LogGroups.build` 对每行都 `LocalDateTime.parse`。日志上万行时这是朗读中
- * 整页重建的主要 CPU 开销之一（之前跑在主线程，滑动直接掉帧）。
- * 格式固定、定长，手写解析比 DateTimeFormatter 快一个量级（仍有少量临时对象：
- * 局部 lambda 与 LocalDate，但比每行一次 DateTimeFormatter 便宜得多）。
- * 解析失败返回 [Long.MIN_VALUE]（调用方据此判「不参与时间窗」）。
- */
-private fun parseLogTimeMs(s: String): Long {
-    if (s.length < 19) return Long.MIN_VALUE
-    fun digit(i: Int): Int {
-        val c = s[i]
-        return if (c in '0'..'9') c - '0' else -1
-    }
-    val y = digit(0) * 1000 + digit(1) * 100 + digit(2) * 10 + digit(3)
-    val mo = digit(5) * 10 + digit(6)
-    val d = digit(8) * 10 + digit(9)
-    val h = digit(11) * 10 + digit(12)
-    val mi = digit(14) * 10 + digit(15)
-    val se = digit(17) * 10 + digit(18)
-    if (s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':') {
-        return Long.MIN_VALUE
-    }
-    if (y !in 1970..2100 || mo !in 1..12 || d !in 1..31 || h !in 0..23 || mi !in 0..59 || se !in 0..59) {
-        return Long.MIN_VALUE
-    }
-    val ms = if (s.length >= 23 && s[19] == '.') {
-        val m = digit(20) * 100 + digit(21) * 10 + digit(22)
-        if (m < 0) 0 else m
-    } else 0
-    val epochDay = runCatching { java.time.LocalDate.of(y, mo, d).toEpochDay() }
-        .getOrElse { return Long.MIN_VALUE }
-    return epochDay * 86_400_000L + h * 3_600_000L + mi * 60_000L + se * 1_000L + ms
 }
 
 /** 两个日志时间是否相隔不超过 seconds 秒（格式 yyyy-MM-dd HH:mm:ss.SSS） */
