@@ -1,5 +1,6 @@
 package com.github.jing332.tts_server_android.compose.settings
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -121,43 +122,16 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
-    SettingItem(search, "音量统一", "响度", "loudness", "统一") {
-        SwitchPreference(
-            title = { Text(stringResource(R.string.loudness_balance)) },
-            subTitle = { Text(stringResource(R.string.loudness_balance_summary, learnedCount)) },
-            checked = loudnessEnabled,
-            onCheckedChange = { loudnessEnabled = it },
-            icon = { Icon(Icons.Default.Audiotrack, null) }
-        )
-    }
-
-    // 目标响度（12-06 重建）：旧版只暴露「重置」按钮，用户看不到也调不了目标，
-    // 因此对「均衡到底在干什么」完全没有感知。这里把目标响度做成可调滑杆。
-    var targetDb by remember { SystemTtsConfig.loudnessTargetDb }
-    val targetLabel = "${targetDb.fastRoundToInt()} dB"
-    SettingItem(search, "音量统一到", "响度", "均衡", "loudness", "target") {
-        SliderPreference(
-            title = { Text(stringResource(R.string.loudness_target)) },
-            subTitle = { Text(stringResource(R.string.loudness_target_summary)) },
-            value = targetDb,
-            onValueChange = { targetDb = it.fastRoundToInt().toFloat() },
-            valueRange = -24f..-10f,
-            steps = 13,
-            buttonSteps = 1f,
-            buttonLongSteps = 2f,
-            icon = { Icon(Icons.Default.Audiotrack, null) },
-            label = targetLabel,
-        )
-    }
-    // 12-06 二稿（用户令）：把「重置学习数据」两行加回来。
-    // 方案 A（cd889393）为把设置页从 8 行压到 6 行删掉了它们，当时只保留「已学 N 个」计数。
-    // 但二稿修了测量口径，旧的错误学习值（如千嶂被学成 12.98 字/秒）虽然会被 schema 版本作废，
-    // 之后用户若想「换发音人/换插件后重新校准」也必须有个手动清空入口，
-    // 否则只能去文件管理器删 speed_stats.json / loudness_stats.json。
+    // ===== 音量 / 语速统一（12-21 用户令：把原先 6 行收成各自一行）=====
+    // 沿用「检测尾音」的模式：开关在行右侧（点了就地开/关），点整行打开弹窗改
+    // 目标值 + 重置学习数据；不再把「统一到」「重置学习数据」各占一行。
+    // 音量与语速仍是两个独立开关（不强行绑在一起——有人只要音量不要语速），
+    // 只是各自从 3 行压成 1 行。
+    var showLoudnessBalanceDialog by remember { mutableStateOf(false) }
     var showResetLoudnessDialog by remember { mutableStateOf(false) }
     if (showResetLoudnessDialog) {
         AlertDialog(
-            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             onDismissRequest = { showResetLoudnessDialog = false },
             title = { Text(stringResource(R.string.loudness_reset)) },
             text = { Text(stringResource(R.string.loudness_reset_confirm, learnedCount)) },
@@ -175,60 +149,113 @@ internal fun ColumnScope.SysttsSettingsScreen(
             }
         )
     }
-    SettingItem(search, "重置", "清空", "学习", "音量统一", "响度", "音量") {
-        BasePreferenceWidget(
-            onClick = { showResetLoudnessDialog = true },
-            icon = { Icon(Icons.Default.Audiotrack, null) },
-            title = { Text(stringResource(R.string.loudness_reset)) },
-            subTitle = { Text(stringResource(R.string.loudness_reset_summary, learnedCount)) },
-            // 弹窗行不出 ›（10-09 口径：进新页面才加）
-            showChevron = false,
+    if (showLoudnessBalanceDialog) {
+        // 目标值草稿：应用才落盘，取消保持原值；重置学习数据是即时动作（带二次确认）
+        var loudnessTargetDraft by remember { mutableFloatStateOf(SystemTtsConfig.loudnessTargetDb.value) }
+        val sliderDescStyle = MaterialTheme.typography.bodySmall.copy(
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        AppDialog(
+            onDismissRequest = { showLoudnessBalanceDialog = false },
+            title = { Text(stringResource(R.string.loudness_balance)) },
+            content = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        value = loudnessTargetDraft,
+                        onValueChange = { loudnessTargetDraft = it.fastRoundToInt().toFloat() },
+                        valueRange = -24f..-10f,
+                        steps = 13,
+                        step = 1f,
+                        buttonSteps = 1f,
+                        buttonLongSteps = 2f,
+                        text = "${stringResource(R.string.loudness_target)}：" +
+                            "${loudnessTargetDraft.fastRoundToInt()} dB",
+                    )
+                    Text(
+                        text = stringResource(R.string.loudness_target_summary),
+                        style = sliderDescStyle,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.loudness_reset),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            Text(
+                                text = stringResource(R.string.loudness_reset_summary, learnedCount),
+                                style = sliderDescStyle,
+                            )
+                        }
+                        TextButton(onClick = { showResetLoudnessDialog = true }) {
+                            Text(stringResource(R.string.reset))
+                        }
+                    }
+                }
+            },
+            buttons = {
+                Row(Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { showLoudnessBalanceDialog = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        SystemTtsConfig.loudnessTargetDb.value =
+                            loudnessTargetDraft.coerceIn(-24f, -10f)
+                        showLoudnessBalanceDialog = false
+                    }) {
+                        Text(stringResource(R.string.audio_params_apply))
+                    }
+                }
+            },
         )
     }
+    SettingItem(search, "音量统一", "响度", "loudness", "统一", "目标", "重置", "清空", "学习", "音量") {
+        BasePreferenceWidget(
+            onClick = { showLoudnessBalanceDialog = true },
+            icon = { Icon(Icons.Default.Audiotrack, null) },
+            title = { Text(stringResource(R.string.loudness_balance)) },
+            subTitle = { Text(stringResource(R.string.loudness_balance_summary, learnedCount)) },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = loudnessEnabled,
+                    onCheckedChange = { loudnessEnabled = it },
+                    colors = SwitchDefaults.colors(
+                        uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                    ),
+                )
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
 
-    // 12-06 方案 A（用户选定）：整体音量与整体语速统一收进 ⋮ 菜单的「全局音频参数」弹窗，
-    // 设置页不再各占一行。设置页这里只保留「对齐」相关的开关与目标值。
-    // 弹窗与设置页共用同一份配置（volumeUserScale / speedUserScale），改任一处都生效。
-
-
-    // ===== 语速均衡（12-06 新增，与响度同架构但**两级**）=====
+    // ===== 语速统一（12-06 新增，与响度同架构但**两级**）=====
     // 用户原话：「语速肯定要先像响度一样拉平，再起调整体」——
     // 旧的全局语速是让所有人乘同一个数，差异原样保留，所以永远调不齐；
     // 这里的语速对齐先给每个发音人**各自不同**的增益把差异消掉，
     // 再在 ⋮ 的「全局音频参数」里整体调快慢。两层相乘，互不干扰。
     var speedBalanceEnabled by remember { SystemTtsConfig.isSpeedBalanceEnabled }
-    SettingItem(search, "语速统一", "speed", "均衡", "统一", "语速") {
-        SwitchPreference(
-            title = { Text(stringResource(R.string.speed_balance)) },
-            subTitle = { Text(stringResource(R.string.speed_balance_summary, speedLearnedCount)) },
-            checked = speedBalanceEnabled,
-            onCheckedChange = { speedBalanceEnabled = it },
-            icon = { Icon(Icons.Default.Speed, null) }
-        )
-    }
-
-    // 对齐目标（字/秒）
-    var speedTarget by remember { SystemTtsConfig.speedTargetCharsPerSec }
-    SettingItem(search, "语速统一到", "语速", "均衡", "speed", "target") {
-        SliderPreference(
-            title = { Text(stringResource(R.string.speed_target)) },
-            subTitle = { Text(stringResource(R.string.speed_target_summary)) },
-            value = speedTarget,
-            onValueChange = { speedTarget = (it * 10f).fastRoundToInt() / 10f },
-            valueRange = 3f..8f,
-            steps = 49,
-            step = 0.1f,
-            buttonSteps = 0.1f,
-            buttonLongSteps = 0.5f,
-            icon = { Icon(Icons.Default.Speed, null) },
-            label = "%.1f 字/秒".format(speedTarget),
-        )
-    }
-
+    var showSpeedBalanceDialog by remember { mutableStateOf(false) }
     var showResetSpeedDialog by remember { mutableStateOf(false) }
     if (showResetSpeedDialog) {
         AlertDialog(
-            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             onDismissRequest = { showResetSpeedDialog = false },
             title = { Text(stringResource(R.string.speed_reset)) },
             text = { Text(stringResource(R.string.speed_reset_confirm, speedLearnedCount)) },
@@ -246,14 +273,99 @@ internal fun ColumnScope.SysttsSettingsScreen(
             }
         )
     }
-    SettingItem(search, "重置", "清空", "学习", "语速统一", "语速", "speed") {
-        BasePreferenceWidget(
-            onClick = { showResetSpeedDialog = true },
-            icon = { Icon(Icons.Default.Speed, null) },
-            title = { Text(stringResource(R.string.speed_reset)) },
-            subTitle = { Text(stringResource(R.string.speed_reset_summary, speedLearnedCount)) },
-            showChevron = false,
+    if (showSpeedBalanceDialog) {
+        var speedTargetDraft by remember { mutableFloatStateOf(SystemTtsConfig.speedTargetCharsPerSec.value) }
+        val sliderDescStyle = MaterialTheme.typography.bodySmall.copy(
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        AppDialog(
+            onDismissRequest = { showSpeedBalanceDialog = false },
+            title = { Text(stringResource(R.string.speed_balance)) },
+            content = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        value = speedTargetDraft,
+                        onValueChange = { speedTargetDraft = (it * 10f).fastRoundToInt() / 10f },
+                        valueRange = 3f..8f,
+                        steps = 49,
+                        step = 0.1f,
+                        buttonSteps = 0.1f,
+                        buttonLongSteps = 0.5f,
+                        text = "${stringResource(R.string.speed_target)}：" +
+                            "${"%.1f".format(speedTargetDraft)} 字/秒",
+                    )
+                    Text(
+                        text = stringResource(R.string.speed_target_summary),
+                        style = sliderDescStyle,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.speed_reset),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            Text(
+                                text = stringResource(R.string.speed_reset_summary, speedLearnedCount),
+                                style = sliderDescStyle,
+                            )
+                        }
+                        TextButton(onClick = { showResetSpeedDialog = true }) {
+                            Text(stringResource(R.string.reset))
+                        }
+                    }
+                }
+            },
+            buttons = {
+                Row(Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { showSpeedBalanceDialog = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        SystemTtsConfig.speedTargetCharsPerSec.value =
+                            speedTargetDraft.coerceIn(3f, 8f)
+                        showSpeedBalanceDialog = false
+                    }) {
+                        Text(stringResource(R.string.audio_params_apply))
+                    }
+                }
+            },
+        )
+    }
+    SettingItem(search, "语速统一", "speed", "均衡", "统一", "语速", "目标", "重置", "清空", "学习") {
+        BasePreferenceWidget(
+            onClick = { showSpeedBalanceDialog = true },
+            icon = { Icon(Icons.Default.Speed, null) },
+            title = { Text(stringResource(R.string.speed_balance)) },
+            subTitle = { Text(stringResource(R.string.speed_balance_summary, speedLearnedCount)) },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = speedBalanceEnabled,
+                    onCheckedChange = { speedBalanceEnabled = it },
+                    colors = SwitchDefaults.colors(
+                        uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                    ),
+                )
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 
     var silenceAudio by remember { SystemTtsConfig.isSilenceSkipAudio }
