@@ -38,8 +38,10 @@ object EmptyAudioConfigCleaner {
 
     private const val REQUIRED_FAIL_WAVES = 2
     private const val MIN_FAIL_SPAN_MS = 60_000L
+    private const val FAIL_STATE_TTL_MS = 30 * 60_000L
     private const val SAME_ATTEMPT_DEDUPE_MS = 2_000L
     private const val MULTI_CONFIG_WINDOW_MS = 60_000L
+    private const val MULTI_CONFIG_COOLDOWN_MS = 2 * 60_000L
     private const val WITNESS_WINDOW_MS = 3 * 60_000L
 
     /**
@@ -52,10 +54,36 @@ object EmptyAudioConfigCleaner {
         """^(?:无音频数据|未收到音频) \(Done\)(?: 音色=([^\s()]+))?(?: \(([^\s()#]+)#-?\d+\))?$"""
     )
 
-    private data class Key(
-        val configId: Long,
+    /**
+     * 音源快照：删除核对与失败计数都必须绑定**完整**音源参数（不只 pluginId+voice）。
+     * 试听编辑页的草稿可能同 id、同音色却改了 locale/data/语速等，草稿报错不能删库里的配置。
+     * `plugin` 是运行时元数据（瞬态字段、查库前后可能不同），不纳入比较。
+     */
+    private data class SourceSnapshot(
         val pluginId: String,
         val voice: String,
+        val locale: String,
+        val isUiOnly: Boolean,
+        val speed: Float,
+        val volume: Float,
+        val pitch: Float,
+        val data: Map<String, String>,
+    )
+
+    private fun PluginTtsSource.snapshot() = SourceSnapshot(
+        pluginId = pluginId,
+        voice = voice,
+        locale = locale,
+        isUiOnly = isUiOnly,
+        speed = speed,
+        volume = volume,
+        pitch = pitch,
+        data = data.toMap(),
+    )
+
+    private data class Key(
+        val configId: Long,
+        val source: SourceSnapshot,
     )
 
     private data class FailState(
@@ -78,6 +106,9 @@ object EmptyAudioConfigCleaner {
 
     /** pluginId -> 最近一次成功出非空音频的音色与时间；用于“同插件别的音色正常”见证。 */
     private val lastGoodByPlugin = HashMap<String, LastGood>()
+
+    /** 多配置同时报空音频后的整体冷却截止时间；期间所有失败不计数、不删除。 */
+    private var cooldownUntil = 0L
 
     data class DeletedConfig(
         val displayName: String,
@@ -116,7 +147,9 @@ object EmptyAudioConfigCleaner {
                 if (m != null) {
                     val errorVoice = m.groupValues[1]
                     val errorPlugin = m.groupValues[2]
-                    if (errorPlugin != expectedPluginId) return false
+                    // 有的插件/版本异常消息不带 `(pluginId#line)` 后缀；带了就必须对得上，
+                    // 不带则仍由“异常链里必须有 Rhino（插件桥接层）”兜底。
+                    if (errorPlugin.isNotEmpty() && errorPlugin != expectedPluginId) return false
                     if (errorVoice.isNotEmpty() && errorVoice != expectedVoice) return false
                     matched = true
                 }
@@ -140,30 +173,47 @@ object EmptyAudioConfigCleaner {
         attemptId: String,
     ): DeletedConfig? {
         if (configId == 0L || source == null) return null
-        val pluginId = source.pluginId
-        val voice = source.voice
+        val snapshot = source.snapshot()
+        val pluginId = snapshot.pluginId
+        val voice = snapshot.voice
         if (pluginId.isBlank() || voice.isBlank()) return null
         if (!isDoneNoAudio(cause, pluginId, voice)) return null
 
         val now = SystemClock.elapsedRealtime()
         synchronized(lock) {
-            pruneRecent(now)
-            val key = Key(configId, pluginId, voice)
+            prune(now)
+            val key = Key(configId, snapshot)
+
+            // 多配置同时空音频后的冷却期：整体异常未排除前不计数、不删除；
+            // 仍记录本次失败，若冷却期内多个配置继续失败会把冷却期继续顺延。
+            if (now < cooldownUntil) {
+                recentFailByConfig[configId] = now
+                logger.warn {
+                    "空音频失败（配置 $configId, 插件 $pluginId, 音色 $voice）被跳过：" +
+                        "处于整体异常冷却期（剩余 ${cooldownUntil - now}ms）"
+                }
+                return null
+            }
+
             val state = failStates[key]
             if (state != null) {
                 if (attemptId.isNotBlank() && state.lastAttemptId == attemptId) return null
                 if (now - state.lastFailAt < SAME_ATTEMPT_DEDUPE_MS) return null
             }
 
-            // 别的配置项近期也报同样错误 → 整体异常，本次不计数也不删。
+            // 别的配置项近期也报同样错误 → 整体异常，本次不计数也不删，
+            // 并清掉所有旧失败计数、进入冷却期（防止 60 秒窗口滑过后带旧计数被删）。
             val otherFailed = recentFailByConfig.any {
                 it.key != configId && now - it.value < MULTI_CONFIG_WINDOW_MS
             }
             recentFailByConfig[configId] = now
             if (otherFailed) {
+                failStates.clear()
+                cooldownUntil = now + MULTI_CONFIG_COOLDOWN_MS
                 logger.warn {
                     "空音频失败（配置 $configId, 插件 $pluginId, 音色 $voice）被跳过：" +
-                        "60 秒内有其他配置项也报空音频，疑似服务端/网络整体异常"
+                        "60 秒内有其他配置项也报空音频，疑似服务端/网络整体异常；" +
+                        "清空失败计数并冷却 ${MULTI_CONFIG_COOLDOWN_MS}ms"
                 }
                 return null
             }
@@ -190,15 +240,17 @@ object EmptyAudioConfigCleaner {
                 return null
             }
 
-            // 见证闸：同一插件近期有别的音色成功出过非空音频，才说明“就这个声音坏了”。
+            // 见证闸：同一插件有别的音色**在本配置开始持续失败之后**成功出过非空音频，
+            // 才说明“就这个声音坏了”。早于 firstFailAt 的旧成功不能替整体故障背书。
             val good = lastGoodByPlugin[pluginId]
             val witnessed = good != null &&
                 good.voice != voice &&
+                good.at > ns.firstFailAt &&
                 now - good.at <= WITNESS_WINDOW_MS
             if (!witnessed) {
                 logger.warn {
                     "空音频配置（配置 $configId, 插件 $pluginId, 音色 $voice）达到删除次数，" +
-                        "但该插件近期没有其他音色成功出声，暂不自动删除"
+                        "但该插件在本次失败期间没有其他音色成功出声，暂不自动删除"
                 }
                 return null
             }
@@ -216,14 +268,15 @@ object EmptyAudioConfigCleaner {
      */
     fun onAudioSuccess(configId: Long, source: PluginTtsSource?) {
         if (source == null) return
-        val pluginId = source.pluginId
-        val voice = source.voice
+        val snapshot = source.snapshot()
+        val pluginId = snapshot.pluginId
+        val voice = snapshot.voice
         if (pluginId.isBlank() || voice.isBlank()) return
         val now = SystemClock.elapsedRealtime()
         synchronized(lock) {
             lastGoodByPlugin[pluginId] = LastGood(voice, now)
             if (configId != 0L) {
-                val key = Key(configId, pluginId, voice)
+                val key = Key(configId, snapshot)
                 failStates.remove(key)
                 if (failStates.keys.none { it.configId == configId }) {
                     recentFailByConfig.remove(configId)
@@ -232,8 +285,11 @@ object EmptyAudioConfigCleaner {
         }
     }
 
-    private fun pruneRecent(now: Long) {
+    private fun prune(now: Long) {
         recentFailByConfig.entries.removeAll { now - it.value >= MULTI_CONFIG_WINDOW_MS }
+        // 失败计数有 TTL：数月前失败一次留下的 waves=1 不能与很久以后的一次失败拼成“两次”。
+        failStates.entries.removeAll { now - it.value.lastFailAt > FAIL_STATE_TTL_MS }
+        lastGoodByPlugin.entries.removeAll { now - it.value.at > WITNESS_WINDOW_MS }
     }
 
     /** 调用方已持有 [lock]。删前重新核对库里的配置项仍是同一插件同一音色。 */
@@ -247,11 +303,9 @@ object EmptyAudioConfigCleaner {
         }
         val dto = entry.config as? TtsConfigurationDTO
         val dbSource = dto?.source as? PluginTtsSource
-        if (dto == null || dbSource == null ||
-            dbSource.pluginId != key.pluginId || dbSource.voice != key.voice
-        ) {
+        if (dto == null || dbSource == null || dbSource.snapshot() != key.source) {
             logger.warn {
-                "空音频配置 ${key.configId} 删除前核对失败：库中插件/音色已变化，取消删除"
+                "空音频配置 ${key.configId} 删除前核对失败：库中插件/音色/变量等完整音源已变化，取消删除"
             }
             failStates.remove(key)
             return null
@@ -295,7 +349,7 @@ object EmptyAudioConfigCleaner {
         runCatching { SystemTtsService.notifyUpdateConfig() }
         logger.info {
             "已自动删除空音频配置项「${entry.displayName}」（id=${entry.id}, " +
-                "插件=${key.pluginId}, 音色=${key.voice}, 重分角色=$reassigned）"
+                "插件=${key.source.pluginId}, 音色=${key.source.voice}, 重分角色=$reassigned）"
         }
         return DeletedConfig(entry.displayName, reassigned)
     }

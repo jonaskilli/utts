@@ -5,6 +5,7 @@ import com.github.jing332.common.audio.AudioDecoder
 import com.github.jing332.common.audio.AudioPlayer
 import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
+import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
@@ -116,6 +117,7 @@ object TaggedTtsPreviewPlayer {
                 withActiveTimeoutOrNull(PREVIEW_JOIN_TIMEOUT_MS) {
                     previous?.join()
                 }
+                var previewSource: TextToSpeechSource? = null
                 try {
                     val resolved = resolveTtsPlayback(
                         entity,
@@ -125,6 +127,7 @@ object TaggedTtsPreviewPlayer {
                         toast(context, "试听失败：配置项解析失败")
                         return@launch
                     }
+                    previewSource = resolved.configuration.source
                     val provider = CachedEngineManager.getEngineForPreview(context.applicationContext, resolved.configuration.source)
                     if (provider == null) {
                         toast(context, "试听失败：目标插件未启用或不存在")
@@ -154,6 +157,10 @@ object TaggedTtsPreviewPlayer {
                     if (bytes.isEmpty()) {
                         toast(context, "试听失败：合成返回空音频")
                         return@launch
+                    }
+                    // 非空音频已经拿到：通知清理器该音源可用（清失败计数 + 作为同插件见证）。
+                    runCatching {
+                        PreviewAudioEvents.onSuccess?.invoke(entity, resolved.configuration.source)
                     }
 
                     val declaredPcm = bridgeFormat?.encoding?.startsWith("pcm", ignoreCase = true) == true
@@ -217,6 +224,15 @@ object TaggedTtsPreviewPlayer {
                     // 真实合成错误才不会被吞。
                     val stillCurrent = synchronized(lock) { focusSession == session }
                     if (stillCurrent) {
+                        // 只有当前会话的真实失败才上报；被新试听顶替的旧会话失败不计数。
+                        val source = previewSource
+                        if (source != null) {
+                            runCatching {
+                                PreviewAudioEvents.onFailure?.invoke(
+                                    entity, source, e, "preview-${entity.id}-$session"
+                                )
+                            }
+                        }
                         toast(context, "试听失败：${e.message ?: e.javaClass.simpleName}")
                     }
                 } finally {

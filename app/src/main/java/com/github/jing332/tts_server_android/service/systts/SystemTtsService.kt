@@ -1874,8 +1874,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     )
                 )
 
-            // 流式播放模式成功交付非空 PCM：只记录“插件可用音色”见证，不写日志行。
-            is NormalEvent.AudioDelivered -> notifyEmptyAudioSuccess(e.request)
+            // 流式播放模式成功交付非空 PCM：与 ReadAllFromStream 同样做成功收尾
+            //（标记已成功 + 清在途），再记录“插件可用音色”见证，不写日志行。
+            is NormalEvent.AudioDelivered -> {
+                markSucceeded(e.request.reqId)
+                notifyEmptyAudioSuccess(e.request)
+                untrackInflight(e.request.reqId)
+            }
 
             is NormalEvent.StandbyTts -> {
                 // ===== 12-10 夜（用户实报「兜底那行挂到了别人的卡上」）=====
@@ -2144,12 +2149,16 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         maybeAutoDeleteEmptyAudioConfig(e.request, processor.error)
                     }
 
-                    is StreamProcessorError.HandleError -> logE(
-                        getString(
-                            R.string.stream_handle_error,
-                            processor.error.toString() + "<br>" + e.request.text()
+                    is StreamProcessorError.HandleError -> {
+                        logE(
+                            getString(
+                                R.string.stream_handle_error,
+                                processor.error.toString() + "<br>" + e.request.text()
+                            )
                         )
-                    )
+                        // 插件在流处理阶段抛出的 Done 空音频也按同一严格判据尝试清理。
+                        maybeAutoDeleteEmptyAudioConfig(e.request, processor.error)
+                    }
 
                     // 12-21：尾音不合格本来由合成器就地打回重合成（NormalEvent.TailRetry /
                     // TailGiveUp），不会走到这里。留一条兜底：真漏到这里说明打回链没接上，

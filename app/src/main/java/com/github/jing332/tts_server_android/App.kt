@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Process 
 import com.github.jing332.compose.widgets.AsyncCircleImageSettings
 import com.github.jing332.database.entities.systts.SystemTtsV2
+import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts_server_android.conf.SystemTtsForwarderConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
@@ -15,8 +16,11 @@ import com.github.jing332.tts_server_android.model.hanlp.HanlpManager
 import com.github.jing332.tts_server_android.service.forwarder.ForwarderServiceManager.switchSysTtsForwarder
 import com.github.jing332.tts_server_android.service.forwarder.system.SysTtsForwarderService
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
+import com.github.jing332.tts.PreviewAudioEvents
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
+import com.github.jing332.tts_server_android.service.systts.help.EmptyAudioConfigCleaner
+import com.github.jing332.common.utils.toast
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.annotation.DelicateCoilApi
@@ -67,6 +71,28 @@ class App : Application() {
     @OptIn(DelicateCoroutinesApi::class, DelicateCoilApi::class)
     override fun onCreate() {
         super.onCreate()
+
+        // 试听（角色页 ▶、换声/日志/音频参数弹窗等走的 TaggedTtsPreviewPlayer）与朗读、弹窗试听
+        // 共用同一套空音频音色清理：成功清零并作见证，确定空音频失败按严格判据计数/删除。
+        PreviewAudioEvents.onSuccess = previewSuccess@{ entity, source ->
+            val pluginSource = source as? PluginTtsSource ?: return@previewSuccess
+            runCatching { EmptyAudioConfigCleaner.onAudioSuccess(entity.id, pluginSource) }
+        }
+        PreviewAudioEvents.onFailure = previewFailure@{ entity, source, cause, attemptId ->
+            val pluginSource = source as? PluginTtsSource ?: return@previewFailure
+            val deleted = runCatching {
+                EmptyAudioConfigCleaner.onFailure(entity.id, pluginSource, cause, attemptId)
+            }.getOrNull() ?: return@previewFailure
+            if (deleted.reassignedRoles > 0) {
+                applicationContext.toast(
+                    R.string.empty_audio_config_deleted_reassigned,
+                    deleted.displayName,
+                    deleted.reassignedRoles,
+                )
+            } else {
+                applicationContext.toast(R.string.empty_audio_config_deleted, deleted.displayName)
+            }
+        }
 
         // 11-11 用户令：日志目录换到 Download/chajian/log（11-23 搬去 chajian/uyue-utts/logs/utts），把旧私有目录里的日志复制过去
         // （目标已存在就跳过，不覆盖新日志；失败静默，迁移不该影响启动）
