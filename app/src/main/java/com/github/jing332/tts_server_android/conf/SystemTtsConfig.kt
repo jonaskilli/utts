@@ -217,14 +217,14 @@ object SystemTtsConfig {
     /**
      * 尾音检测总开关。
      *
-     * 默认 **关闭**：开启后每笔非流式合成要先把整段 PCM 缓冲下来再判尾音，
-     * 内存与首次出声都会多一点点开销；先让用户在「稳定性」页显式打开。
+     * 默认 **开启**（12-21 用户令）：开启后每笔非流式合成会把整段 PCM 缓冲下来再判尾音，
+     * 内存与首次出声都会多一点点开销，换的是「半截音频不落缓存」；用户仍可在「稳定性」页关掉。
      * 开启后对**流式播放模式**与**本地音效**自动跳过（见 DefaultResultProcessor.tailCheckConfigFor）。
      */
     val isTailCheckEnabled = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "isTailCheckEnabled",
-        initialValue = false
+        initialValue = true
     )
 
     /**

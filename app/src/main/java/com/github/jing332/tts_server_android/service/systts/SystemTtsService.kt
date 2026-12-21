@@ -322,7 +322,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
                         segmentPauseMs = { SysTtsConfig.segmentPauseMs },
                         prefetchConcurrency = { SysTtsConfig.prefetchConcurrency },
-                        // 12-21 尾音检测：默认关闭；默认值必须与 SystemTtsConfig 一致
+                        // 12-21 尾音检测：默认开启；默认值必须与 SystemTtsConfig 一致
                         tailCheckEnabled = { SysTtsConfig.isTailCheckEnabled },
                         tailCheckMaxRetry = { SysTtsConfig.tailCheckMaxRetry },
                         tailCheckAudibleDb = { SysTtsConfig.tailCheckAudibleDb },

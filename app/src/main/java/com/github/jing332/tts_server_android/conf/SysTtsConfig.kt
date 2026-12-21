@@ -154,7 +154,7 @@ object SysTtsConfig {
 
     // ========== 尾音检测（12-21 新增） ==========
 
-    /** 尾音检测总开关（默认关闭；开启后流式播放模式与本地音效自动跳过） */
+    /** 尾音检测总开关（默认开启；流式播放模式与本地音效自动跳过） */
     var isTailCheckEnabled: Boolean
         get() = SystemTtsConfig.isTailCheckEnabled.value
         set(value) {

@@ -44,8 +44,8 @@ data class SynthesizerConfig(
     // 这几个 provider 的默认值与 SystemTtsConfig 的默认值**必须一致**，
     // 否则会出现「设置页没动过、引擎却按另一套值跑」的错位（12-07 复核踩过同型问题）。
 
-    /** 尾音检测总开关。默认关闭：开启后每笔都要缓冲整段 PCM，先让用户显式打开。 */
-    var tailCheckEnabled: ValueProvider<Boolean> = { false },
+    /** 尾音检测总开关。默认开启（12-21 用户令）：开启后非流式合成会先缓冲整段 PCM 再判尾音。 */
+    var tailCheckEnabled: ValueProvider<Boolean> = { true },
 
     /** 打回重合成的最多次数（0 = 只检测记录、不打回）。 */
     var tailCheckMaxRetry: ValueProvider<Int> = { 2 },
