@@ -27,7 +27,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  *  3. 同一个配置项要**两次独立请求**都出现该错误、首尾相隔 1–10 分钟才删
  *     （同一笔请求内部的重试只算一次；只连续两秒失败不算“一直报错”；
  *     失败状态 30 分钟过期，跨度超 10 分钟重新起算），中途成功出过非空音频就整项清零；
- *  4. 还要有**同一插件的另一个音色在本配置开始失败之后、最近 3 分钟内成功出声**作见证；
+ *  4. 还要有**同一插件的另一个音色在本配置开始失败之后、最近 10 分钟内成功出声**作见证；
  *     同一插件的其他声音也报错/从未成功，则说明是插件或服务端整体问题，不删。
  * 另外，60 秒内如果有**别的配置项**也报同一错误，视为服务端/网络整体异常：清空全部失败计数
  * 并进入 2 分钟冷却期，冷却期内不计数、不删除。
@@ -45,7 +45,7 @@ object EmptyAudioConfigCleaner {
     private const val SAME_ATTEMPT_DEDUPE_MS = 2_000L
     private const val MULTI_CONFIG_WINDOW_MS = 60_000L
     private const val MULTI_CONFIG_COOLDOWN_MS = 2 * 60_000L
-    private const val WITNESS_WINDOW_MS = 3 * 60_000L
+    private const val WITNESS_WINDOW_MS = 10 * 60_000L
 
     /**
      * 插件正常结束但零音频的固定文案。
