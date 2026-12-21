@@ -303,10 +303,10 @@ object CharacterRecordsFile {
     // ==================== 同类别发音人再分配（10-04 新增，用户拍板）====================
     // 用途：①删除配置项后立即给受影响角色换一个同类别发音人（不再等朗读时规则自愈）；
     // ②角色列表行末 ⋮「再次分配」手动换一个。
-    // 选声语义**逐条照搬朗读规则 1003 的 assignVoice**：候选=池 ∩ 启用标签 ∩ 同类别前缀
-    //（女青年01→只挑女青年NN）；先挑零占用 → 均匀随机；全占用 → 最少占用档 → 档内均匀随机；
-    // 逐角色顺序分配、边分边记占用。有意不同：不做跨类别降级（类别不变是硬要求），
-    // 分配不到就保持原状、交给朗读时规则自己的降级链兜底。
+    // 选声语义**照搬朗读规则 assignVoice 的主路**：候选=池 ∩ 启用标签 ∩ 同类别前缀
+    //（女青年01→先挑女青年NN）；先挑零占用 → 均匀随机；全占用 → 最少占用档 → 档内均匀随机；
+    // 逐角色顺序分配、边分边记占用。同类别一个候选都没有时走兜底（年龄优先级依次换组 →
+    // 同性别全量 → 规则兜底标签 → 任意启用标签），避免失效标签永远停在 ⚠（用户 12-21 定）。
 
     /** 14 类发音人类别白名单（与换声面板 voiceCategories 同表）；剥尾部序号取类别名。
      *  不在表内（括号1-4/音效/duihua 等单例类别）返回 null → UI 隐藏「再次分配」。 */
@@ -315,12 +315,36 @@ object CharacterRecordsFile {
         "少女", "少年", "女童", "男童", "女主", "男主", "特殊女", "特殊男",
     )
 
+    /** 单例功能标签：没有「同类别序号」可替换，失效时只能跨类兜底（narration/括号1-4/对话兜底）。 */
+    private val SINGLETON_RULE_TAGS = setOf(
+        "narration", "duihua", "duihuaA", "duihuaB",
+        "括号1", "括号2", "括号3", "括号4",
+    )
+
     fun categoryBaseOf(tag: String): String? {
         val t = tag.trim()
         if (t.isEmpty()) return null
         val base = Regex("^(.*[\\u4e00-\\u9fa5])\\d{0,4}$").find(t)?.groupValues?.getOrNull(1) ?: return null
         return base.takeIf { it in VOICE_CATEGORIES }
     }
+
+    /** 朗读规则 assignVoice 的年龄降级顺序（男/女各一组，组内依次尝试）。 */
+    private val MALE_PRIORITY_CATEGORIES = listOf("男青年", "男中年", "少年", "男老年")
+    private val FEMALE_PRIORITY_CATEGORIES = listOf("女青年", "少女", "女中年", "女童")
+    /** 同性别全部分类（含年龄优先级之外的类别，特殊男/特殊女按标签名归到男/女）。 */
+    private val MALE_ALL_CATEGORIES = MALE_PRIORITY_CATEGORIES + listOf("男童", "男主", "特殊男")
+    private val FEMALE_ALL_CATEGORIES = FEMALE_PRIORITY_CATEGORIES + listOf("女老年", "女主", "特殊女")
+
+    /** 标签所属性别族（用于同类删空后的兜底，不做音色精确匹配）。 */
+    private fun genderOfVoiceCategory(base: String?): String? = when (base) {
+        in MALE_ALL_CATEGORIES -> "男"
+        in FEMALE_ALL_CATEGORIES -> "女"
+        else -> null
+    }
+
+    /** 规则自己定义的标签（14 类人群词或单例功能标签）；插件音色 id 不在此列。 */
+    private fun isKnownRuleVoiceTag(tag: String): Boolean =
+        categoryBaseOf(tag) != null || tag in SINGLETON_RULE_TAGS
 
     /**
      * 同类别选一个发音人（照 1003 assignVoice 口径）。[poolEnabled] 为已筛好的候选集合
@@ -354,8 +378,85 @@ object CharacterRecordsFile {
     }
 
     /**
+     * 同类候选全部删空时的兜底音色（用户 12-21：「失效的标签也不能一直失效」）。
+     *
+     * 顺序（与朗读规则 assignVoice 的退让顺序同源）：
+     *      ① 按年龄优先级依次换组：男→男青年/男中年/少年/男老年；
+     *         女→女青年/少女/女中年/女童；
+     *      ② 同性别全部分类（再补男童/男主/特殊男 或 女老年/女主/特殊女）；
+     *      ③ 规则兜底标签（男→duihuaA，女→duihuaB，其他→括号4）；
+     *      ④ 任意启用标签（兜底，避免标签永远失效）。
+     * 同一档内按占用次数最少优先，次数相同随机，与 [pickCategoryVoice] 同口径。
+     *
+     * 只在「同类已经没有任何候选」时调用；调用方只在旧标签失效时走这里，
+     * 插件音色 id（不在 [isKnownRuleVoiceTag] 内）不会被当成可替换标签。
+     */
+    private fun pickFallbackVoice(
+        oldTag: String,
+        records: List<RoleRecord>,
+        selfIndex: Int,
+        poolEnabled: Collection<String>,
+        rec: RoleRecord,
+    ): String? {
+        val pool = poolEnabled.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (pool.isEmpty()) return null
+        val base = categoryBaseOf(oldTag)
+        val gender = when {
+            base != null -> genderOfVoiceCategory(base)
+            oldTag == "duihuaA" -> "男"
+            oldTag == "duihuaB" -> "女"
+            else -> rec.gender.takeIf { it == "男" || it == "女" }
+        }
+        val ruleFallbackTag = when (gender) {
+            "男" -> "duihuaA"
+            "女" -> "duihuaB"
+            else -> "括号4"
+        }
+        val groups = ArrayList<List<String>>()
+        if (gender != null) {
+            val priority = if (gender == "男") MALE_PRIORITY_CATEGORIES else FEMALE_PRIORITY_CATEGORIES
+            val all = if (gender == "男") MALE_ALL_CATEGORIES else FEMALE_ALL_CATEGORIES
+            val ordered = (priority + all).distinct()
+            for (cat in ordered) {
+                groups.add(pool.filter { it != oldTag && categoryBaseOf(it) == cat })
+            }
+        }
+        if (ruleFallbackTag in pool) groups.add(listOf(ruleFallbackTag))
+        groups.add(pool)
+
+        val usage = HashMap<String, Int>()
+        records.forEachIndexed { i, r ->
+            if (i == selfIndex) return@forEachIndexed
+            val v = r.voice
+            if (v.isNotEmpty()) usage[v] = (usage[v] ?: 0) + 1
+        }
+        for (group in groups) {
+            val candidates = group.filter { it != oldTag }
+            if (candidates.isEmpty()) continue
+            val minUse = candidates.minOf { usage[it] ?: 0 }
+            val best = candidates.filter { (usage[it] ?: 0) == minUse }
+            return best.random()
+        }
+        return null
+    }
+
+    /** 先同类，后兜底；[allowFallback] 仅用于失效标签（正常标签的手动随机不跨类）。 */
+    private fun pickReplacementVoice(
+        oldTag: String,
+        records: List<RoleRecord>,
+        selfIndex: Int,
+        poolEnabled: Collection<String>,
+        rec: RoleRecord,
+        allowFallback: Boolean,
+    ): String? {
+        pickCategoryVoice(oldTag, records, selfIndex, poolEnabled)?.let { return it }
+        return if (allowFallback) pickFallbackVoice(oldTag, records, selfIndex, poolEnabled, rec) else null
+    }
+
+    /**
      * 删除配置项联动：把当前书所有绑定 [oldTag] 的角色逐个改绑同类别新发音人
-     *（同批边分边记、尽量不同声）。有改动才四写落盘。返回改动的记录数（0=未动，如整类删空）。
+     *（同批边分边记、尽量不同声）；同类别整类删空时走兜底音色（不把角色永远留在失效态）。
+     * 有改动才四写落盘。返回改动的记录数。
      */
     @Synchronized
     fun reassignVoicesForTag(tagRuleId: String, oldTag: String, enabledTags: Collection<String>): Int {
@@ -366,12 +467,14 @@ object CharacterRecordsFile {
         // 受「规则版本未同步 / saveVoicesToFile 关闭 / duihua 解析失败」影响，会漏掉
         // 已启用且实际可用的标签——取交集会让这些标签在改绑时被跳过。
         // 能建出启用配置即证明该发音人可用，故直接用启用标签全集。
-        val poolEnabled = enabledTags.toList()
+        val poolEnabled = enabledTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         var changed = 0
         for (i in records.indices) {
             val rec = records[i]
             if (rec.voice != oldTag) continue
-            val newVoice = pickCategoryVoice(oldTag, records, i, poolEnabled) ?: continue
+            // 删除配置项后的立即重分配：同类有候选先用同类；整类删空时走兜底，
+            // 不再把角色永远留在 ⚠ 状态（后续 InvalidVoiceReassigner 扫描也会兜住）。
+            val newVoice = pickReplacementVoice(oldTag, records, i, poolEnabled, rec, true) ?: continue
             rec.obj.put("voice", newVoice)
             changed++
         }
@@ -392,9 +495,10 @@ object CharacterRecordsFile {
      * 逐条口径：
      * - `voice` 为空 → 跳过（规则侧建卡/兜底分配本来就会处理，这里插手反而抢跑）；
      * - `voice` 仍在启用集 → 跳过（用户令：有这个标签就继续用）；
-     * - 类别认不出（`narration`/`duihuaA`/`括号1-4`/插件音色 id）→ 跳过，见 [categoryBaseOf]；
-     * - 同类一个候选都没有（整类删空）→ 保持原状、继续显示 ⚠，交给朗读时规则降级链兜底
-     *  （不做跨类别降级：类别不变是硬要求）。
+     * - 插件音色 id 等非规则标签 → 跳过（见 [isKnownRuleVoiceTag]）；
+     * - 14 类人群词/单例功能标签失效 → 先同类别候选；同类删空则按「年龄优先级依次换组 →
+     *   同性别全量 → 规则兜底标签（duihuaA/B、括号4）→ 任意启用标签」兜底
+     *   （用户 12-21：失效标签不能一直失效）。
      *
      * 落盘只走一次 [saveRecords]（与 [reassignVoicesForTag] 同口径）。规则的整表回写竞态
      * 由 gengxin 邮筒信封化 + 下次开口时的规则自愈覆盖，这里不逐条做 [verifyVoiceWritten]。
@@ -416,29 +520,34 @@ object CharacterRecordsFile {
         var invalidSeen = 0
         var noCategory = 0
         var noCandidate = 0
+        var fallback = 0
         for (i in records.indices) {
             val rec = records[i]
             val current = rec.voice
             if (current.isEmpty()) continue
             if (current in valid) continue
             invalidSeen++
-            if (categoryBaseOf(current) == null) {
+            // 插件音色 id 等非规则标签不归这里处理（它们本来就不在启用标签集里）；
+            // 14 类人群词和单例功能标签失效则走「同类 → 性别兜底 → 任意启用」。
+            if (!isKnownRuleVoiceTag(current)) {
                 noCategory++
                 continue
             }
-            // 整类删空 / 同类只剩自己：pickCategoryVoice 返回 null，
-            // 不跨类别降级，保持原样继续 ⚠（只计数，不落盘）
-            val newVoice = pickCategoryVoice(current, records, i, pool)
+            // 整类删空 / 同类只剩自己：不能再保持 ⚠ 永远失效（用户 12-21）。
+            // 先保持原分类；无同类候选时按朗读规则降组顺序（年龄优先级→同性别全量→兜底标签）兜底。
+            val sameCategory = pickCategoryVoice(current, records, i, pool)
+            val newVoice = sameCategory ?: pickFallbackVoice(current, records, i, pool, rec)
             if (newVoice == null) {
                 noCandidate++
                 continue
             }
+            if (sameCategory == null) fallback++
             rec.obj.put("voice", newVoice)
             changed++
         }
         fileLogger.debug {
             "失效标签扫描: 角色 ${records.size} 条，失效 $invalidSeen 条，重分 $changed 条，" +
-                "类别认不出 $noCategory 条，同类无候选 $noCandidate 条（启用标签 ${valid.size} 个）"
+                "其中跨类兜底 $fallback 条，类别认不出 $noCategory 条，无候选 $noCandidate 条（启用标签 ${valid.size} 个）"
         }
         if (changed > 0) {
             val ok = saveRecords(tagRuleId, records)
@@ -450,7 +559,8 @@ object CharacterRecordsFile {
         return changed
     }
 
-    /** 「再次分配」：给单条记录换一个同类别发音人（≠当前）。成功四写落盘并返回新 tag；无候选 null。
+    /** 「再次分配」：给单条记录换一个同类别发音人（≠当前）；失效标签同类删空时按朗读规则
+     *  的降组顺序兜底。成功四写落盘并返回新 tag；无候选 null。
      *
      * ⚠️ 11-19 用户实报「长按标签换声换错了人」后改按**角色名**定位，不再按下标：
      * 角色列表 11-19 加了「冻结显示顺序」（frozenOrder，治朗读时 moveRecordToTop 致行序跳变），
@@ -475,9 +585,10 @@ object CharacterRecordsFile {
         // 受「规则版本未同步 / saveVoicesToFile 关闭 / duihua 解析失败」影响，会漏掉
         // 已启用且实际可用的标签——取交集会让这些标签在改绑时被跳过。
         // 能建出启用配置即证明该发音人可用，故直接用启用标签全集。
-        val poolEnabled = enabledTags.toList()
-        val newVoice = pickCategoryVoice(rec.voice, records, idx, poolEnabled) ?: run {
-            Log.i(TAG, "rerollVoice: 「$name」(voice=$currentVoice) 无同类别候选，未改动")
+        val poolEnabled = enabledTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val allowFallback = rec.voice !in poolEnabled
+        val newVoice = pickReplacementVoice(rec.voice, records, idx, poolEnabled, rec, allowFallback) ?: run {
+            Log.i(TAG, "rerollVoice: 「$name」(voice=$currentVoice) 无可用候选，未改动")
             return null
         }
         // 11-19：落盘前把「改的是谁」打进日志。
