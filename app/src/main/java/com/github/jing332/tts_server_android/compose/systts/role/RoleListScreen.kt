@@ -379,16 +379,23 @@ fun RoleListScreen(
             }
             // 12-21：锚点表（标签 → 启用配置项）＝ ▶ 试听 / ⋮ 删除配置项落到的实体。
             //
-            // ⚠️ 口径必须等价于旧行内那句 `allEnabled.firstOrNull { tag == rec.voice }`：
+            // ⚠️ 口径要对齐旧行内那句 `allEnabled.firstOrNull { tag == rec.voice }`：
             // `allEnabled` 是 `SELECT * FROM system_tts_v2 WHERE isEnabled = 1`，**不带 ORDER BY**，
-            // 走的是全表扫描、返回 rowid 升序。而 `id` 是 `@PrimaryKey(autoGenerate = false)` 的
-            // Long ⇒ 它就是 INTEGER PRIMARY KEY、即 rowid 别名，所以「rowid 升序」= **id 升序**。
-            // 于是「全表扫一遍按 id 升序取每个 tag 的第一条」与 allEnabled.firstOrNull 完全等价。
+            // 走全表扫描、返回 rowid 升序。而 `id` 是 `@PrimaryKey(autoGenerate = false)` 的
+            // Long ⇒ 它是 INTEGER PRIMARY KEY、即 rowid 别名，所以「rowid 升序」= **id 升序**。
+            // 于是「同一批行里按 id 升序取每个 tag 的第一条」与 allEnabled.firstOrNull 选的是同一条。
             //
             // 为什么不在上面 groups 遍历里顺手建：那拿到的是**分组 order → 组内 order** 顺序的第一条，
             // 同一标签并存多条启用配置时会锚到另一个配置项（▶ 试听出声对象、⋮ 删除对象都跟着变）。
             // 为什么不再单发一次 allEnabled：本机 1800+ 条配置，每行 config 都要反序列化一次，
-            // 那是纯重复的全表开销——上面 groupsPre 已经拿到同一批对象，直接复用实例。
+            // 那是纯重复的全表开销——groupsPre 已经是同一批对象，直接复用实例。
+            //
+            // 已知且有意接受的差异（12-21 复核提出，已核实）：allEnabled 全表扫会包含
+            // 「groupId 指向已删分组的孤儿配置」，而 groupsPre 是按分组关联来的、不含孤儿。
+            // 但删分的 6 条界面路径（ListManagerScreen 1226/1370/1543/2504/3438、
+            // ListManagerViewModel 350）都是先删/搬空子项再删组，正常使用产不出孤儿；
+            // 且孤儿项连朗读链（TtsRepository.getAllTts 同样走分组）都用不到，
+            // 锚到它反而更错。故这里按「不含孤儿」处理，不为此多发一次全表查询。
             groupsPre.flatMap { it.list }
                 .filter { it.isEnabled }
                 .sortedBy { it.id }

@@ -91,9 +91,28 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
     val groupsOrNull by nullableFlow.collectAsStateWithLifecycle(
         initialValue = SystemTtsGroupsCache.groups
     )
-    val groupsLoaded = groupsOrNull != null
+    // 兜底（12-21 复核提出，已确认）：原先的解遮罩唯一靠 Flow 第一次发射，
+    // 一旦 Flow 因为任何原因不发射（数据库被占用、表异常、后台恢复导入），页面就永远转圈，
+    // 而且 remember 状态不会自愈，只能杀进程。这里给一个超时兜底：迟迟没有数据就直接
+    // 在 IO 线程查一次。
+    //
+    // ⚠️ 查不到数据时**绝不**伪造一份空表往下走：空表会让「启用签名」与 lastSig 不等，
+    // 进而把空规则集喂给 handleText 重生成角色文件——那正是 12-13 查过的
+    //「角色表清空 ⇒ 音色全重分」事故。走 groupsLoadFailed：只放行列表（列表自己的
+    // 加载链对空标签集有闸，reassignNow 在 tags 为空时直接返回 0），不跑规则重生成。
+    var groupsFallback by remember { mutableStateOf<List<GroupWithSystemTts>?>(null) }
+    var groupsLoadFailed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (groupsOrNull != null) return@LaunchedEffect
+        kotlinx.coroutines.delay(2500)
+        if (groupsOrNull != null || groupsFallback != null) return@LaunchedEffect
+        val direct = withIO { runCatching { dbm.systemTtsV2.getAllGroupWithTts() }.getOrNull() }
+        if (direct.isNullOrEmpty()) groupsLoadFailed = true else groupsFallback = direct
+    }
+    val resolvedGroups = groupsOrNull ?: groupsFallback
+    val groupsLoaded = resolvedGroups != null
     var cachedGroups by remember { mutableStateOf(groupsOrNull.orEmpty()) }
-    val groups = groupsOrNull ?: cachedGroups
+    val groups = resolvedGroups ?: cachedGroups
     // 每次 Flow 发射（含首帧）都刷新进程内快照：下一次进本页 / 下一次规则重生成可直接用，
     // 不必再等一次异步全表查询，更不必在主线程同步查。
     LaunchedEffect(groups) { if (groups.isNotEmpty()) SystemTtsGroupsCache.put(groups) }
@@ -142,7 +161,11 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
     LaunchedEffect(enabledSig, groupsLoaded) {
         // 数据没到位（Flow 还没首次发射）时什么都不做：
         // 此时的 enabledSig 是空表签名，拿它比对只会白跑一轮重生成。
-        if (!groupsLoaded) return@LaunchedEffect
+        // 兜底也失败时：只放行列表，绝不用空表去跑规则（见 groupsLoadFailed 处注）。
+        if (!groupsLoaded) {
+            if (groupsLoadFailed) roleFilesReady = true
+            return@LaunchedEffect
+        }
         if (lastSig != enabledSig) {
             lastSig = enabledSig
             SpeechRuleConfig.lastRoleSig.value = enabledSig
