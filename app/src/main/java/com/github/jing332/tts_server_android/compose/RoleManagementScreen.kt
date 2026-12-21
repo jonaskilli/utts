@@ -158,7 +158,10 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
     var roleFilesReady by remember { mutableStateOf(groupsLoaded && lastSig == enabledSig) }
     // 列表重读钥匙：ON_RESUME / 后台重生成完成后自增，通知 RoleListScreen 重读文件（不卸载重建）
     var reloadKey by remember { mutableIntStateOf(0) }
-    LaunchedEffect(enabledSig, groupsLoaded) {
+    // groupsLoadFailed 也必须在 key 里：它是兜底查库失败后异步置真的，
+    // 不参与 key 时这个 effect 不会重跑，下面「失败就放行列表」的分支就是死代码，
+    // 页面照样无限转圈（12-21 复核指出，已确认）。
+    LaunchedEffect(enabledSig, groupsLoaded, groupsLoadFailed) {
         // 数据没到位（Flow 还没首次发射）时什么都不做：
         // 此时的 enabledSig 是空表签名，拿它比对只会白跑一轮重生成。
         // 兜底也失败时：只放行列表，绝不用空表去跑规则（见 groupsLoadFailed 处注）。
