@@ -320,6 +320,8 @@ object CharacterRecordsFile {
         "narration", "duihua", "duihuaA", "duihuaB",
         "括号1", "括号2", "括号3", "括号4",
     )
+    /** 本地音效槽位标签：同族 localSoundN 可以互相补位（与朗读规则 detectAvailableVoices 同口径）。 */
+    private val LOCAL_SOUND_TAG = Regex("^localSound\\d+$")
 
     fun categoryBaseOf(tag: String): String? {
         val t = tag.trim()
@@ -342,9 +344,10 @@ object CharacterRecordsFile {
         else -> null
     }
 
-    /** 规则自己定义的标签（14 类人群词或单例功能标签）；插件音色 id 不在此列。 */
+    /** 规则自己定义的标签（14 类人群词/男主女主/特殊男/女、单例功能标签、localSoundN）；
+     *  插件音色 id 与 duihua 动态自定义值不在此列，遇到时跳过、不猜。 */
     private fun isKnownRuleVoiceTag(tag: String): Boolean =
-        categoryBaseOf(tag) != null || tag in SINGLETON_RULE_TAGS
+        categoryBaseOf(tag) != null || tag in SINGLETON_RULE_TAGS || LOCAL_SOUND_TAG.matches(tag)
 
     /**
      * 同类别选一个发音人（照 1003 assignVoice 口径）。[poolEnabled] 为已筛好的候选集合
@@ -381,11 +384,13 @@ object CharacterRecordsFile {
      * 同类候选全部删空时的兜底音色（用户 12-21：「失效的标签也不能一直失效」）。
      *
      * 顺序（与朗读规则 assignVoice 的退让顺序同源）：
+     *      ⓪ 本地音效标签 localSoundN 先找同族其它 localSoundN；
      *      ① 按年龄优先级依次换组：男→男青年/男中年/少年/男老年；
      *         女→女青年/少女/女中年/女童；
      *      ② 同性别全部分类（再补男童/男主/特殊男 或 女老年/女主/特殊女）；
      *      ③ 规则兜底标签（男→duihuaA，女→duihuaB，其他→括号4）；
-     *      ④ 任意启用标签（兜底，避免标签永远失效）。
+     *      ④ 单例功能标签：narration/括号1-3 优先括号4，括号4 优先 narration；
+     *         再任意启用标签（避开本地音效槽后全量），避免标签永远失效。
      * 同一档内按占用次数最少优先，次数相同随机，与 [pickCategoryVoice] 同口径。
      *
      * 只在「同类已经没有任何候选」时调用；调用方只在旧标签失效时走这里，
@@ -401,10 +406,14 @@ object CharacterRecordsFile {
         val pool = poolEnabled.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (pool.isEmpty()) return null
         val base = categoryBaseOf(oldTag)
+        val isLocalSound = LOCAL_SOUND_TAG.matches(oldTag)
         val gender = when {
+            isLocalSound -> null
             base != null -> genderOfVoiceCategory(base)
             oldTag == "duihuaA" -> "男"
             oldTag == "duihuaB" -> "女"
+            oldTag == "duihua" -> rec.gender.takeIf { it == "男" || it == "女" }
+            oldTag in SINGLETON_RULE_TAGS -> null
             else -> rec.gender.takeIf { it == "男" || it == "女" }
         }
         val ruleFallbackTag = when (gender) {
@@ -413,6 +422,10 @@ object CharacterRecordsFile {
             else -> "括号4"
         }
         val groups = ArrayList<List<String>>()
+        if (isLocalSound) {
+            // 本地音效失效先找同族其它槽位（localSound2/3…），避免把音效角色塞成普通说话人。
+            groups.add(pool.filter { it != oldTag && LOCAL_SOUND_TAG.matches(it) })
+        }
         if (gender != null) {
             val priority = if (gender == "男") MALE_PRIORITY_CATEGORIES else FEMALE_PRIORITY_CATEGORIES
             val all = if (gender == "男") MALE_ALL_CATEGORIES else FEMALE_ALL_CATEGORIES
@@ -420,8 +433,19 @@ object CharacterRecordsFile {
             for (cat in ordered) {
                 groups.add(pool.filter { it != oldTag && categoryBaseOf(it) == cat })
             }
+            if (ruleFallbackTag in pool) groups.add(listOf(ruleFallbackTag))
         }
-        if (ruleFallbackTag in pool) groups.add(listOf(ruleFallbackTag))
+        // 单例功能标签（旁白/括号/流式音效）：优先找中性旁白类，再找其它单例功能标签。
+        val specialFallbackOrder = when (oldTag) {
+            "括号4" -> listOf("narration", "括号1", "括号3", "括号2")
+            "narration", "括号1", "括号2", "括号3" -> listOf("括号4", "narration", "括号1", "括号3", "括号2")
+            else -> listOf("括号4")
+        }
+        for (tag in specialFallbackOrder) {
+            if (tag != oldTag && tag in pool) groups.add(listOf(tag))
+        }
+        // 任意启用标签兜底时，先避开本地音效槽（能出声的普通发音人更合适），最后才全量。
+        groups.add(pool.filter { !LOCAL_SOUND_TAG.matches(it) })
         groups.add(pool)
 
         val usage = HashMap<String, Int>()
@@ -528,7 +552,7 @@ object CharacterRecordsFile {
             if (current in valid) continue
             invalidSeen++
             // 插件音色 id 等非规则标签不归这里处理（它们本来就不在启用标签集里）；
-            // 14 类人群词和单例功能标签失效则走「同类 → 性别兜底 → 任意启用」。
+            // 14 类人群词、单例功能标签、本地音效标签失效都走「同类 → 性别/同族兜底 → 任意启用」。
             if (!isKnownRuleVoiceTag(current)) {
                 noCategory++
                 continue
