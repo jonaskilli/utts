@@ -150,9 +150,9 @@ object ConfigListDerivedDisk {
                     entries.forEach { entry ->
                         if (entry is Triple<*, *, *>) {
                             @Suppress("UNCHECKED_CAST")
-                            val (item, _, path) = entry as Triple<SystemTtsV2, Int, String>
-                            val owner = if (path.isBlank()) root else nodes[path] ?: root
-                            owner.items.add(item)
+                            val typed = entry as Triple<SystemTtsV2, Int, String>
+                            val owner = if (typed.third.isBlank()) root else nodes[typed.third] ?: root
+                            owner.items.add(typed.first)
                         }
                     }
                     val memo = HashMap<String, SubCategoryNode>()
@@ -164,8 +164,10 @@ object ConfigListDerivedDisk {
                             )
                             is Triple<*, *, *> -> {
                                 @Suppress("UNCHECKED_CAST")
-                                val (item, level, path) = entry as Triple<SystemTtsV2, Int, String>
-                                flattened.add(FlattenedCategoryItem.TtsItem(item, level, path))
+                                val typed = entry as Triple<SystemTtsV2, Int, String>
+                                flattened.add(
+                                    FlattenedCategoryItem.TtsItem(typed.first, typed.second, typed.third)
+                                )
                             }
                         }
                     }
