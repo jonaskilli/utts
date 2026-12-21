@@ -287,9 +287,25 @@ class TtsLogViewModel : ViewModel() {
         scopeChapter.value = null
     }
 
-    // DEBUG(D) 级开关（用户 09-10 定稿）：**默认开启**——插件开发靠 console.debug 调试；
-    // 嫌吵的用户在筛选里关掉后 D 级完全不进列表。持久化到配置，避免每次启动重关。
+    // DEBUG(D) 级开关（default = false，见 SystemTtsConfig.isDebugLogEnabled 的 initialValue）。
+    // 12-21 用户口径：「debug 日志我本来就不看，都是 AI 分析才用到」——分析读的是磁盘文件
+    //（system_tts.log / debug.log），与页面无关。所以关闭时 D 级行**在装载阶段就不进内存**，
+    // 不再"先塞进列表再在显示层滤掉"（真机主日志 1.17 万行里 6373 行是 D 级，占 54%）。
+    // 打开（目前 UI 无入口，仅配置项）时照常全量装载。
+    // ⚠️ 若将来把开关加回界面：打开后必须**重读磁盘**（历史 D 级行在装载期已丢弃），
+    // 现成做法是清空 logs 后再次 pull()。
     val showDebugLogs = com.github.jing332.tts_server_android.conf.SystemTtsConfig.isDebugLogEnabled
+
+    /**
+     * 主列表的装载闸（12-21）：DEBUG 关闭时 D 级行一律不进 `logs`。
+     *
+     * 这不是显示层过滤，而是**入列前**就拒收——`computeFilteredLogs` 的
+     * 「空级别选择 = keep 恒真」快路径正依赖这条不变量（省掉一次上万条复制）。
+     * 所有向主列表塞行的入口都必须过这道闸：pullInner 装载、routeEntry 实时流、
+     * add(line)、旧子行文件一次性迁移。
+     */
+    private fun acceptsMainList(e: LogEntry): Boolean =
+        showDebugLogs.value || e.level != LogLevel.DEBUG
 
     // 与系统日志同款时间戳格式：合并排序按字符串比较即可保持时序（等宽、字典序=时间序）
     private val auxTimeFormatter =
@@ -353,7 +369,9 @@ class TtsLogViewModel : ViewModel() {
                 // 上万条引用上（真机主日志 1.17 万行 / 6300 条空书章行，走这里的频率极高：
                 // 每次进日志页、每次新日志到达的合并）。条件都放行时它就是恒真过滤，
                 // 直接跳到补书章这一步（其内部全有书章时也会原样返回）。
-                if (levels.isEmpty() && showDebug) return inheritMissingBookChapter(logs)
+                // 12-21 二改：DEBUG 关闭时 D 级行压根不在列表里（见 routeEntry / pullInner
+                // 的装载期闸），所以空级别选择时 keep 必然恒真，不必再判 showDebug。
+                if (levels.isEmpty()) return inheritMissingBookChapter(logs)
                 return inheritMissingBookChapter(logs.filter { keep(it) })
             }
 
@@ -638,6 +656,9 @@ class TtsLogViewModel : ViewModel() {
                 // 主流程日志同样折叠（10-11 用户令「不管是插件还是朗读规则还是正常的日志」）：
                 // 应用层失败链重试风暴同因刷屏也收成一条 ×N。
                 // 主流程沿用「重试行不打断相邻」的老口径（同一次请求内的重试链要折出 ×2）
+                // 12-21：DEBUG 关闭时 D 级行根本不进主列表（历史行在 pullInner 装载期已滤掉，
+                // 这里挡住实时流入的 console.debug）。分析用的磁盘文件不受影响。
+                if (!acceptsMainList(entry)) return
                 val merged = mergeInto(logs, entry)
                 if (merged == null) {
                     logs.add(entry)
@@ -1324,6 +1345,7 @@ class TtsLogViewModel : ViewModel() {
     fun add(line: String) {
         try {
             val logEntry = toLogEntry(line)
+            if (!acceptsMainList(logEntry)) return
             logs.add(logEntry)
         } catch (e: Exception) {
             Log.e(TAG, "add: ", e)
@@ -1437,6 +1459,11 @@ class TtsLogViewModel : ViewModel() {
                 } else {
                     entries
                 }
+                // 12-21：DEBUG 关闭（默认）时 D 级行**不进内存**。真机 1.17 万行里 6373 行
+                // 是插件 console.debug（getAudio 请求 / segmap 写入 / close），用户不看、
+                // 也不该占列表与归组的开销；分析读磁盘文件，不受影响。
+                val wantDebug = showDebugLogs.value
+                val picked = if (wantDebug) toAdd else toAdd.filter { acceptsMainList(it) }
                 // 12-21：上万条主日志先在本协程（IO 线程）完成「相邻同因折叠」，
                 // 再在主线程一次性 `addAll` 入列。
                 //
@@ -1447,8 +1474,8 @@ class TtsLogViewModel : ViewModel() {
                 // 只是落进普通 ArrayList；`logs` 为空（首次进页 / 清空后重读）时语义
                 // 与逐条完全等价（toAdd 已 ≤ MAX_LOGS，旧循环也不会触发批量裁剪）。
                 // 非空时（页面存活期间点清空重读等）仍走旧路径，保持与现有相邻折叠一致。
-                val folded = ArrayList<LogEntry>(toAdd.size)
-                for (e in toAdd) {
+                val folded = ArrayList<LogEntry>(picked.size)
+                for (e in picked) {
                     if (mergeInto(folded, e) == null) folded.add(e)
                 }
                 withMain {
@@ -1457,7 +1484,7 @@ class TtsLogViewModel : ViewModel() {
                         lastArrival = logs.lastOrNull()
                         lastArrivalKind = 0
                     } else {
-                        toAdd.forEach { routeEntry(it) }
+                        picked.forEach { routeEntry(it) }
                     }
                 }
             }
@@ -1533,7 +1560,9 @@ class TtsLogViewModel : ViewModel() {
                 // ⚠️ logs 是 SnapshotStateList，直接 clear()+addAll() 会触发两次重组、
                 // 列表闪一下。这里**原地补位**：按合并后的顺序逐个比对，
                 // 已有元素就地覆盖（不触发变更通知）、缺的位置再插入。
-                val merged = (logs.toList() + childEntries).sortedBy { it.time }
+                // 12-21：同样过 DEBUG 闸（旧子行文件里也可能带 D 级行）
+                val merged = (logs.toList() + childEntries.filter { acceptsMainList(it) })
+                    .sortedBy { it.time }
                 merged.forEachIndexed { i, entry ->
                     if (i < logs.size) {
                         if (logs[i] != entry) logs[i] = entry
