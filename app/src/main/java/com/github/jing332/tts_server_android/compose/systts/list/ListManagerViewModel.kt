@@ -2,9 +2,11 @@ package com.github.jing332.tts_server_android.compose.systts.list
 
 import android.content.Context
 import android.util.Log
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.github.jing332.database.dbm
+import com.github.jing332.tts_server_android.App
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.database.entities.AbstractListGroup.Companion.DEFAULT_GROUP_ID
 import com.github.jing332.database.entities.systts.AudioParams
@@ -19,6 +21,7 @@ import com.github.jing332.tts_server_android.compose.systts.list.ui.PluginDescri
 import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,10 +33,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.burnoutcrew.reorderable.ItemPosition
 import java.util.Collections
+import java.io.File
 
 class ListManagerViewModel : ViewModel() {
     companion object {
         const val TAG = "ListManagerViewModel"
+
+        // 分段埋点：与日志页同一 tag，装一版就能同时量两页
+        const val PERF_TAG = "PerfLog"
 
         // 刷新链诊断:logger 名须加入 SysttsFilter 的 SYSTTS_INTERNAL_LOGGER_NAMES 白名单才会进日志页
         private val listTraceLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger(TAG)
@@ -42,6 +49,49 @@ class ListManagerViewModel : ViewModel() {
         // 但每次进页都要等「打开库→整表查询→JSON 反序列化上千条」后才首次出列表，
         // 缓存让同一进程内再次进页/重建 Activity 时立即显示，数据库查完无缝替换
         private var cachedFullList: List<GroupWithSystemTts>? = null
+
+        /**
+         * 冷启动首屏快照（12-21 二轮）。
+         *
+         * 进程内缓存只能救「再次进页」，救不了冷启动：App 重启后第一次打开配置列表，
+         * 仍要等「打开库→整表查询→上千条 config JSON 反序列化」才有第一帧，用户看到
+         * 的就是转圈几秒。这里把上一轮渲染用的全量列表整份写进 cacheDir，冷启动时
+         * 先读快照上屏（几十~几百毫秒），数据库查完再无缝替换。快照只用于首帧显示，
+         * 不参与任何写库判据；读失败/格式变更一律静默丢弃。
+         */
+        private const val SNAPSHOT_FILE = "list_manager_first_paint.json"
+        private const val SNAPSHOT_MAX_BYTES = 12L * 1024 * 1024
+        private const val SNAPSHOT_MIN_INTERVAL_MS = 3000L
+        private var lastSnapshotAtMs = 0L
+
+        /** 页面打开时刻（elapsedRealtime），供 Screen 侧打首帧耗时 */
+        @Volatile
+        var pageOpenedAtMs = 0L
+
+        private fun snapshotFile(): File? = runCatching {
+            File(App.context.cacheDir, SNAPSHOT_FILE)
+        }.getOrNull()
+
+        private fun writeSnapshot(list: List<GroupWithSystemTts>) {
+            val file = snapshotFile() ?: return
+            runCatching {
+                val text = SystemTtsV2.Converters.json.encodeToString(list)
+                if (text.length > SNAPSHOT_MAX_BYTES) return@runCatching
+                val tmp = File(file.parentFile, "$SNAPSHOT_FILE.tmp")
+                tmp.writeText(text)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(text)
+                    tmp.delete()
+                }
+            }.onFailure { Log.w(PERF_TAG, "list snapshot save failed: ${it.message}") }
+        }
+
+        private fun readSnapshot(): List<GroupWithSystemTts>? = runCatching {
+            val file = snapshotFile() ?: return@runCatching null
+            if (!file.exists() || file.length() <= 0 || file.length() > SNAPSHOT_MAX_BYTES) return@runCatching null
+            SystemTtsV2.Converters.json.decodeFromString<List<GroupWithSystemTts>>(file.readText())
+                .takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     private val _keyword = MutableStateFlow("")
@@ -80,11 +130,30 @@ class ListManagerViewModel : ViewModel() {
     private val _invalidItems = MutableStateFlow<List<SystemTtsV2>>(emptyList())
     val invalidItems: StateFlow<List<SystemTtsV2>> get() = _invalidItems
 
+    // 首屏数据日志是否已打过（PerfLog 只关心本次进页的第一条）
+    private var firstDataLogged = false
+
     init {
         migrateExpandedGroupIds()
-        // 有缓存先立即显示，不等数据库冷启动
-        cachedFullList?.let { _list.value = it }
+        val openAt = SystemClock.elapsedRealtime()
+        pageOpenedAtMs = openAt
+        // 有进程内缓存就当场出列表，连转圈都不该有：_isInitialized 必须一起置位，
+        // 否则 Screen 明明拿到了数据仍按「未初始化」画加载圈（二轮修正）
+        cachedFullList?.let {
+            _list.value = it
+            _isInitialized.value = true
+            Log.i(PERF_TAG, "config list: process cache hit, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${it.size} items=${it.sumOf { g -> g.list.size }}")
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            // 冷启动：先读落盘快照上屏，再走数据库链路
+            if (cachedFullList == null) {
+                readSnapshot()?.let { snap ->
+                    cachedFullList = snap
+                    _list.value = snap
+                    _isInitialized.value = true
+                    Log.i(PERF_TAG, "config list: snapshot first paint, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${snap.size} items=${snap.sumOf { g -> g.list.size }}")
+                }
+            }
             // 顺序整理挪到独立协程：它要整表读一遍并可能逐行写，此前串在列表链路前面，
             // 首次显示必须等它跑完，是开页白屏几秒的主因之一。
             // 包一层事务：原实现逐行 update 各自开事务，大库时数千次写入=
@@ -111,6 +180,7 @@ class ListManagerViewModel : ViewModel() {
                     Quad(triple.first, triple.second, triple.third, nameMap, enabledIds)
                 }
                 .collect { (list, key, searchType, nameMap, enabledIds) ->
+                    val queryDoneAt = SystemClock.elapsedRealtime()
                     // 容错:collect 内任何一条脏数据抛异常都会杀死整个收集协程,
                     // 此后所有保存的列表刷新全部静默失效(表现为「改了参数要重启才生效」),
                     // 必须捕获保证协程存活,等待下一次 Flow 重发
@@ -154,7 +224,24 @@ class ListManagerViewModel : ViewModel() {
                         }
                         _list.value = result
                         _isInitialized.value = true
-                        if (key.isBlank()) cachedFullList = result
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (key.isBlank()) {
+                            cachedFullList = result
+                            // 落盘快照给下次冷启动用：节流 3s，且只在 IO 线程写
+                            if (nowMs - lastSnapshotAtMs >= SNAPSHOT_MIN_INTERVAL_MS) {
+                                lastSnapshotAtMs = nowMs
+                                launch(Dispatchers.IO) { writeSnapshot(result) }
+                            }
+                        }
+                        // 首次必打（写日志结论只看这条）；之后只打慢的重算，避免搜索输入逐键刷屏
+                        val computeMs = nowMs - queryDoneAt
+                        if (!firstDataLogged || computeMs >= 80) {
+                            firstDataLogged = true
+                            Log.i(
+                                PERF_TAG,
+                                "config list data: ${queryDoneAt - openAt}ms afterOpen(query+decode), compute=${computeMs}ms, groups=${result.size} items=${result.sumOf { g -> g.list.size }}, key='$key'"
+                            )
+                        }
                     }.onFailure { e ->
                         listTraceLogger.error(e) { "列表重算失败(跳过本次,等待下次数据重发): ${e.message}" }
                     }

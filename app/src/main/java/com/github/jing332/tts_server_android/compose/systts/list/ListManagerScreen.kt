@@ -280,6 +280,27 @@ internal fun ListManagerScreen(
     val pluginNameCache by vm.pluginNameCache.collectAsStateWithLifecycle()
     val isInitialized by vm.isInitialized.collectAsStateWithLifecycle()
 
+    // 分段埋点（PerfLog，二轮）：首帧合成与「首次带数据的首帧」各打一条，
+    // 装一版就能区分「等数据」还是「合成/布局慢」
+    LaunchedEffect(Unit) {
+        val openAt = ListManagerViewModel.pageOpenedAtMs
+        if (openAt > 0) android.util.Log.i(
+            ListManagerViewModel.PERF_TAG,
+            "config page first composition: ${android.os.SystemClock.elapsedRealtime() - openAt}ms afterOpen"
+        )
+    }
+    var loggedFirstDataFrame by remember { mutableStateOf(false) }
+    LaunchedEffect(isInitialized, models) {
+        if (isInitialized && !loggedFirstDataFrame) {
+            loggedFirstDataFrame = true
+            val openAt = ListManagerViewModel.pageOpenedAtMs
+            if (openAt > 0) android.util.Log.i(
+                ListManagerViewModel.PERF_TAG,
+                "config page first data frame: ${android.os.SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${models.size} items=${models.sumOf { g -> g.list.size }}"
+            )
+        }
+    }
+
     // 发音人标记（voice_marks.json，用户 09-12 晚）：卡片名字后显示点亮的 ❤️🚶😈。
     // 文件通道无观察者，靠日志面板 toggle 后自增的版本号驱动重组；查找键=voice 优先、tag 兜底
     val voiceMarksVersion by sharedVM.voiceMarksVersion.collectAsStateWithLifecycle()
