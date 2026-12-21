@@ -1142,6 +1142,11 @@ class TtsLogViewModel : ViewModel() {
             // 只补这两种；失败行（源错误/获取失败）**不在此列**——它是卡片主体，
             // 由 LogScreen 的 absorbError 单独吸收，标成子行反而会把老版式拆坏。
             (line.contains("开始第 ") && line.contains("次重试")) ||
+            // 12-21 尾音检测打回的过程行（与实时路径同口径：都是同笔请求的子行，
+            // 由 LogScreen 的 isTailCheckProcessRow 分支挂进本卡成员区）
+            line.contains("尾音被打断（") ||
+            line.contains("次重合成仍被打断") ||
+            line.contains("尾音不合格（") ||
             line.contains(com.github.jing332.tts_server_android.service.systts.SystemTtsService.CANCEL_CHILD_MARKER)
         // ===== 12-08：先走 split 快路径 =====
         // 真机 system_tts.log 实测 1500/1500 行都带 § 书章，全被下面接住；

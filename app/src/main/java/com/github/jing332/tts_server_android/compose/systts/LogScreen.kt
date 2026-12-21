@@ -1520,6 +1520,35 @@ internal class LogGroups(
                         it == "兜底失败，本段已跳过" ||
                             (it.startsWith("功能标签(") && it.contains("兜底发音人重试失败"))
                     } -> raw.add(Item.Bare(i))
+                    // ===== 12-21 尾音检测打回：本笔的过程行，挂进同一张卡，不另开卡/不算失败 =====
+                    // 背景：尾音不合格由引擎同音色重合成，期间落 WARN「尾音被打断（…）」；
+                    // 打回用尽还有「尾音 N 次重合成仍被打断…」。它是过程不是结局，最终结果仍由
+                    // 后面的「获取成功」行决定（成功丸不受影响、不计入失败×N）。
+                    // 判据看文案而非 indent：实时路径（SysttsFilter）给的 indent 恒 0，
+                    // 回读路径由 TtsLogViewModel 按前缀还原为 1；两条路都要挂得上。
+                    e.level == LogLevel.WARN && isTailCheckProcessRow(e.message) -> {
+                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
+                            members.add(i)
+                        } else {
+                            var attached = false
+                            if (e.reqId.isNotEmpty()) {
+                                for (k in raw.indices.reversed()) {
+                                    val g = raw[k] as? Item.Group ?: continue
+                                    val h = list.getOrNull(g.head) ?: continue
+                                    if (h.reqId != e.reqId) continue
+                                    if (!withinSeconds(h.time, e.time, 120)) continue
+                                    raw[k] = Item.Group(
+                                        g.head, g.members + i, g.absorbError, g.retryCount, g.pending,
+                                        dupCount = g.dupCount, isPreload = g.isPreload,
+                                        standby = g.standby,
+                                    )
+                                    attached = true
+                                    break
+                                }
+                            }
+                            if (!attached) raw.add(Item.Bare(i))
+                        }
+                    }
                     // ⚠️ ERROR 结果子行（源错误）=失败终点（10-11 用户定稿「拿不准就按老版本」）：
                     // 源错误条目本就含请求全文（服务端老版格式：错误+<br>+正文+发音人信息），
                     // 归组成员区隐藏主行只渲染本条——即老版观感「胶囊源错误/英文红/正文红粗/
@@ -4537,6 +4566,25 @@ internal fun LogScreen(
 // 将来真要给日志行加命中底色，统一在 TtsLogScreen 侧做，别在这个文件另起一套。
 
 // 行级药丸推导（10-10 终案「失败链按以前单条处理+丸保留」）：每条日志按自己的
+/**
+ * 12-21：尾音检测打回相关的 WARN 过程行（同音色重合成 / 用尽仍不合格的兜底选择）。
+ *
+ * 这些行是**同一笔请求的过程**：尾音被打断后引擎重合成，最终仍可能落到「获取成功」。
+ * 所以它们必须挂进本笔的请求卡成员区，绝不能落到 `configId != 0 -> openCard`
+ * 单独成卡（那会把原卡留在「请求中」、再凭空多出一张 WARN 卡）。
+ *
+ * 判据用文案前缀（服务层 NormalEvent.TailRetry / TailGiveUp 的唯一产出）：
+ *   · 「尾音被打断（…），重新合成第 N/M 次」
+ *   · 「尾音 N 次重合成仍被打断，改用其中尾音最完整的一次（…）」
+ *   · 「尾音不合格（…）且未被重合成拦截」（打回链没接上时的兜底，正常不会出现）
+ */
+private fun isTailCheckProcessRow(message: String): Boolean {
+    val t = message.replace(RE_HTML_TAG, "").trim()
+    return t.startsWith("尾音被打断（") ||
+        (t.startsWith("尾音 ") && t.contains("次重合成仍被打断")) ||
+        t.startsWith("尾音不合格（")
+}
+
 // 级别/文案出一颗丸——重试 W 主行=重试N、兜底/备用 I 主行=切备用、成功请求行=成功、
 // 失败请求行=失败（依据 failedHeads：请求行本身是 INFO，失败标记由归组记入）、
 // ERROR 主行（无卡区失败终点）=失败。成员行（源错误等结果子行）已独立裸行=无丸。

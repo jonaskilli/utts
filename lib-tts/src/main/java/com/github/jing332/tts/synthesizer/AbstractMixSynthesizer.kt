@@ -518,6 +518,11 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         tailRetry: Int = 0,
         bestTailPcm: ByteArray? = null,
         bestTailLevel: Double = Double.POSITIVE_INFINITY,
+        // 12-21：尾音打回的同音色重合成**不算一笔新请求**——日志里不能再落一条
+        // 「请求音频」主行（否则同一 reqId 多个主行，日志页会劈出多张卡，
+        // 前几张永远停在「请求中」）。只 suppression 这一层，不多消耗一次重试链。
+        // 后续真正走网络重试（retry()）时该值不传递，仍照常落「开始第 N 次重试」。
+        suppressRequestLog: Boolean = false,
     ) {
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
@@ -727,7 +732,7 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         }
 
         logger.debug { "start request: $retries, ${params}, ${config}" }
-        event(NormalEvent.Request(request, retries), request)
+        if (!suppressRequestLog) event(NormalEvent.Request(request, retries), request)
 
         // 优先使用预取的流，避免重复请求；重试时 prefetchedStream=null 走正常请求路径
         // 请求段耗时单独计量：ByteArray型插件(豆包/千问)的下载发生在 requestInternal 内部，
@@ -930,6 +935,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                         tailRetry = tailRetry + 1,
                         bestTailPcm = keepPcm,
                         bestTailLevel = keepLevel,
+                        // 尾音打回不重新落「请求音频」主行（同 reqId 一条卡只该有一个头）
+                        suppressRequestLog = true,
                     )
                 }
                 // 打回用尽：优先发「尾音最好」的那次（没有可用 Pcm 时退回本次的）
