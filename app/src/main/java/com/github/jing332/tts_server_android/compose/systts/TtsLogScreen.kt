@@ -914,10 +914,13 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
 
     // 搜索词变化 → 跳到最近一条匹配(高亮由 LogScreen 渲染)；列表本身已实时过滤，
     // 跳转目标按归组映射换算：命中卡内任一行即落到整张卡
-    // 12-21 复核：除搜索词外还要盯 logUi——加载期（logUi==null 或后台正在建）输入搜索词时
-    // displayLogs 还是空的/旧的，找不到命中项；logUi 随后发布但 searchQuery 没变，
-    // 这个 effect 原本不会重跑，跳转就丢了。带上 logUi：发布那一刻补跳一次。
-    LaunchedEffect(searchQuery, logUi) {
+    // 12-21 复核：除搜索词外还要盯「加载完了没」——加载期（logUi==null）输入搜索词时
+    // displayLogs 还是空的，找不到命中项；logUi 随后发布但 searchQuery 没变，这个 effect
+    // 原本不会重跑，跳转就丢了。
+    // ⚠️ key 只能取 `logUi != null` 这个布尔，不能取 logUi 本身：朗读中约 4 次/秒发布新快照，
+    // 取实例会让 effect 反复重启——搜索词非空时每次都重跳「最后一条命中」，把人从手动翻到的
+    // 旧命中处拉回末尾，滚动动画也会被打断重启（12-21 二轮复核指出）。
+    LaunchedEffect(searchQuery, logUi != null) {
         val q = searchQuery.trim()
         if (q.isNotEmpty()) {
             // 11-18：优先跳「正文命中」的最后一处；没有正文命中才退回全部命中
