@@ -2,11 +2,10 @@ package com.github.jing332.tts_server_android.compose.settings
 
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
@@ -28,21 +27,21 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastRoundToInt
@@ -50,11 +49,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.github.jing332.compose.widgets.AppDialog
+import com.github.jing332.compose.widgets.LabelSlider
 import com.github.jing332.compose.widgets.TextFieldDialog
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import com.github.jing332.tts_server_android.compose.systts.list.GlobalAudioParamsDialog
+import com.github.jing332.tts_server_android.compose.theme.neutralSwitchUncheckedTrackColor
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.synthesizer.AbstractMixSynthesizer
@@ -437,12 +438,17 @@ internal fun ColumnScope.SysttsSettingsScreen(
         }
     }
     if (showTailCheckDialog) {
-        // 草稿态：确定才写回配置，取消保持原值（U阅 弹窗同为「确定才保存」）
+        // 草稿态：应用才写回配置，取消保持原值；布局与「全局音频参数」弹窗同一套
+        // （AppDialog + LabelSlider：左列名称/当前值，右侧 − 滑杆 ＋），不照搬 U阅 的
+        // 旧式 EditText 行——UTTS 的弹窗有自己的观感。
         var tailEnabled by remember { SystemTtsConfig.isTailCheckEnabled }
-        var tailRetryText by remember { mutableStateOf(SystemTtsConfig.tailCheckMaxRetry.value.toString()) }
-        var tailHardCutText by remember { mutableStateOf(SystemTtsConfig.tailCheckHardCutDb.value.toInt().toString()) }
-        var tailAudibleText by remember { mutableStateOf(SystemTtsConfig.tailCheckAudibleDb.value.toInt().toString()) }
-        var tailMinDurationText by remember { mutableStateOf(SystemTtsConfig.tailCheckMinDurationMs.value.toString()) }
+        var tailRetry by remember { mutableIntStateOf(SystemTtsConfig.tailCheckMaxRetry.value) }
+        var tailHardCut by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckHardCutDb.value) }
+        var tailAudible by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckAudibleDb.value) }
+        var tailMinDuration by remember { mutableIntStateOf(SystemTtsConfig.tailCheckMinDurationMs.value) }
+        val sliderDescStyle = MaterialTheme.typography.bodySmall.copy(
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         AppDialog(
             onDismissRequest = { showTailCheckDialog = false },
             title = { Text(stringResource(id = R.string.tail_check)) },
@@ -453,66 +459,123 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         .verticalScroll(rememberScrollState())
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = stringResource(id = R.string.tail_check_enable),
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(id = R.string.tail_check_enable),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            Text(
+                                text = stringResource(id = R.string.tail_check_dialog_desc),
+                                style = sliderDescStyle,
+                                modifier = Modifier.padding(top = 2.dp, end = 8.dp),
+                            )
+                        }
                         Switch(
                             checked = tailEnabled,
                             onCheckedChange = { tailEnabled = it },
+                            colors = SwitchDefaults.colors(
+                                uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                            ),
                         )
                     }
+
+                    // 打回次数
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = tailRetry.toFloat(),
+                        onValueChange = { tailRetry = it.fastRoundToInt() },
+                        valueRange = 0f..5f,
+                        steps = 4,
+                        step = 1f,
+                        buttonSteps = 1f,
+                        buttonLongSteps = 2f,
+                        text = "${stringResource(id = R.string.tail_check_retry)}：$tailRetry",
+                    )
                     Text(
-                        text = stringResource(id = R.string.tail_check_dialog_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp, end = 8.dp, bottom = 6.dp),
+                        text = stringResource(id = R.string.tail_check_retry_summary),
+                        style = sliderDescStyle,
                     )
-                    TailCheckNumberRow(
-                        label = stringResource(id = R.string.tail_check_retry),
-                        value = tailRetryText,
-                        onValueChange = { v -> tailRetryText = v.filter { it.isDigit() }.take(2) },
-                        summary = stringResource(id = R.string.tail_check_retry_summary),
+
+                    // 硬切判定阈值（dB）
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = tailHardCut,
+                        onValueChange = { tailHardCut = it.fastRoundToInt().toFloat() },
+                        valueRange = 5f..40f,
+                        steps = 34,
+                        step = 1f,
+                        buttonSteps = 1f,
+                        buttonLongSteps = 5f,
+                        text = "${stringResource(id = R.string.tail_check_hard_cut_short)}：" +
+                            "${tailHardCut.fastRoundToInt()} dB",
                     )
-                    TailCheckNumberRow(
-                        label = stringResource(id = R.string.tail_check_hard_cut_db),
-                        value = tailHardCutText,
-                        onValueChange = { v -> tailHardCutText = v.filter { it.isDigit() }.take(2) },
-                        summary = stringResource(id = R.string.tail_check_hard_cut_db_summary),
+                    Text(
+                        text = stringResource(id = R.string.tail_check_hard_cut_db_summary),
+                        style = sliderDescStyle,
                     )
-                    TailCheckNumberRow(
-                        label = stringResource(id = R.string.tail_check_audible_db),
-                        value = tailAudibleText,
-                        onValueChange = { v -> tailAudibleText = v.filter { it.isDigit() }.take(2) },
-                        summary = stringResource(id = R.string.tail_check_audible_db_summary),
+
+                    // 可听门限（dB）
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = tailAudible,
+                        onValueChange = { tailAudible = it.fastRoundToInt().toFloat() },
+                        valueRange = 3f..30f,
+                        steps = 26,
+                        step = 1f,
+                        buttonSteps = 1f,
+                        buttonLongSteps = 5f,
+                        text = "${stringResource(id = R.string.tail_check_audible_short)}：" +
+                            "${tailAudible.fastRoundToInt()} dB",
                     )
-                    TailCheckNumberRow(
-                        label = stringResource(id = R.string.tail_check_min_duration_ms),
-                        value = tailMinDurationText,
-                        onValueChange = { v -> tailMinDurationText = v.filter { it.isDigit() }.take(4) },
-                        summary = stringResource(id = R.string.tail_check_min_duration_ms_summary),
+                    Text(
+                        text = stringResource(id = R.string.tail_check_audible_db_summary),
+                        style = sliderDescStyle,
+                    )
+
+                    // 豁免时长（毫秒）
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = tailMinDuration.toFloat(),
+                        onValueChange = { tailMinDuration = (it / 100f).fastRoundToInt() * 100 },
+                        valueRange = 100f..2000f,
+                        steps = 18,
+                        step = 100f,
+                        buttonSteps = 100f,
+                        buttonLongSteps = 500f,
+                        text = "${stringResource(id = R.string.tail_check_min_duration_short)}：" +
+                            "${tailMinDuration} ms",
+                    )
+                    Text(
+                        text = stringResource(id = R.string.tail_check_min_duration_ms_summary),
+                        style = sliderDescStyle,
                     )
                 }
             },
             buttons = {
-                TextButton(onClick = { showTailCheckDialog = false }) {
-                    Text(stringResource(id = R.string.cancel))
-                }
-                TextButton(onClick = {
-                    // 输入框可能被留空/清掉：按各字段默认值兜底并钳到 UI 允许区间
-                    SystemTtsConfig.isTailCheckEnabled.value = tailEnabled
-                    SystemTtsConfig.tailCheckMaxRetry.value =
-                        (tailRetryText.toIntOrNull() ?: 2).coerceIn(0, 5)
-                    SystemTtsConfig.tailCheckHardCutDb.value =
-                        (tailHardCutText.toIntOrNull() ?: 8).coerceIn(5, 40).toFloat()
-                    SystemTtsConfig.tailCheckAudibleDb.value =
-                        (tailAudibleText.toIntOrNull() ?: 5).coerceIn(3, 30).toFloat()
-                    SystemTtsConfig.tailCheckMinDurationMs.value =
-                        (tailMinDurationText.toIntOrNull() ?: 200).coerceIn(100, 2000)
-                    showTailCheckDialog = false
-                }) {
-                    Text(stringResource(id = R.string.ok))
+                // 按钮排布与「全局音频参数」弹窗统一：取消（左）｜ 应用（右）
+                Row(Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { showTailCheckDialog = false }) {
+                        Text(stringResource(id = R.string.cancel))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        SystemTtsConfig.isTailCheckEnabled.value = tailEnabled
+                        SystemTtsConfig.tailCheckMaxRetry.value = tailRetry.coerceIn(0, 5)
+                        SystemTtsConfig.tailCheckHardCutDb.value = tailHardCut.coerceIn(5f, 40f)
+                        SystemTtsConfig.tailCheckAudibleDb.value = tailAudible.coerceIn(3f, 30f)
+                        SystemTtsConfig.tailCheckMinDurationMs.value = tailMinDuration.coerceIn(100, 2000)
+                        showTailCheckDialog = false
+                    }) {
+                        Text(stringResource(id = R.string.audio_params_apply))
+                    }
                 }
             },
         )
@@ -668,43 +731,5 @@ internal fun ColumnScope.SysttsSettingsScreen(
     }
 
     } // 稳定性区收尾
-    }
-}
-
-/**
- * 尾音检测弹窗里的一行数字输入：左侧名称 + 右侧数字框 + 下方一行说明（照 U阅 的弹窗布局）。
- * 键盘固定数字（与 U阅 的 TYPE_CLASS_NUMBER 对齐），过滤非数字由调用方 onValueChange 收口。
- */
-@Composable
-private fun TailCheckNumberRow(
-    label: String,
-    value: String,
-    onValueChange: (String) -> Unit,
-    summary: String,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 10.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = label,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
-                modifier = Modifier.width(96.dp),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            )
-        }
-        Text(
-            text = summary,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }

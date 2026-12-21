@@ -657,6 +657,9 @@
     <string name="tail_check_status_off">Off</string>
     <string name="tail_check_retry">Tail retries</string>
     <string name="tail_check_retry_summary">How many times to re-synthesize when the tail is cut. 0 = detect only</string>
+    <string name="tail_check_hard_cut_short">Hard-cut</string>
+    <string name="tail_check_audible_short">Audible</string>
+    <string name="tail_check_min_duration_short">Skip below</string>
     <string name="tail_check_hard_cut_db">Hard-cut threshold (dB)</string>
     <string name="tail_check_hard_cut_db_summary">Lower = stricter (more retries, may false-positive); higher = looser</string>
     <string name="tail_check_audible_db">Audible threshold (dB)</string>
