@@ -9,6 +9,8 @@ import com.thegrizzlylabs.sardineandroid.DavResource
 import com.github.jing332.tts_server_android.conf.AppConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class BackupRestoreViewModel(application: Application) : AndroidViewModel(application) {
     private val engine by lazy { BackupRestoreEngine(application) }
@@ -27,9 +29,26 @@ class BackupRestoreViewModel(application: Application) : AndroidViewModel(applic
     // ================== WebDAV ==================
 
     private fun getSardine(): Sardine {
-        val sardine = OkHttpSardine()
+        val sardine = OkHttpSardine(webDavClient)
         sardine.setCredentials(AppConfig.webDavUser.value, AppConfig.webDavPass.value)
         return sardine
+    }
+
+    /**
+     * WebDAV 专用客户端（12-21）：Sardine 默认 new OkHttpClient() 的连接/读/写都只有 10 秒。
+     * 坚果云收完 PUT 请求体后要算校验才回响应，2MB 的备份包经常等过 10 秒 ⇒ 客户端抛 SocketTimeout，
+     * 而文件其实已经落盘 ⇒ 用户看到「备份失败」但云端有文件（假失败）。
+     * 超时口径对齐 U阅 WebDAV：连接 15s、读/写 60s；总时长不设 callTimeout（0＝不限），
+     * 由调用方协程负责取消。
+     */
+    private val webDavClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 
     /** 统一目录 URL 拼接：服务器地址与文件夹是否带 / 均可正确组合。 */
@@ -90,12 +109,34 @@ class BackupRestoreViewModel(application: Application) : AndroidViewModel(applic
     suspend fun uploadToWebDav(bytes: ByteArray, fileName: String) = withIO {
         val sardine = getSardine()
         val dirUrl = webDavDirUrl()
-        if (!sardine.exists(dirUrl)) {
-            sardine.createDirectory(dirUrl)
-        }
+        // 目录探测/创建属于前置步骤：它超时不该让整次备份直接判死（目录通常已存在），
+        // 真不存在时后面的 PUT 会失败，报错信息仍会落到用户眼前。
+        runCatching { if (!sardine.exists(dirUrl)) sardine.createDirectory(dirUrl) }
         val fileUrl = "$dirUrl/$fileName"
-        sardine.put(fileUrl, bytes)
+        try {
+            sardine.put(fileUrl, bytes)
+        } catch (e: IOException) {
+            // 服务端可能已经收全并落盘，只是响应头回得慢：重新 PROPFIND 核对同名文件大小，
+            // 一致即视为上传成功（12-21：避免「云端有文件却弹备份失败」）。
+            if (remoteFileUploaded(sardine, dirUrl, fileName, bytes.size.toLong())) return@withIO
+            throw e
+        }
     }
+
+    /**
+     * 上传结果核对：目录里存在同名文件，且服务器返回的大小与本地字节数一致。
+     * 服务器不给 content-length 时（部分实现只回必要属性），存在即认可——此时已无更强的判据。
+     */
+    private fun remoteFileUploaded(
+        sardine: Sardine,
+        dirUrl: String,
+        fileName: String,
+        size: Long,
+    ): Boolean = runCatching {
+        sardine.list(dirUrl).any {
+            !it.isDirectory && it.name == fileName && (it.contentLength == null || it.contentLength == size)
+        }
+    }.getOrDefault(false)
 
     /**
      * 清理云端旧备份（10-16，参照 U阅 AppWebDav.clearOldBackups）：
