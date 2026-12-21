@@ -197,8 +197,36 @@ fun VoicePickerDialog(
             } else null
 
     val anchorFallback = remember(anchorConfigId, anchorTag) { resolveAnchor() }
-    if (anchorFallback == null) {
-        // 开面板时锚点就无效（配置项已删/无锚点）：提示后由外层关闭
+    // ===== 锚点失效不再直接关面板（用户 12-21：失效标签点不开、换不了声）=====
+    //
+    // ## 病因
+    // 原写法：resolveAnchor() 为 null 就 Toast + onDismissRequest() + return，
+    // 面板**一打开就自己关掉**。而「标签的发音人被删、同类又没别的配置」时锚点必然为 null
+    //（锚点 = tag 匹配的配置项，删光了就没有）⇒ 用户点标签看到弹一下就没了，永远换不了声。
+    //
+    // ## 为什么可以继续开
+    // ① 候选池与锚点**本来就无关**：poolEnabled 取的是「全部启用配置的 tag 全集」
+    //    （见下方 enabledTags 注释），锚点只做「参数/显示基准」。
+    // ② 角色列表进来的是**绑定模式**（bindingKey=角色名），确认键改写 characterRecords
+    //    里的角色记录、不依赖锚点——下方确认键处已有注释与守卫：
+    //    「绑定/添加分支改写 characterRecords 里的角色记录，不依赖锚点，照常放行」；
+    //    非绑定分支才需要写回锚点配置项，那种情况由既有 `anchorMissing` 守卫拦住并说明。
+    // ⇒ 失效标签下**能切分类、能选新发音人、能落库**，正是用户要的。
+    //
+    // 降级基准：取任一已有配置项当显示/参数占位（优先启用项）。一个配置都没有时
+    //（极端：全删空）仍关面板——那时确实没有任何可换的发音人。
+    // 只对「绑定类」入口（角色列表点标签 / 添加角色 / 释放并固定）启用降级打开：
+    // 它们确认换声时写的是 characterRecords 里的角色记录，本来就不依赖锚点配置项。
+    // 非绑定入口（日志面板按配置项换声）需要写回锚点那条配置项，锚点没了无处可写——
+    // 保留原行为（提示后关闭），不把面板开在一条不相干的配置项上。
+    val degradeAllowed = bindingKey.isNotBlank() || createIfMissing || releaseOwnerName.isNotBlank()
+    val degradedEntity = remember(anchorTag, anchorConfigId) {
+        if (!degradeAllowed) return@remember null
+        val all = dbm.systemTtsV2.getAllGroupWithTts().flatMap { it.list }
+        all.firstOrNull { it.isEnabled } ?: all.firstOrNull()
+    }
+    if (anchorFallback == null && (degradedEntity == null || !degradeAllowed)) {
+        // 无非绑定入口的锚点可写、或库里一条配置都没有：提示后由外层关闭（保留原行为）
         Toast.makeText(context, context.getString(R.string.log_panel_config_missing), Toast.LENGTH_SHORT).show()
         onDismissRequest()
         return
@@ -210,7 +238,12 @@ fun VoicePickerDialog(
     var anchorVersion by remember { mutableStateOf(0) }
     val resolvedAnchor = remember(anchorConfigId, anchorTag, anchorVersion) { resolveAnchor() }
     val anchorMissing = resolvedAnchor == null
-    val entity = resolvedAnchor ?: anchorFallback
+    // 基准实体：锚点（原配置）→ 开面板时的快照 → 降级占位（任一现有配置）。
+    // 降级只影响「显示名/参数初值」这类展示与默认值，**不影响换声落库**：
+    // 候选池取全部启用配置、绑定模式写 characterRecords（见上方说明）。
+    // ⚠️ anchorMissing 仍按 resolvedAnchor 判定——它决定「非绑定分支能否写回锚点配置项」，
+    //    不能被降级实体掩盖，否则会往一条不存在的配置项上写（静默无操作却弹已应用）。
+    val entity = resolvedAnchor ?: anchorFallback ?: degradedEntity!!
     val config = entity.config as? TtsConfigurationDTO ?: run {
         Toast.makeText(context, context.getString(R.string.log_panel_config_missing), Toast.LENGTH_SHORT).show()
         onDismissRequest()
@@ -238,8 +271,11 @@ fun VoicePickerDialog(
     // 合并成一类（女青年01→女青年、本地音效1→本地音效），不带序号的每种各自独立
     // （旁白、男、女、【】括号发音人、「」括号发音人、『』括号发音人、在线音效——括号系不合并）。
     // 规则未加载时回落 tagName 快照
+    // 失效标签（锚点缺失）时显示/分类以角色当前绑定的 anchorTag 为准——降级实体只是占位，
+    // 拿它的 tag 会让面板顶部分类显示成别的发音人类别（与角色行上的失效标签对不上）。
+    val displayTag = if (anchorMissing && anchorTag.isNotBlank()) anchorTag else config.speechRule.tag
     val displayCategory = extractTagCategory(
-        ruleTags?.get(config.speechRule.tag) ?: config.speechRule.tagName
+        ruleTags?.get(displayTag) ?: config.speechRule.tagName
     )
     // 添加角色 / 释放并固定两种模式都走绑定候选链路（分类下拉+池子∩启用候选），只是落库分支不同
     val addMode = createIfMissing || releaseOwnerName.isNotBlank()
@@ -1051,8 +1087,11 @@ fun VoicePickerDialog(
             }
             var selectedCategory by remember(entity.id, ruleTags) {
                 // 默认选中配置项当前标签所属分类（显示名现查剥尾号；ruleTags 异步到达后重算）
+                // 锚点缺失（标签的发音人已删光）时以角色当前绑定 tag 定分类——该分类若已无
+                // 候选，下方 effectiveCategory 会回落「全部」，不会出现空列表卡住。
+                val defaultTag = if (anchorMissing && anchorTag.isNotBlank()) anchorTag else config.speechRule.tag
                 mutableStateOf(
-                    config.speechRule.tag.takeIf { it.isNotEmpty() }?.let { tagCategoryOf(it) }
+                    defaultTag.takeIf { it.isNotEmpty() }?.let { tagCategoryOf(it) }
                 )
             }
             var tagSearch by remember(entity.id) { mutableStateOf("") }
