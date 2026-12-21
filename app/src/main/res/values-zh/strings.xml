@@ -525,7 +525,6 @@
     <string name="segment_pause_summary">段间插入固定静音，不受语速影响</string>
     <string name="tail_check">检测尾音</string>
     <string name="tail_check_summary">合成音频末尾被截断时自动重新合成</string>
-    <string name="tail_check_enable">启用检测尾音</string>
     <string name="tail_check_dialog_desc">合成完成后立即检测末尾是否戛然而止，不合格打回重新合成；打回次数用尽仍不合格则直接使用最后一次结果。流式播放模式自动跳过。</string>
     <string name="tail_check_retry">打回次数</string>
     <string name="tail_check_retry_summary">尾音不合格后重新合成的最多次数，0 = 只检测不重合成</string>

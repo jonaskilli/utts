@@ -651,7 +651,6 @@
     <string name="segment_pause_summary">段间插入固定静音，不受语速影响</string>
     <string name="tail_check">Tail-end check</string>
     <string name="tail_check_summary">Detect audio cut off mid-word and re-synthesize</string>
-    <string name="tail_check_enable">Enable tail check</string>
     <string name="tail_check_dialog_desc">Check the end of synthesized audio for an abrupt cut and re-synthesize if needed. Falls back to the best attempt when retries run out. Skipped in streaming playback mode.</string>
     <string name="tail_check_retry">Tail retries</string>
     <string name="tail_check_retry_summary">How many times to re-synthesize when the tail is cut. 0 = detect only</string>

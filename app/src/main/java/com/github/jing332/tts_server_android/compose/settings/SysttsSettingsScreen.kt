@@ -445,10 +445,9 @@ internal fun ColumnScope.SysttsSettingsScreen(
         }
     }
     if (showTailCheckDialog) {
-        // 草稿态：应用才写回配置，取消保持原值；布局与「全局音频参数」弹窗同一套
-        // （AppDialog + LabelSlider：左列名称/当前值，右侧 − 滑杆 ＋），不照搬 U阅 的
-        // 旧式 EditText 行——UTTS 的弹窗有自己的观感。
-        var tailEnabled by remember { mutableStateOf(SystemTtsConfig.isTailCheckEnabled.value) }
+        // 开关已在列表行上（点一下就地开/关），这里**不再重复放开关**：弹窗只管 4 个
+        // 进阶参数，避免同一状态两个入口、两套草稿打架。布局与「全局音频参数」弹窗同一套
+        // （AppDialog + LabelSlider：左列名称/当前值，右侧 − 滑杆 ＋，取消 / 重置 / 应用）。
         var tailRetry by remember { mutableIntStateOf(SystemTtsConfig.tailCheckMaxRetry.value) }
         var tailHardCut by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckHardCutDb.value) }
         var tailAudible by remember { mutableFloatStateOf(SystemTtsConfig.tailCheckAudibleDb.value) }
@@ -465,26 +464,10 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(id = R.string.tail_check_enable),
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                            Text(
-                                text = stringResource(id = R.string.tail_check_dialog_desc),
-                                style = sliderDescStyle,
-                                modifier = Modifier.padding(top = 2.dp, end = 8.dp),
-                            )
-                        }
-                        Switch(
-                            checked = tailEnabled,
-                            onCheckedChange = { tailEnabled = it },
-                            colors = SwitchDefaults.colors(
-                                uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
-                            ),
-                        )
-                    }
+                    Text(
+                        text = stringResource(id = R.string.tail_check_dialog_desc),
+                        style = sliderDescStyle,
+                    )
 
                     // 打回次数
                     LabelSlider(
@@ -567,14 +550,22 @@ internal fun ColumnScope.SysttsSettingsScreen(
                 }
             },
             buttons = {
-                // 按钮排布与「全局音频参数」弹窗统一：取消（左）｜ 应用（右）
+                // 按钮排布与「全局音频参数」弹窗统一：取消（左）｜ 重置 · 应用（右）
                 Row(Modifier.fillMaxWidth()) {
                     TextButton(onClick = { showTailCheckDialog = false }) {
                         Text(stringResource(id = R.string.cancel))
                     }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = {
-                        SystemTtsConfig.isTailCheckEnabled.value = tailEnabled
+                        // 回到默认阈值（2 次 / 8 dB / 5 dB / 200 ms），只改草稿，点应用才落盘
+                        tailRetry = 2
+                        tailHardCut = 8f
+                        tailAudible = 5f
+                        tailMinDuration = 200
+                    }) {
+                        Text(stringResource(id = R.string.reset))
+                    }
+                    TextButton(onClick = {
                         SystemTtsConfig.tailCheckMaxRetry.value = tailRetry.coerceIn(0, 5)
                         SystemTtsConfig.tailCheckHardCutDb.value = tailHardCut.coerceIn(5f, 40f)
                         SystemTtsConfig.tailCheckAudibleDb.value = tailAudible.coerceIn(3f, 30f)
