@@ -15,7 +15,7 @@ import kotlin.math.sqrt
  *
  * 三条规则（任一命中即判 abrupt）：
  *  1. 未淡出：文件真正结尾仍 ≥ 绝对阈值（默认 -60 dBFS，随 hardCutAboveFloorDb 偏移）
- *  2. 静音填充掩盖截断：末窗已被静音填充盖住，但最后可听窗仍 ≥ -42 dBFS 且贴尾 ≤30ms
+ *  2. 静音填充掩盖截断：最后可听窗后确实跟着 1~3 窗静音，且该窗 ≥ -42 dBFS 并到下一窗骤降 ≥30 dB（自然衰减不算）
  *  3. 截断尾字：末尾 4 窗内仍有 ≥ -35 dBFS 的开朗窗，且到下一窗骤降 ≥30 dB
  *
  * 短于 minDurationMs 的音频豁免（短句尾音占比大，误判率高）。
@@ -56,6 +56,8 @@ object AudioTailChecker {
     private const val PAD_LOUD_DB = -42.0
     /** 规则2：最后一个可听窗距文件末尾的最大窗数（3 窗 = 30ms） */
     private const val PAD_WINDOWS = 3
+    /** 规则2：最后可听窗到下一窗的最小骤降（dB）——用来排除自然衰减收尾 */
+    private const val PAD_DROP_DB = 30.0
 
     /** 规则3：响亮窗绝对电平门槛（dBFS） */
     private const val TRUNCATE_LOUD_DB = -35.0
@@ -163,8 +165,14 @@ object AudioTailChecker {
             return Result(true, tailTerminus, "rule1", durationMs)
         }
 
-        // 规则2「填充掩盖的截断」：末窗被静音填充盖住，但最后可听窗仍明显可闻且贴尾 ≤30ms
-        if (n - 1 - lastAudible <= PAD_WINDOWS && envDb[lastAudible] >= PAD_LOUD_DB) {
+        // 规则2「填充掩盖的截断」：最后可听窗之后确实跟着静音（gap 1~3 窗），且该窗
+        // 仍明显可闻、到下一窗骤降 ≥30 dB（硬切后补静音）。旧判据只看「贴尾 + 电平」，
+        // 会把自然衰减到句尾、末窗刚好还在 -42 dBFS 附近的正常收尾误判成截断。
+        val tailGap = n - 1 - lastAudible
+        if (tailGap in 1..PAD_WINDOWS &&
+            envDb[lastAudible] >= PAD_LOUD_DB &&
+            envDb[lastAudible] - envDb[lastAudible + 1] >= PAD_DROP_DB
+        ) {
             return Result(true, tailTerminus, "rule2", durationMs)
         }
 
