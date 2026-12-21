@@ -485,8 +485,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             ?: if (first.isEmpty()) {
                 // 12-21 二次：这一行就是「从零到有」的起点证据——进页首帧日志列表还是空的
                 // （磁盘回读没回来），下面按"加载中"渲染，不再误报「列表为空」。
-                android.util.Log.i(
-                    TtsLogViewModel.PERF_TAG,
+                TtsLogViewModel.perfLog(
                     "log page first composition: logs=0 pull=${!vm.loadedOnce.value}",
                 )
                 LogUiSnapshot(
@@ -568,8 +567,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                         // 首屏一行：点开日志页到「有内容」的真实毫秒数 = 读盘 + 建组 + 发布。
                         // 之后只在建组超过 150ms 时补一行（朗读中 4 次/秒重建，别刷屏）。
                         if (perfReported.compareAndSet(false, true) || buildMs >= 150) {
-                            android.util.Log.i(
-                                TtsLogViewModel.PERF_TAG,
+                            TtsLogViewModel.perfLog(
                                 "log ui: ready=${android.os.SystemClock.elapsedRealtime() - perfT0}ms " +
                                     "afterOpen logs=${src.size} items=${built.items.size} build=${buildMs}ms",
                             )

@@ -31,6 +31,18 @@ class TtsLogViewModel : ViewModel() {
         const val PERF_TAG = "PerfLog"
 
         /**
+         * 埋点同时落两处：logcat（`adb logcat -s PerfLog`）+ logback 文件（debug.log，
+         * logger 名 PerfLog）。只走 android.util.Log 时日志文件里查不到（logback 只收
+         * 自己的 logger 事件），没有 adb 的环境就取不到数据——两处都打才稳。
+         */
+        private val perfLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger(PERF_TAG)
+
+        fun perfLog(msg: String) {
+            android.util.Log.i(PERF_TAG, msg)
+            runCatching { perfLogger.info { msg } }
+        }
+
+        /**
          * 12-09 夜：错误视图「整卡筛出」的孤儿行时间窗判据专用格式化器。
          * SimpleDateFormat 非线程安全 —— 只在 filteredLogs（UI 线程）用，别拿到 pull() 线程。
          */
@@ -1565,9 +1577,14 @@ class TtsLogViewModel : ViewModel() {
                 val pubT0 = SystemClock.elapsedRealtime()
                 withMain {
                     if (logs.isEmpty()) {
-                        logs.addAll(folded)
-                        lastArrival = logs.lastOrNull()
-                        lastArrivalKind = 0
+                        // 12-21 二轮：整批入列放进一个可变快照事务里。
+                        // 直接 addAll 会对 SnapshotStateList 逐条写状态、逐条发失效通知
+                        // （4452 条实测 publish=170ms，几乎全花在这）；事务内合并后只应用一次。
+                        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                            logs.addAll(folded)
+                            lastArrival = logs.lastOrNull()
+                            lastArrivalKind = 0
+                        }
                     } else {
                         picked.forEach { routeEntry(it) }
                     }
@@ -1598,8 +1615,7 @@ class TtsLogViewModel : ViewModel() {
 
         // 一次进页一行：`adb`/debug.log 里按 PerfLog 过滤即可看到各段真实毫秒数。
         // 留着不是临时埋点——日后"慢"再来问，先读这一行，不必重新猜一遍。
-        Log.i(
-            PERF_TAG,
+        perfLog(
             "pull total=${SystemClock.elapsedRealtime() - perfT0}ms read=${perfRead}ms " +
                 "parse=${perfParse}ms raw=$perfRawLines sort=${perfSort}ms fold=${perfFold}ms " +
                 "publish=${perfPublish}ms debug=$wantDebug"

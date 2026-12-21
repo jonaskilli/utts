@@ -42,6 +42,17 @@ class ListManagerViewModel : ViewModel() {
         // 分段埋点：与日志页同一 tag，装一版就能同时量两页
         const val PERF_TAG = "PerfLog"
 
+        /**
+         * 埋点同时落 logcat 与 logback 文件（debug.log，logger 名 PerfLog）。
+         * 只打 android.util.Log 时日志文件里查不到——没有 adb 的环境拿不到数。
+         */
+        private val perfLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger(PERF_TAG)
+
+        fun perfLog(msg: String) {
+            Log.i(PERF_TAG, msg)
+            runCatching { perfLogger.info { msg } }
+        }
+
         // 刷新链诊断:logger 名须加入 SysttsFilter 的 SYSTTS_INTERNAL_LOGGER_NAMES 白名单才会进日志页
         private val listTraceLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger(TAG)
 
@@ -83,7 +94,7 @@ class ListManagerViewModel : ViewModel() {
                     file.writeText(text)
                     tmp.delete()
                 }
-            }.onFailure { Log.w(PERF_TAG, "list snapshot save failed: ${it.message}") }
+            }.onFailure { perfLog("list snapshot save failed: ${it.message}") }
         }
 
         private fun readSnapshot(): List<GroupWithSystemTts>? = runCatching {
@@ -102,6 +113,14 @@ class ListManagerViewModel : ViewModel() {
 
     private val _list = MutableStateFlow<List<GroupWithSystemTts>>(emptyList())
     val list: StateFlow<List<GroupWithSystemTts>> get() = _list
+
+    /**
+     * 派生数据（分池 + 分组树）：**后台算完与列表一次发布**。
+     * 此前这段在主线程 `remember(models)` 里同步跑，2276 项时把首帧顶到 411ms；
+     * 现在主线程只做一次赋值，且不会出现"先出半成品再补"的中间态。
+     */
+    private val _derived = MutableStateFlow<ConfigListDerived?>(null)
+    val derived: StateFlow<ConfigListDerived?> get() = _derived
 
     // 首次数据库查询是否完成：完成前列表区显示加载中而不是误导性的「暂无分组」
     private val _isInitialized = MutableStateFlow(false)
@@ -133,25 +152,38 @@ class ListManagerViewModel : ViewModel() {
     // 首屏数据日志是否已打过（PerfLog 只关心本次进页的第一条）
     private var firstDataLogged = false
 
+    /**
+     * 后台算派生数据 → 一次发布。列表与派生同拍，界面只看到「圈一下 → 完整列表」，
+     * 不会中途变样（两段式曾把 jread 树形分组整组弄不见，别改回去）。
+     */
+    private suspend fun publishList(list: List<GroupWithSystemTts>) {
+        val derived = withContext(Dispatchers.Default) { ConfigListDerivedCache.compute(list) }
+        _derived.value = derived
+        _list.value = list
+        _isInitialized.value = true
+    }
+
     init {
         migrateExpandedGroupIds()
         val openAt = SystemClock.elapsedRealtime()
         pageOpenedAtMs = openAt
         // 有进程内缓存就当场出列表，连转圈都不该有：_isInitialized 必须一起置位，
         // 否则 Screen 明明拿到了数据仍按「未初始化」画加载圈（二轮修正）
-        cachedFullList?.let {
-            _list.value = it
-            _isInitialized.value = true
-            Log.i(PERF_TAG, "config list: process cache hit, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${it.size} items=${it.sumOf { g -> g.list.size }}")
+        cachedFullList?.let { cached ->
+            viewModelScope.launch {
+                val t = SystemClock.elapsedRealtime()
+                publishList(cached)
+                perfLog("config list: process cache hit, paint=${SystemClock.elapsedRealtime() - t}ms ${SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${cached.size} items=${cached.sumOf { g -> g.list.size }}")
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             // 冷启动：先读落盘快照上屏，再走数据库链路
             if (cachedFullList == null) {
                 readSnapshot()?.let { snap ->
                     cachedFullList = snap
-                    _list.value = snap
-                    _isInitialized.value = true
-                    Log.i(PERF_TAG, "config list: snapshot first paint, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen groups=${snap.size} items=${snap.sumOf { g -> g.list.size }}")
+                    val tPaint = SystemClock.elapsedRealtime()
+                    publishList(snap)
+                    perfLog("config list: snapshot first paint, ${SystemClock.elapsedRealtime() - openAt}ms afterOpen (derived+publish=${SystemClock.elapsedRealtime() - tPaint}ms) groups=${snap.size} items=${snap.sumOf { g -> g.list.size }}")
                 }
             }
             // 顺序整理挪到独立协程：它要整表读一遍并可能逐行写，此前串在列表链路前面，
@@ -222,9 +254,10 @@ class ListManagerViewModel : ViewModel() {
                             val markRuleId = this@ListManagerViewModel.markEnabledRuleId()
                             filterList(visible, key, searchType, enabledIds, markRuleId)
                         }
-                        _list.value = result
-                        _isInitialized.value = true
+                        val tPub = SystemClock.elapsedRealtime()
+                        publishList(result)
                         val nowMs = SystemClock.elapsedRealtime()
+                        val derivedMs = nowMs - tPub
                         if (key.isBlank()) {
                             cachedFullList = result
                             // 落盘快照给下次冷启动用：节流 3s，且只在 IO 线程写
@@ -237,9 +270,8 @@ class ListManagerViewModel : ViewModel() {
                         val computeMs = nowMs - queryDoneAt
                         if (!firstDataLogged || computeMs >= 80) {
                             firstDataLogged = true
-                            Log.i(
-                                PERF_TAG,
-                                "config list data: ${queryDoneAt - openAt}ms afterOpen(query+decode), compute=${computeMs}ms, groups=${result.size} items=${result.sumOf { g -> g.list.size }}, key='$key'"
+                            perfLog(
+                                "config list data: ${queryDoneAt - openAt}ms afterOpen(query+decode), compute=${computeMs}ms, derived+publish=${derivedMs}ms, groups=${result.size} items=${result.sumOf { g -> g.list.size }}, key='$key'"
                             )
                         }
                     }.onFailure { e ->
