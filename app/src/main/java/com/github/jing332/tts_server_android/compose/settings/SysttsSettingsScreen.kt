@@ -15,7 +15,6 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RestartAlt
@@ -24,6 +23,7 @@ import androidx.compose.material.icons.filled.StackedLineChart
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
@@ -226,7 +226,15 @@ internal fun ColumnScope.SysttsSettingsScreen(
             onClick = { showLoudnessBalanceDialog = true },
             icon = { Icon(Icons.Default.Audiotrack, null) },
             title = { Text(stringResource(R.string.loudness_balance)) },
-            subTitle = { Text(stringResource(R.string.loudness_balance_summary, learnedCount)) },
+            subTitle = {
+                Text(
+                    stringResource(
+                        R.string.loudness_balance_summary,
+                        "${SystemTtsConfig.loudnessTargetDb.value.fastRoundToInt()} dB",
+                        learnedCount
+                    )
+                )
+            },
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Switch(
@@ -236,10 +244,14 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
+                // 右侧指示（12-21 用户令）：不用 ›。项目 10-09 定稿「› = 进下一页专用」，
+                // 这一行点开的是弹窗不是新页面，用 › 名不副实；换成推子图标，
+                // 语义是「这里还有参数可调」，与开关（就地开/关）各管一头不打架。
                 Icon(
-                    imageVector = Icons.Default.KeyboardArrowRight,
+                    imageVector = Icons.Default.Tune,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }
@@ -349,7 +361,15 @@ internal fun ColumnScope.SysttsSettingsScreen(
             onClick = { showSpeedBalanceDialog = true },
             icon = { Icon(Icons.Default.Speed, null) },
             title = { Text(stringResource(R.string.speed_balance)) },
-            subTitle = { Text(stringResource(R.string.speed_balance_summary, speedLearnedCount)) },
+            subTitle = {
+                Text(
+                    stringResource(
+                        R.string.speed_balance_summary,
+                        "${"%.1f".format(SystemTtsConfig.speedTargetCharsPerSec.value)} 字/秒",
+                        speedLearnedCount
+                    )
+                )
+            },
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Switch(
@@ -359,10 +379,12 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
+                // 同「音量统一」：弹窗行用推子图标，不用 ›（10-09「› = 进下一页」）
                 Icon(
-                    imageVector = Icons.Default.KeyboardArrowRight,
+                    imageVector = Icons.Default.Tune,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }
@@ -548,10 +570,12 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
+                // 同上：尾音检测点开的是参数弹窗，用推子图标而非 ›
                 Icon(
-                    imageVector = Icons.Default.KeyboardArrowRight,
+                    imageVector = Icons.Default.Tune,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }

@@ -353,14 +353,14 @@
     <string name="bgm_settings">背景音乐设置</string>
     <string name="bgm_settings_tip">提示：右下角加号添加背景音乐。</string>
     <string name="loudness_balance">音量统一</string>
-    <string name="loudness_balance_summary">各发音人自动统一 · 已学 %1$d 个</string>
+    <string name="loudness_balance_summary">各发音人自动统一 · 目标 %1$s · 已学 %2$d 个</string>
     <string name="loudness_target">音量统一到</string>
     <string name="loudness_target_summary">所有发音人的音量都拉到此值，越大越响；默认 −17 dB，峰值余量最足</string>
     <string name="loudness_reset">重置音量学习数据</string>
     <string name="loudness_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
     <string name="loudness_reset_confirm">将清空 %1$d 个发音人的音量学习数据，下次播放会重新开始学习。确定继续吗？</string>
     <string name="speed_balance">语速统一</string>
-    <string name="speed_balance_summary">各发音人自动统一 · 已学 %1$d 个</string>
+    <string name="speed_balance_summary">各发音人自动统一 · 目标 %1$s · 已学 %2$d 个</string>
     <string name="speed_target">语速统一到</string>
     <string name="speed_target_summary">所有发音人的语速都拉到此值；中文有声书舒适区间约 4~5.5 字/秒</string>
     <string name="speed_reset">重置语速学习数据</string>
