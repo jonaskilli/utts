@@ -30,6 +30,7 @@ import com.github.jing332.common.utils.limitByDisplayWidth
 import com.github.jing332.common.utils.limitByNameWidth
 import com.github.jing332.common.utils.limitLength
 import com.github.jing332.common.utils.longToast
+import com.github.jing332.common.utils.toast
 import com.github.jing332.common.utils.registerGlobalReceiver
 import com.github.jing332.common.utils.runOnUI
 import com.github.jing332.common.utils.toParamText
@@ -49,6 +50,7 @@ import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.service.systts.help.VoiceMarksFile
+import com.github.jing332.tts_server_android.service.systts.help.EmptyAudioConfigCleaner
 import com.github.jing332.tts.ConfigType
 import com.github.jing332.tts.MixSynthesizer
 import com.github.jing332.tts.SynthesizerConfig
@@ -1855,6 +1857,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 12-10 晚：登记「已成功」——之后同一 reqId 的失败/超时事件只落 debug，
                     // 不再刷红行（见 succeededReqs 注释：同笔「成功 + 超时」并列是日志在添乱）
                     markSucceeded(e.request.reqId)
+                    notifyEmptyAudioSuccess(e.request)
                 }
                 // 12-06：摘表移到 if 外面——零字节成功（size==0，插件返回空音频）也是
                 // “到达终点”，留在表里的话用户一停止就被标「已取消」、整张卡被丢弃。
@@ -1945,6 +1948,38 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         }
     }
 
+    /**
+     * 12-21：空音频音色配置自动清理。只处理插件明确「正常结束但零音频」的失败，
+     * 判据与防误删闸见 [EmptyAudioConfigCleaner]（两次独立请求、同插件其他音色近期正常、
+     * 多配置同时失败不删等）。真正删除时才弹提示，其他失败一律不动配置项。
+     */
+    private fun maybeAutoDeleteEmptyAudioConfig(request: RequestPayload, cause: Throwable?) {
+        val configId = (request.config.tag as? SystemTtsV2)?.id ?: 0L
+        val source = request.config.source as? PluginTtsSource ?: return
+        val deleted = EmptyAudioConfigCleaner.onFailure(
+            configId = configId,
+            source = source,
+            cause = cause,
+            attemptId = request.reqId,
+        ) ?: return
+        if (deleted.reassignedRoles > 0) {
+            toast(
+                R.string.empty_audio_config_deleted_reassigned,
+                deleted.displayName,
+                deleted.reassignedRoles
+            )
+        } else {
+            toast(R.string.empty_audio_config_deleted, deleted.displayName)
+        }
+    }
+
+    /** 成功出非空音频记为插件可用见证；该配置的空音频失败计数清零。 */
+    private fun notifyEmptyAudioSuccess(request: RequestPayload) {
+        val configId = (request.config.tag as? SystemTtsV2)?.id ?: 0L
+        val source = request.config.source as? PluginTtsSource ?: return
+        EmptyAudioConfigCleaner.onAudioSuccess(configId, source)
+    }
+
     private fun errorEvent(e: ErrorEvent) {
         // ===== 12-10 晚：一笔只留一个终局（统一入口守卫，别在分支里各写一遍）=====
         // 已落过「获取成功」行的笔，**任何**迟到的错误事件都只留 debug、不再刷红行。
@@ -1995,6 +2030,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                             "<br>" + e.request.text(),
                         e.cause
                     )
+                    maybeAutoDeleteEmptyAudioConfig(e.request, e.cause)
                 }
             }
             // 超时行老版式对齐（10-11 用户令「超时行你也看看」）：超时=一种失败终点，
@@ -2085,15 +2121,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                         )
                     )
 
-                    is StreamProcessorError.AudioSource -> logE(
-                        getString(
-                            R.string.audio_source_error,
-                            // 老版格式回返（10-11 用户定稿「拿不准就按老版本，毕竟是起源」）：
-                            // 错误 + 换行 + 请求全文（正文粗体 + 发音人信息）——一次失败一条说完，
-                            // 渲染层按行拆段染红（错误/正文红，发音人信息不红）
-                            processor.error.toString() + "<br>" + e.request.text()
+                    is StreamProcessorError.AudioSource -> {
+                        logE(
+                            getString(
+                                R.string.audio_source_error,
+                                // 老版格式回返（10-11 用户定稿「拿不准就按老版本，毕竟是起源」）：
+                                // 错误 + 换行 + 请求全文（正文粗体 + 发音人信息）——一次失败一条说完，
+                                // 渲染层按行拆段染红（错误/正文红，发音人信息不红）
+                                processor.error.toString() + "<br>" + e.request.text()
+                            )
                         )
-                    )
+                        // 流式播放模式下源错误在读流/解码段才暴露，走的是这里而不是 ErrorEvent.Request；
+                        // 同样按空音频判据尝试清理（不是“Done 空音频”的异常不会被命中）。
+                        maybeAutoDeleteEmptyAudioConfig(e.request, processor.error)
+                    }
 
                     is StreamProcessorError.HandleError -> logE(
                         getString(

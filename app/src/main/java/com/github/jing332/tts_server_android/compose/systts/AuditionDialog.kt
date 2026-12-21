@@ -44,6 +44,7 @@ import com.github.jing332.database.entities.systts.AudioParams
 import com.github.jing332.database.entities.systts.SystemTtsV2
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.TextToSpeechSource
+import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts.CachedEngineManager
 import com.github.jing332.tts.localPlaybackParamsFor
 import com.github.jing332.tts.SpeakerRateComposer
@@ -60,6 +61,7 @@ import com.github.jing332.tts.synthesizer.TtsConfiguration.Companion.toVO
 import com.github.jing332.tts_server_android.R
 import com.github.jing332.tts_server_android.conf.AppConfig
 import com.github.jing332.tts_server_android.conf.SysTtsConfig
+import com.github.jing332.tts_server_android.service.systts.help.EmptyAudioConfigCleaner
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -141,6 +143,28 @@ fun AuditionDialog(
         error = ""
         info = ""
         launch(Dispatchers.IO) {
+            // 12-21：试听也纳入空音频配置自动清理（只删已保存且音色仍匹配的配置项；
+            // 广场/未保存草稿的临时 systts 在库里核对不上，不会误删）。
+            val auditionSource = (systts.config as? TtsConfigurationDTO)?.source as? PluginTtsSource
+            // 每次进入 LaunchedEffect（含重开弹窗）都要是新的一代，不能只用 attempt：
+            // attempt 每次开弹窗都从 0 起，重开后会与上次同 id 而被去重。
+            val auditionAttemptId = "audition-${systts.id}-${System.nanoTime()}"
+            fun autoDeleteMessage(e: Throwable): String? {
+                val deleted = EmptyAudioConfigCleaner.onFailure(
+                    configId = systts.id,
+                    source = auditionSource,
+                    cause = e,
+                    attemptId = auditionAttemptId,
+                ) ?: return null
+                return if (deleted.reassignedRoles > 0)
+                    context.getString(
+                        R.string.empty_audio_config_deleted_reassigned,
+                        deleted.displayName,
+                        deleted.reassignedRoles
+                    )
+                else
+                    context.getString(R.string.empty_audio_config_deleted, deleted.displayName)
+            }
             try {
                 val e = engine ?: CachedEngineManager.getEngineForPreview(appCtx, config.source)
                 ?: throw IllegalStateException("engine is null")
@@ -173,6 +197,9 @@ fun AuditionDialog(
                     // 格式声明读流前后都可取,但必须在 readBytes 之外单独引用
                     val bridgePcmFormat = stream.bridgeStreamFormat()
                     val audio = stream.readBytes()
+                    if (audio.isNotEmpty()) {
+                        EmptyAudioConfigCleaner.onAudioSuccess(systts.id, auditionSource)
+                    }
                     val declaredPcm =
                         bridgePcmFormat?.encoding?.startsWith("pcm", ignoreCase = true) == true
                     // 裸 PCM 无容器头,getSampleRateAndMime 探测结果为空,直接用 streamStart 声明值展示
@@ -246,9 +273,9 @@ fun AuditionDialog(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // 弹窗关闭/切换时协程被取消，属正常行为，忽略
             } catch (e: IOException) {
-                error = e.cause.toString()
+                error = autoDeleteMessage(e) ?: e.cause.toString()
             } catch (e: Exception) {
-                error = e.messageChain
+                error = autoDeleteMessage(e) ?: e.messageChain
                 logger.warn { e.stackTraceToString() }
             }
         }

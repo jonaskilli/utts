@@ -127,6 +127,15 @@ object InvalidVoiceReassigner {
     }
 
     /**
+     * 12-21：显式重分入口（如自动删除空音频配置项）已经改完角色表、但要走的是
+     * [CharacterRecordsFile.reassignVoicesForTag] 而不是 [runOnce]，所以需要手动通知
+     * 角色列表页重读文件，否则界面仍显示旧标签。
+     */
+    fun markRoleDataChanged() {
+        version.value = version.value + 1
+    }
+
+    /**
      * 切书后调用：换书换的是另一份角色表（可能留着上次会话的失效卡），
      * 而启用标签集本身没变 → 签名比对会误判「没变化」而跳过。
      * 这里清掉签名强制重扫一遍当前书。
