@@ -42,6 +42,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.drake.net.utils.withIO
 import com.github.jing332.database.dbm
+import com.github.jing332.database.entities.systts.GroupWithSystemTts
 import com.github.jing332.database.entities.systts.TtsConfigurationDTO
 import com.github.jing332.database.entities.systts.source.PluginTtsSource
 import com.github.jing332.tts_server_android.R
@@ -54,7 +55,9 @@ import com.github.jing332.tts_server_android.conf.SpeechRuleConfig
 import com.github.jing332.tts_server_android.model.rhino.speech_rule.SpeechRuleEngine
 import com.github.jing332.tts_server_android.service.systts.SystemTtsService
 import com.github.jing332.tts_server_android.service.systts.help.KeyListFile
+import com.github.jing332.tts_server_android.service.systts.help.SystemTtsGroupsCache
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.map
 
 /** 朗读规则 id（角色数据/标签池所属规则，与插件约定一致） */
 private const val ROLE_RULE_ID = "mingwuyan"
@@ -64,14 +67,43 @@ private const val ROLE_RULE_ID = "mingwuyan"
 fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
     // 仅在当前页时收集 Flow，避免后台页数据变化触发重组导致滑动卡顿
     val isPageVisible = remember { derivedStateOf { pagerState.currentPage == PagerDestination.Tool.index } }
-    val flow = remember { dbm.systemTtsV2.flowAllGroupWithTts().conflate() }
-    // 同步预取一次作为初始值，避免 flow 首帧空列表导致签名错判触发多余重跑
-    var cachedGroups by remember { mutableStateOf(dbm.systemTtsV2.getAllGroupWithTts()) }
-    val groups by flow.collectAsStateWithLifecycle(
-        initialValue = cachedGroups
+    // 12-21 进入本页加载慢修（用户实报「角色管理界面的加载也很慢，是从零到有的加载」）：
+    // 原来这里在**组合期同步**跑 `dbm.systemTtsV2.getAllGroupWithTts()` 当初始值。
+    // 该查询是 @Transaction 的 `SELECT * FROM SystemTtsGroup` + 全部配置项，
+    // 每条配置的 `config` 列都要走 TypeConverter 做一次 kotlinx 反序列化——
+    // 本机现状是 1800+ 条启用配置，等于让**主线程**在首帧前把整张表反序列化一遍。
+    // 更糟的是 HorizontalPager 的 beyondViewportPageCount=1 会**提前组合相邻页**，
+    // 用户在别的页签滑动时也会吃到这笔开销。
+    //
+    // 现在初始值取 SystemTtsGroupsCache（进程内快照）：第一次进进程时是 null（= 还没读到），
+    // 由 Room 的 Flow 第一次发射来提供数据（Flow 查询本来就在 Room 的查询线程上跑）；
+    // 之后每次进本页直接拿上一次的快照当初始值，不闪转圈。
+    // `groupsLoaded` 就是「数据到位了没有」的判据，用来挡住
+    //「首帧空列表 ⇒ 启用签名错判 ⇒ 白跑一遍 641KB 规则 eval」这个坑
+    //（原注释担心的正是这件事，只是原来靠同步预取规避，现在靠 null 语义规避）。
+    // 记住映射后的 Flow 实例：collectAsStateWithLifecycle 以 Flow 为 key 重启收集，
+    // 每次重组都新建一个 Flow 会让订阅被反复取消重订。
+    val nullableFlow = remember {
+        dbm.systemTtsV2.flowAllGroupWithTts()
+            .conflate()
+            .map<List<GroupWithSystemTts>, List<GroupWithSystemTts>?> { it }
+    }
+    val groupsOrNull by nullableFlow.collectAsStateWithLifecycle(
+        initialValue = SystemTtsGroupsCache.groups
     )
-    // 页面不可见时冻结 groups，避免后台重组
-    val effectiveGroups = if (isPageVisible.value) groups else cachedGroups
+    val groupsLoaded = groupsOrNull != null
+    var cachedGroups by remember { mutableStateOf(groupsOrNull.orEmpty()) }
+    val groups = groupsOrNull ?: cachedGroups
+    // 每次 Flow 发射（含首帧）都刷新进程内快照：下一次进本页 / 下一次规则重生成可直接用，
+    // 不必再等一次异步全表查询，更不必在主线程同步查。
+    LaunchedEffect(groups) { if (groups.isNotEmpty()) SystemTtsGroupsCache.put(groups) }
+    // 页面不可见时冻结 groups，避免后台重组。
+    // ⚠️ 12-21：冻结只在缓存**已经有数据**时成立——cachedGroups 现在是从空列表起步的
+    // （不再同步预取），若首帧恰好在别的页签（HorizontalPager 会提前组合相邻页），
+    // 拿空缓存当 effectiveGroups 会把「启用签名」算成空表签名，进而白跑一遍重生成、
+    // 甚至把空规则集喂给 handleText。缓存空时一律回落到 Flow 的真实数据。
+    val effectiveGroups = if (isPageVisible.value) groups
+    else cachedGroups.ifEmpty { groups }
     // 页面可见时更新缓存
     LaunchedEffect(groups, isPageVisible.value) {
         if (isPageVisible.value) cachedGroups = groups
@@ -92,11 +124,25 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
     // lastSig 持久化到 SharedPreferences：签名与上次一致时跳过耗时的
     // JS eval + handleText，直接复用磁盘已生成的角色文件，避免每次进入都卡在加载遮罩。
     var lastSig by remember { mutableStateOf(SpeechRuleConfig.lastRoleSig.value) }
-    // 签名匹配则初始即就绪，不显示加载遮罩；不匹配则需重新生成文件，先显示遮罩。
-    var roleFilesReady by remember { mutableStateOf(lastSig == enabledSig) }
+    // 签名匹配则跳过重生成、直接复用磁盘已生成的角色文件；不匹配才需要重新生成。
+    //
+    // 12-21：就绪判据改为「配置表读到了 AND 该跑的重生成跑完了」。
+    // 原来初值是 `lastSig == enabledSig`——而 enabledSig 在 groups 还是空表时算出的是
+    // 空列表的 hashCode，与持久化的 lastSig 恒不相等，于是**首帧必然进入重生成分支**，
+    // 用户看到的就是「从零到有」的转圈：641KB 规则 JS eval + 全量 handleText（1800+ 条规则）+
+    // 文件四写，全在这段遮罩里。等 Room Flow 把真实数据送来，签名才算准。
+    // 所以没有「读到表」之前不能判就绪、更不能判「不匹配要重生成」。
+    //
+    // 初值仍是「签名一致即就绪」——但只在**已经读到配置表**时成立：
+    // 第二次起进本页时 SystemTtsGroupsCache 里已有上一轮 Flow 的快照，
+    // groupsLoaded 当场为 true 且签名一致 ⇒ 直接渲染列表，不再闪一帧转圈。
+    var roleFilesReady by remember { mutableStateOf(groupsLoaded && lastSig == enabledSig) }
     // 列表重读钥匙：ON_RESUME / 后台重生成完成后自增，通知 RoleListScreen 重读文件（不卸载重建）
     var reloadKey by remember { mutableIntStateOf(0) }
-    LaunchedEffect(enabledSig) {
+    LaunchedEffect(enabledSig, groupsLoaded) {
+        // 数据没到位（Flow 还没首次发射）时什么都不做：
+        // 此时的 enabledSig 是空表签名，拿它比对只会白跑一轮重生成。
+        if (!groupsLoaded) return@LaunchedEffect
         if (lastSig != enabledSig) {
             lastSig = enabledSig
             SpeechRuleConfig.lastRoleSig.value = enabledSig
@@ -117,7 +163,10 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
                         // （不限 target、含备用）。曾用 getEnabledListForSort(TAG)——即"仅自定义标签
                         // 且非备用"——规则会把 fayinren.json 整份覆写成该子集，发音人池当场塌房，
                         // 表现为「停止朗读/进本页后候选只剩几条」。顺序同样照朗读链：分组 order → 组内 order。
-                        val rules = dbm.systemTtsV2.getAllGroupWithTts()
+                        // 12-21：直接用 effectiveGroups（就是本页监听的那份 Room Flow 快照），
+                        // 不再单发一次 getAllGroupWithTts()——1800+ 条 config 的反序列化省一遍。
+                        // 口径不变：分组 order → 组内 order，只要启用项。
+                        val rules = effectiveGroups
                             .flatMap { it.list.sortedBy { t -> t.order } }
                             .filter { it.isEnabled }
                             .mapNotNull { systts ->
@@ -138,6 +187,14 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
             roleFilesReady = true
             reloadKey++
         } else {
+            // 签名匹配 ⇒ 磁盘上的角色文件就是最新的，**不需要**重跑规则。
+            // 先放行列表，再去做标签扩容这件维护活：
+            //
+            // 12-21 加载慢修——原来「先扩容、后放行」：expandSpeechRuleTagsIfNeeded 要扫
+            // 全部配置项（1800+）建类别最大序号表、可能还要写库，跑完才置 roleFilesReady，
+            // 于是列表在**每次**进入本页都要等这一圈（它跟能否渲染列表毫无关系）。
+            // 现在改成先渲染、后维护：状态先写、列表立即重组上屏，扩容在同一个协程里继续跑。
+            roleFilesReady = true
             // 签名匹配时仍检查标签扩容：用户可能只是切换到已有大量标签的分组，
             // 签名没变但朗读规则 tags 可能还没扩容到足够数量
             withIO {
@@ -150,7 +207,6 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
                     }
                 }
             }
-            roleFilesReady = true
         }
     }
 
@@ -288,6 +344,8 @@ fun RoleManagementScreen(sharedVM: SharedViewModel, pagerState: PagerState) {
         if (roleFilesReady) {
             RoleListScreen(
                 tagRuleId = ROLE_RULE_ID,
+                // 同一份配置表快照传给列表页，避免它再查一遍全表（见参数注释）
+                configGroups = effectiveGroups,
                 reloadKey = reloadKey,
                 // 11-19：自愈+备份改挂 resumeKey（进 App / 备份恢复），与切 Tab 重读解绑
                 resumeKey = resumeKey,

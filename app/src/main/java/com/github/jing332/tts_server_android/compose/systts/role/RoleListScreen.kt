@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -275,10 +276,20 @@ fun RoleListScreen(
     // 整包备份是低频动作。两者只在真正需要的时机跑一次。
     resumeKey: Int,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    // 12-21 进页加载慢修：宿主页（RoleManagementScreen）手里已经有一份配置表快照
+    // （Room Flow 送来的 groups），本页原来又自己 `getAllGroupWithTts()` 查了一遍——
+    // 1800+ 条配置、每条都要反序列化 config JSON，等于进一次页面把整张表读两次。
+    // 现在由宿主传入，只在为空时（理论上不会）自行兜底。
+    configGroups: List<com.github.jing332.database.entities.systts.GroupWithSystemTts> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // 12-21：配置表快照来自宿主页，但下面的加载协程只键 `version/reloadKey` 重启——
+    // 不跟着重组的参数会被旧协程捕获成陈旧值。用 rememberUpdatedState 取"最新一份"，
+    // 既不改变重启时机（不因每次 DB 发射多读一遍文件），又不会用到过期的配置表。
+    val latestConfigGroups by rememberUpdatedState(configGroups)
 
     // ===== 数据 =====
     var version by remember { mutableIntStateOf(0) }
@@ -287,6 +298,17 @@ fun RoleListScreen(
     var voiceNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     // 标签 → 插件 id（只收「启用 + 插件源」的配置，用于给角色换「插件音色」）
     var tagPlugins by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    // 12-21 滚动卡顿修：标签 → 该标签的启用配置项（▶ 试听 / ⋮ 删除配置项的锚点），
+    // 以及 pluginId → 插件短名。**两张表都在下面的加载链里一次建好**，行内只做 map 查表。
+    //
+    // 为什么原来会卡：旧写法在 `item {}` 的组合体里执行
+    //   dbm.systemTtsV2.allEnabled.firstOrNull { ... }   （全表 1800+ 条配置，逐条反序列化 JSON）
+    //   dbm.pluginDao.getMetaByPluginId(...)            （每行一次 DB 往返）
+    // LazyColumn 的行滑出视口即 dispose、滑回重新组合，于是每一次滚动都在**主线程**
+    // 重新触发一次全表查询——上下滑动就成了连续掉帧。这两张表的内容只随配置表变化，
+    // 与滚动无关，没有理由按行重算。
+    var anchorByTag by remember { mutableStateOf<Map<String, SystemTtsV2>>(emptyMap()) }
+    var pluginNameById by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var currentBook by remember { mutableStateOf("") }
     // 11-19 冻结显示顺序（用户实报「朗读时长按标签换声，列表顺序会跑，想改 A 的声音结果改了 B」）：
     // 规则朗读时每个开口角色都 moveRecordToTop + saveRecords（v1.7.43:3738 等），
@@ -325,7 +347,7 @@ fun RoleListScreen(
     LaunchedEffect(version, reloadKey) {
         val loaded = withIO {
             KeyListFile.writeFolderGuide(tagRuleId) // 文件说明.txt（幂等；RoleManagementScreen 与本页共用此加载链）
-            val groupsPre = dbm.systemTtsV2.getAllGroupWithTts()
+            val groupsPre = latestConfigGroups.ifEmpty { dbm.systemTtsV2.getAllGroupWithTts() }
             // 12-19 用户令「以后标签失效立马就重新分配」：读角色表之前先做一次确定性重分，
             // 保证这一帧渲染出来的就是带有效发音人的表——列表里不该出现「明晃晃的 ⚠」。
             // 与 Room 监听共用签名：监听已修好则这里零开销；监听没送到（节流/未注册）这里兜住。
@@ -340,6 +362,7 @@ fun RoleListScreen(
             val groups = groupsPre
             val nameMap = LinkedHashMap<String, String>()
             val pluginMap = LinkedHashMap<String, String>()
+            val anchorMap = LinkedHashMap<String, SystemTtsV2>()
             groups.forEach { g ->
                 g.list.forEach { item ->
                     // 只认**启用**配置（与角色管理 v10 getVoiceByTag 查 allEnabled 同口径）：
@@ -354,12 +377,55 @@ fun RoleListScreen(
                     if (src != null && tag !in pluginMap) pluginMap[tag] = src.pluginId
                 }
             }
-            listOf(recs, nameMap, pluginMap)
+            // 12-21：锚点表（标签 → 启用配置项）＝ ▶ 试听 / ⋮ 删除配置项落到的实体。
+            //
+            // ⚠️ 口径必须等价于旧行内那句 `allEnabled.firstOrNull { tag == rec.voice }`：
+            // `allEnabled` 是 `SELECT * FROM system_tts_v2 WHERE isEnabled = 1`，**不带 ORDER BY**，
+            // 走的是全表扫描、返回 rowid 升序。而 `id` 是 `@PrimaryKey(autoGenerate = false)` 的
+            // Long ⇒ 它就是 INTEGER PRIMARY KEY、即 rowid 别名，所以「rowid 升序」= **id 升序**。
+            // 于是「全表扫一遍按 id 升序取每个 tag 的第一条」与 allEnabled.firstOrNull 完全等价。
+            //
+            // 为什么不在上面 groups 遍历里顺手建：那拿到的是**分组 order → 组内 order** 顺序的第一条，
+            // 同一标签并存多条启用配置时会锚到另一个配置项（▶ 试听出声对象、⋮ 删除对象都跟着变）。
+            // 为什么不再单发一次 allEnabled：本机 1800+ 条配置，每行 config 都要反序列化一次，
+            // 那是纯重复的全表开销——上面 groupsPre 已经拿到同一批对象，直接复用实例。
+            groupsPre.flatMap { it.list }
+                .filter { it.isEnabled }
+                .sortedBy { it.id }
+                .forEach { item ->
+                    val tag = (item.config as? TtsConfigurationDTO)?.speechRule?.tag ?: return@forEach
+                    if (tag !in anchorMap) anchorMap[tag] = item
+                }
+            // 插件短名一次查齐（消灭逐行的 getMetaByPluginId N+1）。
+            // 走 getAllMeta()：其 SQL 里 code 是 `'' AS code`，不拉插件 JS 大字段，
+            // 不会重演 09-07 的 CursorWindow OOM。只取本页用得到的插件，避免无谓的宽度计算。
+            //
+            // ⚠️ 取插件 id 要把**锚点表**也并进来，不能只看 pluginMap：行内插件名原先取的是
+            // anchorEntity 的 source.pluginId；而同一个 tag 若并存两条不同插件的启用配置，
+            // 锚点（allEnabled 行序第一条）与 pluginMap（分组序第一条）可能指向不同配置项。
+            // 只按 pluginMap 收集会漏掉锚点那个插件 → 标签行插件名变空。
+            val usedPluginIds = pluginMap.values.toSet() +
+                anchorMap.values.mapNotNull {
+                    ((it.config as? TtsConfigurationDTO)?.source as? PluginTtsSource)?.pluginId
+                }
+            val pluginNameById: Map<String, String> = if (usedPluginIds.isEmpty()) emptyMap() else
+                dbm.pluginDao.getAllMeta()
+                    .asSequence()
+                    .filter { it.pluginId in usedPluginIds }
+                    .mapNotNull { p ->
+                        p.name.limitByDisplayWidth().takeUnless { it.isBlank() }?.let { p.pluginId to it }
+                    }
+                    .toMap()
+            listOf(recs, nameMap, pluginMap, anchorMap, pluginNameById)
         }
         @Suppress("UNCHECKED_CAST")
         voiceNames = loaded[1] as Map<String, String>
         @Suppress("UNCHECKED_CAST")
         tagPlugins = loaded[2] as Map<String, String>
+        @Suppress("UNCHECKED_CAST")
+        anchorByTag = loaded[3] as Map<String, SystemTtsV2>
+        @Suppress("UNCHECKED_CAST")
+        pluginNameById = loaded[4] as Map<String, String>
         // 冻结顺序落位（见 frozenOrder 声明处注释）：
         //   · frozenOrder 为空 = 本页首次加载（或重进页签后重建）→ 直接采用文件顺序；
         //   · 否则按 frozenOrder 里的名字把已有角色捞回原位置，
@@ -755,20 +821,21 @@ fun RoleListScreen(
                     // 发音人配置项（试听/⋮删除配置项的锚点）：按 rec.voice 查启用配置，
                     // 查不到（失效标签）时 ▶/⋮ 相应禁用——▶ 照旧显示但点了无效，
                     // ⋮ 删除项置灰（deleteEnabled=false，与换声弹窗顶部菜单同口径）
-                    val anchorEntity = remember(rec.voice, version) {
-                        dbm.systemTtsV2.allEnabled.firstOrNull { item ->
-                            (item.config as? TtsConfigurationDTO)?.speechRule?.tag == rec.voice
-                        }
-                    }
+                    //
+                    // 12-21 滚动卡顿修：这里原来是 `remember(rec.voice, version) { dbm.systemTtsV2
+                    // .allEnabled.firstOrNull { ... } }`——查表动作被写在组合体里，而 LazyColumn
+                    // 的行**滑出视口就 dispose、滑回重新组合**，于是上下滑动期间主线程被反复
+                    // 拉去做全表查询（1800+ 条配置，每条都要反序列化 config JSON）。remember 的
+                    // key（rec.voice/version）跨行滑入滑出并不保值，挡不住这个开销。
+                    // 现改为查加载链预先建好的 anchorByTag（见其声明处注），行内只剩一次 map 取值。
+                    val anchorEntity = anchorByTag[rec.voice]
                     // 插件名（注释行缀尾；11-10 改按显示宽度 8 = 中文4字/英文8字母，与日志插件牌同口径）
                     // 注意：config 静态类型是 IConfiguration（无 source 字段），
                     // 必须先 as? TtsConfigurationDTO 才能取 source（CI 实锤 :538 Unresolved 'source'）
-                    val pluginNameShort = remember(anchorEntity?.id) {
-                        val src = (anchorEntity?.config as? TtsConfigurationDTO)?.source as? PluginTtsSource
-                        src?.let { dbm.pluginDao.getMetaByPluginId(it.pluginId)?.name }
-                            ?.limitByDisplayWidth()
-                            ?.takeUnless { it.isBlank() }
-                    }
+                    // 同样改为查预建表（原写法每行一次 getMetaByPluginId DB 往返 = N+1）。
+                    val pluginNameShort = (anchorEntity?.config as? TtsConfigurationDTO)
+                        ?.source?.let { it as? PluginTtsSource }
+                        ?.let { pluginNameById[it.pluginId] }
                     RoleRow(
                         rec = rec,
                         voiceName = rec.voiceName.ifBlank { voiceTagText(rec.voice, voiceNames) },
