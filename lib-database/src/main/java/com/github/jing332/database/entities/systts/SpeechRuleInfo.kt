@@ -49,9 +49,8 @@ data class SpeechRuleInfo(
     @androidx.room.Ignore
     var displayName: String = "",
 ) : Parcelable {
-    val mutableTagData: MutableMap<String, String>
-        get() = tagData as MutableMap<String, String>
-
+    // 12-21 复核：原来的 `val mutableTagData get() = tagData as MutableMap` 强转视图已删——
+    // 全仓零调用，留着只会招来「就地 clear() 把别人 Map 改脏」这类事故（本仓真发生过）。
 
     /**
      * 判断tag是否相同

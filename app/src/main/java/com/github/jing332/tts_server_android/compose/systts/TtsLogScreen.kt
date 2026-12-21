@@ -917,18 +917,27 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 12-21 复核：除搜索词外还要盯「加载完了没」——加载期（logUi==null）输入搜索词时
     // displayLogs 还是空的，找不到命中项；logUi 随后发布但 searchQuery 没变，这个 effect
     // 原本不会重跑，跳转就丢了。
-    // ⚠️ key 只能取 `logUi != null` 这个布尔，不能取 logUi 本身：朗读中约 4 次/秒发布新快照，
-    // 取实例会让 effect 反复重启——搜索词非空时每次都重跳「最后一条命中」，把人从手动翻到的
-    // 旧命中处拉回末尾，滚动动画也会被打断重启（12-21 二轮复核指出）。
-    LaunchedEffect(searchQuery, logUi != null) {
+    // ⚠️ 12-21 三轮复核定稿：key 含 logUi（每次发布都重跑），但**同一查询只跳一次**
+    // （lastSearchJumped 去重）。只取布尔 key 的话，已加载完成后再打字，这一跳仍按
+    // 过滤前的旧 displayLogs 算下标，落点多半被钳到最后一条；而完全不判重跳又会让
+    // 朗读中 4 次/秒的发布把人从手动翻到的旧命中处反复拉回末尾、动画被打断重启。
+    var lastSearchJumped by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(searchQuery, logUi) {
         val q = searchQuery.trim()
-        if (q.isNotEmpty()) {
+        if (q.isEmpty()) {
+            // 清空搜索词 → 重输同一个词还能再跳
+            lastSearchJumped = null
+        } else if (lastSearchJumped != q && logUi?.logs === rawDisplayLogs) {
+            // 后半个条件：只在「当前快照就是屏幕上这份列表」时才算下标，避免拿旧列表
+            // 的下标去滚新列表（加载期输入搜索词就是这种：等发布落地再跳）。
             // 11-18：优先跳「正文命中」的最后一处；没有正文命中才退回全部命中
             // 11-28：下标必须按条目反查（见 itemForEntry 注释），不能直接查 logGroups
             val entry = displayLogs.lastOrNull { it.matchesBody(q) }
                 ?: displayLogs.lastOrNull { it.matchesQuery(q) }
             val item = entry?.let { logGroups.itemForEntry(it) } ?: -1
             if (item >= 0) listState.animateScrollToItem(item)
+            // item<0 也记：日志不断流入时不反复空抢滚动（下次靠清空搜索词重置）
+            lastSearchJumped = q
         }
     }
 

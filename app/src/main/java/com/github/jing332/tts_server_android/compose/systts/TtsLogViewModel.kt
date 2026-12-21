@@ -427,7 +427,9 @@ class TtsLogViewModel : ViewModel() {
      * ——那等于整份日志原样返回，正是 12-10 用户报「筛选错误，出来的都是正确的卡」的根因。
      */
     private fun keepWholeFailedCards(input: List<LogEntry>, showDebug: Boolean): List<LogEntry> {
-        if (input.isEmpty()) return input
+        // 12-21 复核：空表也交独立实例——透传 vm 自持的 SnapshotStateList 会让下游
+        // 「列表实例变了没」的判等在原地追加时失效（内容为空时无害，但别留第二种特例）。
+        if (input.isEmpty()) return emptyList()
         val failReqIds = HashSet<String>()
         val failSegKeys = HashSet<String>()
         // 失败行的 (书,章) → 该章内失败行的时间戳（毫秒），给孤儿过程行判 120 秒窗
