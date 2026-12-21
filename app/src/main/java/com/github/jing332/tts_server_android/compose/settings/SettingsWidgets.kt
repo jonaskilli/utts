@@ -93,7 +93,12 @@ internal fun DropdownPreference(
     BasePreferenceWidget(modifier = modifier, icon = icon, onClick = {
         onExpandedChange(true)
     }, title = title, subTitle = subTitle) {
-        // 弹菜单不是「进下一页」：按 10-09 口径（进新页面才出 ›）不出箭头
+        // 12-21 统一口径：点开还有下一层（菜单也算）就带 ›；菜单自身在展开时才渲染
+        Icon(
+            imageVector = Icons.Default.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         AppDropdownMenu(
             modifier = Modifier.align(Alignment.Top),
             expanded = expanded,
@@ -355,9 +360,10 @@ internal fun BasePreferenceWidget(
             if (content != null) {
                 content.invoke(this)
             } else if (onClick != null && showChevron) {
-                // › = 「进下一页」专用指示（10-09 用户定稿：进新页面才加，其他去掉）。
-                // 调用点约定：弹窗行 / 就地动作行传 showChevron = false；
-                // 无 content 且可点又不明示意图的（历史遗留调用点）保持出 › 不动。
+                // › = 「点开之后还有下一层」指示（12-21 用户定稿：新页面或弹窗都算，
+                // 不再限定只给进新页面；取代 10-09「弹窗行不出 ›」的旧口径）。
+                // 调用点约定：只有纯就地动作行（toast / 清缓存 / 跳外部应用，点完没界面可看）
+                // 传 showChevron = false；开关行若点开还有弹窗/页面，用开关 + › 并存。
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowRight,
                     contentDescription = null,

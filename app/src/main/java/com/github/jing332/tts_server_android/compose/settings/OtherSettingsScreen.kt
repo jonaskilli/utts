@@ -54,8 +54,7 @@ internal fun ColumnScope.OtherSettingsScreen(
             }, icon = {
                 Icon(Icons.Default.Info, null)
             },
-            // 弹窗行不出 ›（10-09 口径：进新页面才加）
-            showChevron = false,
+            // 12-21 起弹窗行也带 ›（统一口径：点开还有下一层），由组件默认出
         )
     }
 
@@ -144,8 +143,7 @@ internal fun ColumnScope.OtherSettingsScreen(
             },
             // 底衬不再单独给红：10-10 E 案后全站底衬是中性灰，红图标压灰底本就干净。
             // 危险信号由 error 红的标题 + 图标承担。
-            // 弹确认框不出 ›（10-09 口径：进新页面才加）；同页「清空网页数据」早已同款
-            showChevron = false,
+            // 12-21 起确认框行也带 ›（统一口径：点开还有下一层，确认框也算）
         )
     }
     }

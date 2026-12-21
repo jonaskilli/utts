@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.HideSource
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Key
@@ -226,8 +227,7 @@ fun SettingsScreen() {
                         }
                         Text(stringResource(id = getAppTheme().stringResId) + " · " + mode)
                     },
-                    // 弹窗行不出 ›（10-09 口径：进新页面才加）
-                    showChevron = false,
+                    // 12-21 起弹窗行也带 ›（统一口径：点开还有下一层），由组件默认出
                 )
                 }
 
@@ -296,7 +296,7 @@ fun SettingsScreen() {
                     // （两处同值：密钥/角色数据都挂在 mingwuyan 规则目录下）。
                     // 10-13 补：行尾「启用 N」计数（用户令「设置页的密钥后面也要跟上启用数量」，
                     // 同日改口「要加图标」）——与角色管理页顶栏胶囊同源同款（readPool 条数），
-                    // 池空不显示；showChevron=false 让位给计数（点击进密钥页的语义由整行承担）。
+                    // 池空不显示。12-21 徽章在标题旁，行尾空出后按统一口径恢复 ›。
                     SettingItem(search, "密钥", "key", "密钥管理", "接口") {
                         val poolCount = remember {
                             runCatching {
@@ -307,6 +307,7 @@ fun SettingsScreen() {
                         // 密钥行（10-13 再令「三个地方的密钥都要统一为图一形式…直接用标题改，
                         // 而不是在末尾加」）：徽章搬进标题旁（KeyPoolBadge 三处共用），
                         // 行尾的小钥匙图标+徽章（content 槽）撤；池空=红字「未启用」。
+                        // 12-21 起按统一口径补回 ›（点开密钥管理页；行尾已空出来）。
                         BasePreferenceWidget(
                             onClick = { KeyManagerActivity.start(context, "mingwuyan") },
                             title = {
@@ -317,7 +318,6 @@ fun SettingsScreen() {
                                 }
                             },
                             icon = { Icon(Icons.Default.Key, null) },
-                            showChevron = false,
                         )
                     }
                 }
@@ -364,23 +364,30 @@ fun SettingsScreen() {
                         )
                     },
                     content = {
-                        Switch(
-                            checked = forwarderRunning,
-                            onCheckedChange = null,
-                            modifier = Modifier
-                                .align(Alignment.CenterVertically)
-                                .clickable {
-                                    // 第3项: 与转发器详情页一致, 先写“记忆启动”状态再切换服务,
-                                    // 保证 App/开机重启时按记忆恢复, 而非“一直启动”
-                                    SystemTtsForwarderConfig.isAutoStart.value =
-                                        !SysTtsForwarderService.isRunning
-                                    context.switchSysTtsForwarder()
-                                },
-                            // 未选中轨道中性化（10-13 深夜用户令「未开启的不应该有颜色」）
-                            colors = SwitchDefaults.colors(
-                                uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = forwarderRunning,
+                                onCheckedChange = null,
+                                modifier = Modifier
+                                    .clickable {
+                                        // 第3项: 与转发器详情页一致, 先写“记忆启动”状态再切换服务,
+                                        // 保证 App/开机重启时按记忆恢复, 而非“一直启动”
+                                        SystemTtsForwarderConfig.isAutoStart.value =
+                                            !SysTtsForwarderService.isRunning
+                                        context.switchSysTtsForwarder()
+                                    },
+                                // 未选中轨道中性化（10-13 深夜用户令「未开启的不应该有颜色」）
+                                colors = SwitchDefaults.colors(
+                                    uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
+                                )
                             )
-                        )
+                            // 点整行打开转发器网页弹窗：开关 + ›，与音量/语速/尾音同一口径
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 )
                 }
@@ -392,8 +399,6 @@ fun SettingsScreen() {
                     icon = { Icon(Icons.Default.Lan, null) },
                     title = { Text(stringResource(id = R.string.listen_port)) },
                     subTitle = { Text(forwarderPort.toString()) },
-                    // 弹窗行不出 ›（10-09 口径：进新页面才加）
-                    showChevron = false,
                 )
                 }
 

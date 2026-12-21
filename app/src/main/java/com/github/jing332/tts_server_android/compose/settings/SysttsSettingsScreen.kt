@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RestartAlt
@@ -23,7 +24,6 @@ import androidx.compose.material.icons.filled.StackedLineChart
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
@@ -244,14 +244,13 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
-                // 右侧指示（12-21 用户令）：不用 ›。项目 10-09 定稿「› = 进下一页专用」，
-                // 这一行点开的是弹窗不是新页面，用 › 名不副实；换成推子图标，
-                // 语义是「这里还有参数可调」，与开关（就地开/关）各管一头不打架。
+                // 右侧 ›：12-21 用户定稿「› = 点开还有下一层，新页面或弹窗都算」，
+                // 不再限定「只给进新页面」。同页「全局音频参数」等弹窗行同样带 ›，
+                // 开关（就地开/关）+ ›（点开弹窗）在这行并存，各管一头。
                 Icon(
-                    imageVector = Icons.Default.Tune,
+                    imageVector = Icons.Default.KeyboardArrowRight,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }
@@ -379,12 +378,11 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
-                // 同「音量统一」：弹窗行用推子图标，不用 ›（10-09「› = 进下一页」）
+                // 同「音量统一」：点整行打开弹窗，带 ›
                 Icon(
-                    imageVector = Icons.Default.Tune,
+                    imageVector = Icons.Default.KeyboardArrowRight,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }
@@ -570,12 +568,11 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         uncheckedTrackColor = neutralSwitchUncheckedTrackColor()
                     ),
                 )
-                // 同上：尾音检测点开的是参数弹窗，用推子图标而非 ›
+                // 同上：点整行打开参数弹窗，带 ›
                 Icon(
-                    imageVector = Icons.Default.Tune,
+                    imageVector = Icons.Default.KeyboardArrowRight,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 2.dp),
                 )
             }
         }
@@ -748,7 +745,8 @@ internal fun ColumnScope.SysttsSettingsScreen(
     }
     SettingItem(search, "重试附加", "retry append", "附加文本") {
         // 右侧不再重复第二个值（10-05 用户令）：本来副标题已写「未开启 / 已开启：xxx」，
-        // 行尾又摆同一个值，同一信息两遍；弹窗行不出 ›（10-09 口径：进新页面才加）
+        // 行尾又摆同一个值，同一信息两遍。12-21 起弹窗行也带 ›（点开还有下一层），
+        // 由 BasePreferenceWidget 默认补，不再显式关掉。
         BasePreferenceWidget(
             onClick = { showRetryAppendDialog = true },
             icon = { Icon(Icons.Default.EditNote, null) },
@@ -761,7 +759,6 @@ internal fun ColumnScope.SysttsSettingsScreen(
                         stringResource(id = R.string.retry_append_text_on, retryAppendText)
                 )
             },
-            showChevron = false,
         )
     }
 

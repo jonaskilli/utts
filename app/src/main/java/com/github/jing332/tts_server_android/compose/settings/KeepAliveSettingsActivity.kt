@@ -157,8 +157,7 @@ class KeepAliveSettingsActivity : ComposeActivity() {
                         )
                     },
                     icon = { Icon(Icons.Default.MobileFriendly, null) },
-                    // 弹窗行不出 ›（10-09 口径：进新页面才加）
-                    showChevron = false,
+                    // 12-21 起弹窗行也带 ›（统一口径：点开还有下一层），由组件默认出
                 )
                 }
 
