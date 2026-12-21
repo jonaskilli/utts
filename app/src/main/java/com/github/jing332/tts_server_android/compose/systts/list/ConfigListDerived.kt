@@ -26,20 +26,20 @@ import com.github.jing332.database.entities.systts.JReadConfigMigration
  * hashCode**（audioParams/标签/来源/音频格式），任何增删改/排序/移动/标签/参数改动都会变；
  * 签名命中即整组复用上一轮的树实例与分池结论，Room 全量重发时不陪跑。
  */
-internal class GroupDerivedEntry(
+class GroupDerivedEntry(
     val signature: Long,
     val flattened: List<FlattenedCategoryItem>?,
     val isAdvanced: Boolean,
 )
 
 /** 一次发布用的派生结果：两个池的模型 + groupId → 扁平树（null = 该组无子分组） */
-internal class ConfigListDerived(
+class ConfigListDerived(
     val advanced: List<GroupWithSystemTts>,
     val normal: List<GroupWithSystemTts>,
     val trees: Map<Long, List<FlattenedCategoryItem>?>,
 )
 
-internal object ConfigListDerivedCache {
+object ConfigListDerivedCache {
     /** 逐组内容签名缓存；键 = 分组 id */
     private val cache = java.util.concurrent.ConcurrentHashMap<Long, GroupDerivedEntry>()
 
