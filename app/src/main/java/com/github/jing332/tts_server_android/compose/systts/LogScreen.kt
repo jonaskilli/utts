@@ -2212,9 +2212,21 @@ internal class LogGroups(
                     // 否则一张卡的行会被拆到两个遍、合并结果不稳定。
                     // 无 reqId 的行（规则/系统行）段号本就 <0、走不到合并，取 0 即可。
                     val mergeSess = reqSessOfMerged[e.reqId] ?: 0
+                    // ===== 12-22（用户实报「怎么可能失败×22？每一次只有两次机会」）=====
+                    // 合并键必须带**请求号**。键此前只到「遍→书→章→段→音色→正文」，同段被
+                    // U阅 重提 12 笔时全部撞成一件：
+                    //   · 12 张「原音色失败卡」合成一张，被丢卡的 22 条 ERROR 全搬进保留卡
+                    //     ⇒ 卡头「失败 ×22」；可真实过程每一笔只有 2 次机会（首次 + 1 次重试），
+                    //     卡上最多只能是「失败 ×2」——卡头数字与时间线读出来的次数直接打架。
+                    //   · 12 张「兜底成功卡」同样合成一张，位置沉到最后一笔之后。
+                    // 一笔请求（一个 reqId）＝一次「首次→重试→兜底」的完整过程，合并只允许发生在
+                    // 同一笔请求内部；跨请求一律各留一张，失败次数才不会被跨请求累加。
+                    // 重提噪音本身是 U阅 源头的毛病（12-22 23ea3893 已停同段重提），
+                    // 展示层不靠「合并成一个假次数」去圆。
                     val key = mergeSess.toString() + "\u0000" +
                         e.bookName + "\u0000" + e.chapterTitle + "\u0000" + e.paraIndex +
-                        "\u0000" + e.configId + "\u0000" + e.roleName + "\u0000" + text
+                        "\u0000" + e.configId + "\u0000" + e.roleName + "\u0000" + text +
+                        "\u0000" + e.reqId
                     val prev = lastOfKey.put(key, ri)
                     if (prev == null) continue
                     val prevG = raw[prev] as? Item.Group ?: continue
