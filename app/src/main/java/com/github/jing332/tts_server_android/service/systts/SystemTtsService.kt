@@ -115,6 +115,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          * 服务端在合成被打断时下发这条子行，日志页据此画灰丸「已取消」。
          */
         internal const val CANCEL_CHILD_MARKER = "〖已取消〗"
+        /** 纯符号段/空文本应答的静音长度（毫秒）。见 [emitSilence]。 */
+        private const val SILENCE_MS_FOR_UNSPEAKABLE = 200
         /**
          * 12-06：请求作用域 MDC 的**全部 7 个键**（与 logback pattern 的字段位一一对应）。
          *
@@ -698,8 +700,25 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         val text = request.charSequenceText.toString().trim()
         if (text.isBlank()) {
             logger.debug { "Skip empty text request" }
-            callback.start(16000, AudioFormat.ENCODING_PCM_16BIT, 1)
-            callback.done()
+            emitSilence(callback)
+            return
+        }
+        // ===== 12-22：不可朗读文本闸（纯符号段 / 只剩标签 / 只剩宿主占位符）=====
+        //
+        // 现场（真机 12-22 08:04–09:30，18 笔）：阅读端把纯符号段送进来，正文是
+        //   `<b>…… </b><br><font color="#00FFFF">…`
+        // 剥掉标签一个可读字符都不剩。这种文本没有语义，线路要么回空音频
+        //（「阶段=音频；没有返回音频」），要么回一段空响；阅读端把两者都当**失败**
+        // ⇒ 重试 ⇒ 兜底音色 ⇒ 对着「……」念出兜底声音 ⇒ 同一段被反复重提（日志页的
+        // 重试/兜底/乱序卡就是从这里长出来的）。
+        //
+        // 这里给**真静音 PCM**而不是空回调：0 字节音频会被阅读端再次判成「没有返回音频」，
+        // 等于把失败换了个地方发生（10-12 静音占位被当成品缓存、12-08 又反向删除，都是这个坑）。
+        // 不走线路 ⇒ 不计失败、不触发重试、不走兜底；日志只留一行裸行，不产生请求卡。
+        // 判据与阅读端 AppPattern.isNotReadAloud 同口径（两边各一份，见 UnspeakableText 注释）。
+        if (UnspeakableText.isUnspeakable(text)) {
+            logI("纯符号段，静音跳过（不发线路）：${text.take(40)}")
+            emitSilence(callback)
             return
         }
 
@@ -1150,6 +1169,25 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     private fun logD(msg: String) = logger.debug(msg)
+
+    /**
+     * 不可朗读/空文本的静音应答。
+     *
+     * 必须给**真 PCM**：`start()` 后直接 `done()`（0 字节音轨）会被阅读端当成
+     * 「没有返回音频」，触发重试与兜底音色——那正是这道闸要消掉的行为
+     *（真机实证：纯符号段 18 笔请求全部这样白跑）。
+     * 阅读端对纯符号段的合法产物本来就是静音文件（`createSilentSound`），
+     * 这里给 200ms 静音，与它的口径一致。
+     */
+    private fun emitSilence(callback: android.speech.tts.SynthesisCallback) {
+        val sampleRate = 16000
+        val samples = sampleRate * SILENCE_MS_FOR_UNSPEAKABLE / 1000
+        runCatching {
+            callback.start(sampleRate, AudioFormat.ENCODING_PCM_16BIT, 1)
+            callback.audioAvailable(ByteArray(samples * 2))
+        }.onFailure { logW("静音应答失败: ${it.message}") }
+        runCatching { callback.done() }
+    }
     private fun logI(msg: String) = logger.info(msg)
     private fun logW(msg: String) = logger.warn(msg)
     private fun logE(msg: String, throwable: Throwable? = null) {
