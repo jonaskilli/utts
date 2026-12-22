@@ -9,6 +9,7 @@ import com.github.jing332.database.entities.systts.source.TextToSpeechSource
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
+import com.github.jing332.tts.speed.SpeedText
 import com.github.jing332.tts.speech.EngineState
 import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import kotlinx.coroutines.CancellationException
@@ -192,6 +193,8 @@ object TaggedTtsPreviewPlayer {
                     audioPlayer.setPcmGain(loudnessGain, composedVolume)
 
                     // 11-10 用户令：混响整体下线（试听链不再解码重混，直接播原始音频）
+                    // 12-22 试听标定：与 AuditionDialog 同一思路，播完量一次原始语速。
+                    audioPlayer.resetSpeedSampling()
                     if (resolved.configuration.shouldDecode() && !declaredPcm) {
                         audible = true
                         _state.value = PreviewState.PLAYING
@@ -207,6 +210,14 @@ object TaggedTtsPreviewPlayer {
                         audible = true
                         _state.value = PreviewState.PLAYING
                         audioPlayer.play(bytes, sampleRate, composedSpeed, 1f, composedPitch)
+                    }
+                    // 播完入库（play 挂起，返回即播完）；直通路径量到 0 时跳过。
+                    val seenSeconds = audioPlayer.sampledActiveSeconds()
+                    if (seenSeconds > 0f) {
+                        val chars = SpeedText.countEffectiveChars(text)
+                        if (chars > 0) {
+                            SpeakerSpeedManager.recordMeasured(resolved.configuration, chars, seenSeconds)
+                        }
                     }
                 } catch (e: ActiveTimeoutException) {
                     // 合成真超时（10-05 修：它属于 CancellationException 子类，原先被

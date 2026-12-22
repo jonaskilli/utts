@@ -50,6 +50,7 @@ import com.github.jing332.tts.localPlaybackParamsFor
 import com.github.jing332.tts.SpeakerRateComposer
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
+import com.github.jing332.tts.speed.SpeedText
 import com.github.jing332.tts.resolveTtsPlayback
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
 import com.github.jing332.tts.speech.EngineState
@@ -261,6 +262,12 @@ fun AuditionDialog(
                     // 音量已全部由 setPcmGain 施加；ExoPlayer 的 volume 只保留 1.0（该参数只能衰减）
                     val localVolume = 1f
 
+                    // 12-22 试听标定：试听放的就是正式朗读要用的那段音频，
+                    // 播完顺手量一次语速，等于在配角色时提前把发音人标定好。
+                    // 采样器挂在 Exo 处理链最前端（Sonic 变速之前），量到的是**原始语速**，
+                    // 与 DefaultResultProcessor 口径一致；裸 PCM 直通 AudioTrack 的那条
+                    // 不经过处理链，量到 0，下面 sec>0 的判断会跳过。
+                    audioPlayer.resetSpeedSampling()
                     if (config.shouldDecode() && !declaredPcm)
                         audioPlayer.play(audio, localSpeed, localVolume, localPitch)
                     else
@@ -270,6 +277,15 @@ fun AuditionDialog(
                             if (declaredPcm) bridgePcmFormat!!.sampleRate else config.audioFormat.sampleRate,
                             localSpeed, localVolume, localPitch
                         )
+                    // 播完（play 是挂起函数，返回即播完）读这次的有声时长入库。
+                    // reqId 留空：每次试听都是不同音频，重复计是应该的。
+                    val seenSeconds = audioPlayer.sampledActiveSeconds()
+                    if (seenSeconds > 0f) {
+                        val chars = SpeedText.countEffectiveChars(text)
+                        if (chars > 0) {
+                            SpeakerSpeedManager.recordMeasured(config, chars, seenSeconds)
+                        }
+                    }
                 }
                 withContext(Dispatchers.Main) {
                     if (autoDismiss) onDismissRequest()
