@@ -1220,14 +1220,33 @@ object SpeakerSpeedManager {
                 cachedStats = linkedMapOf()
                 return@runCatching
             }
-            cachedStats = parse(root)
+            val parsed = parse(root)
+            cachedStats = parsed.stats
+            // 与响度侧同一根因：键迁移只改内存、不写回，磁盘上还是老键 `plugin|<插件ID>|<音色>`，
+            // 于是每次启动都整表迁移一遍、再打一条同样的 "speed stats: key migrated" 日志。
+            // 迁移发生时就落盘，老键随之消失，这条日志只在真正迁移的那一次出现。
+            // synchronized 可重入：从 stats()/init() 进来时不会死锁。
+            if (parsed.migrated > 0 || parsed.merged > 0 || parsed.dropped > 0) {
+                // 写回失败不能连累内存表：外层 runCatching 一旦捕获，会把刚解析出来的
+                // 学习数据整表作废（onFailure 里 cachedStats = 空），等于为了迁键丢数据。
+                runCatching { synchronized(lock) { persistLocked() } }
+                    .onFailure { logger.warn(it) { "speed stats writeback after key migration failed" } }
+            }
         }.onFailure {
             logger.warn(it) { "speed load from file failed" }
             cachedStats = linkedMapOf()
         }
     }
 
-    private fun parse(root: JSONObject): MutableMap<String, SpeedStat> {
+    /** parse 的产物：内存表 + 本次真正发生的迁移计数（> 0 就要把结果写回文件）。 */
+    private class ParsedSpeedStats(
+        val stats: MutableMap<String, SpeedStat>,
+        val migrated: Int,
+        val merged: Int,
+        val dropped: Int,
+    )
+
+    private fun parse(root: JSONObject): ParsedSpeedStats {
         val result = linkedMapOf<String, SpeedStat>()
         var staleDropped = 0
         var migrated = 0
@@ -1301,7 +1320,7 @@ object SpeakerSpeedManager {
                         "$merged merged (plugin id no longer part of the key)"
             }
         }
-        return result
+        return ParsedSpeedStats(result, migrated, merged, staleDropped)
     }
 
     /**

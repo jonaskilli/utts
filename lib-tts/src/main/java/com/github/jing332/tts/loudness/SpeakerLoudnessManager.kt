@@ -319,7 +319,7 @@ object SpeakerLoudnessManager {
      * 安全约束：
      * - 只有**同插件已学发音人 ≥ [WARMUP_MIN_SIBLINGS] 个**才预热，单个样本不算「均值」。
      * - 预热同样受 [MAX_GAIN_DB] 量程约束，不会因先验而超量放大。
-     * - 局部/系统 TTS 不走插件分组（[speakerKey] 前缀不是 plugin|），行为不变。
+     * - 局部/系统 TTS 不走插件分组（[SpeakerKeys.pluginIdOf] 对非插件返回空串），行为不变。
      *
      * @param config 当前 TTS 配置
      * @return 增益信息；learned=false 表示用的是先验（或完全没有先验时按 1.0）
@@ -754,18 +754,38 @@ object SpeakerLoudnessManager {
                 cachedStats = linkedMapOf()
                 return@runCatching
             }
-            cachedStats = parse(root)
+            val parsed = parse(root)
+            cachedStats = parsed.stats
+            // 只要这次读档改动了表（迁键 / 合并同音色 / 剔除退化记录），就当场写回。
+            // 只改内存的话，磁盘文件里还是老键 `plugin|<插件ID>|<音色>`，下次启动又整表
+            // 迁移一遍、再打一模一样的日志（用户 12-22：「都已经变过了就没必要出现」——
+            // 根因就是从来没落盘）。写回后老键消失，这些日志只出现真正变过的那一次。
+            // synchronized 可重入：从 stats()/init() 进来时不会死锁。
+            if (parsed.migrated > 0 || parsed.merged > 0 || parsed.dropped > 0) {
+                // 写回失败不能连累内存表：外层 runCatching 一旦捕获，会把刚解析出来的
+                // 学习数据整表作废（onFailure 里 cachedStats = 空），等于为了迁键丢数据。
+                runCatching { synchronized(lock) { persistLocked() } }
+                    .onFailure { logger.warn(it) { "loudness stats writeback after key migration failed" } }
+            }
         }.onFailure {
             logger.warn(it) { "loudness load from file failed" }
             cachedStats = linkedMapOf()
         }
     }
 
+    /** parse 的产物：内存表 + 本次真正发生的迁移计数（> 0 就要把结果写回文件）。 */
+    private class ParsedStats(
+        val stats: MutableMap<String, LoudnessStat>,
+        val migrated: Int,
+        val merged: Int,
+        val dropped: Int,
+    )
+
     /**
      * 解析已打开的 JSON root。只读中文易读格式；版本闸门已在 [loadFromFileLocked] 做过，
      * 因此这里不再兼容旧英文格式（旧格式一律走版本不符作废路径）。
      */
-    private fun parse(root: JSONObject): MutableMap<String, LoudnessStat> {
+    private fun parse(root: JSONObject): ParsedStats {
         val result = linkedMapOf<String, LoudnessStat>()
         var staleDropped = 0
         var migrated = 0
@@ -820,7 +840,7 @@ object SpeakerLoudnessManager {
                         "$merged merged (plugin id no longer part of the key)"
             }
         }
-        return result
+        return ParsedStats(result, migrated, merged, staleDropped)
     }
 
     /**
