@@ -531,6 +531,11 @@ object SpeakerSpeedManager {
          * v5 之前的旧数据没有这个字段 ⇒ 走 schema 升级重学路径。
          */
         val rawSamples: List<RawSample> = emptyList(),
+        /**
+         * 该音色所属插件 ID（12-22 起主键只留音色标识，插件 ID 降级成字段，
+         * 只服务排障与按插件分组展示）。
+         */
+        val pluginId: String = "",
     ) {
         /** 当前采用的语速 = 样本中位数（天然抗个别离群/虚高读数） */
         val charsPerSec: Float = medianOf(samples)
@@ -617,8 +622,9 @@ object SpeakerSpeedManager {
             return SpeedInfo(speakerKey(config), user, false)
         }
         val key = speakerKey(config)
+        val pluginId = SpeakerKeys.pluginIdOf(config)
         val stat = stats()[key]
-        val pluginCps = coherentPluginCps(key)
+        val pluginCps = coherentPluginCps(pluginId)
         val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }
         if (effectiveCps == null || effectiveCps <= 0f) {
             // 该发音人没学过、同插件也没有可用的兄弟读数：不猜，按原始语速播。
@@ -628,7 +634,7 @@ object SpeakerSpeedManager {
         // 12-07 复核修正：pluginCps 来自**别人的**读数且插件内只有它一个样本时，
         // 「插件内一致」这个前提无法验证（单样本极差恒为 0）⇒ 半强度使用。
         // 该发音人自己学过（stat != null）时不衰减：此时 pluginCps 就是它自己的值。
-        if (stat == null && pluginSampleCount(key) < 2) {
+        if (stat == null && pluginSampleCount(pluginId) < 2) {
             flatten = 1f + (flatten - 1f) * PRIOR_DAMP_SINGLE
         }
         return SpeedInfo(key, flatten * user, stat != null)
@@ -639,19 +645,22 @@ object SpeakerSpeedManager {
      * 插件基准的判定见 [coherentPluginCps]（≥[WARMUP_MIN_SIBLINGS] 个音色；
      * 只有 1 个时无法验证一致性，由 [speedFor] 半强度使用）。
      */
-    private fun effectiveCpsFor(key: String, stat: SpeedStat?): Float? {
-        val pluginCps = coherentPluginCps(key)
+    private fun effectiveCpsFor(pluginId: String, stat: SpeedStat?): Float? {
+        val pluginCps = coherentPluginCps(pluginId)
         if (pluginCps != null) return pluginCps
         return stat?.charsPerSec?.takeIf { it > 0f }
     }
 
-    /** 同插件已学音色数（含自己），用于判断插件基准是否经过「极差」校验 */
-    private fun pluginSampleCount(key: String): Int {
-        if (!key.startsWith("plugin|")) return 0
-        val prefix = key.substringBeforeLast('|') + "|"
+    /**
+     * 同插件已学音色数（含自己），用于判断插件基准是否经过「极差」校验。
+     *
+     * 12-22：插件 ID 不进主键了，改按记录的 [SpeedStat.pluginId] 字段分组。
+     */
+    private fun pluginSampleCount(pluginId: String): Int {
+        if (pluginId.isBlank()) return 0
         var n = 0
-        for ((k, v) in stats()) {
-            if (k.startsWith(prefix) && v.charsPerSec > 0f) n++
+        for (v in stats().values) {
+            if (v.pluginId == pluginId && v.charsPerSec > 0f) n++
         }
         return n
     }
@@ -666,12 +675,11 @@ object SpeakerSpeedManager {
      * ⚠️ 极差判据**至少要有 2 个样本才有判别力**（1 个样本 max-min 恒为 0）。
      * 所以只有 1 个兄弟时本函数仍会返回该单值，但调用侧 [speedFor] 会把它折半使用。
      */
-    private fun coherentPluginCps(key: String): Float? {
-        if (!key.startsWith("plugin|")) return null
-        val prefix = key.substringBeforeLast('|') + "|"
+    private fun coherentPluginCps(pluginId: String): Float? {
+        if (pluginId.isBlank()) return null
         val medians = ArrayList<Float>()
-        for ((k, v) in stats()) {
-            if (!k.startsWith(prefix)) continue
+        for (v in stats().values) {
+            if (v.pluginId != pluginId) continue
             val m = v.charsPerSec
             if (m > 0f) medians.add(m)
         }
@@ -820,7 +828,8 @@ object SpeakerSpeedManager {
     ) {
         // 标点停顿补偿只用于**诊断日志**（标点数 × 插件系数），不再参与入库语速。
         // 下限保护：不能把时长扣成负数或过小。
-        val pauseSec = (pauseMarks * pauseSecondsPerMark(key)).coerceAtMost(voicedSeconds - 0.5f)
+        val pauseSec = (pauseMarks * pauseSecondsPerMark(SpeakerKeys.pluginIdOf(config)))
+            .coerceAtMost(voicedSeconds - 0.5f)
         val pureVoiced = (voicedSeconds - pauseSec).coerceAtLeast(0.5f)
         // 12-08 口径：voicedSeconds 已是**活跃帧总时长**（不含气口与静音垫，见
         // SpeedSamplingAudioProcessor.activeSeconds），入库语速 = 字数 ÷ 该时长，
@@ -849,6 +858,7 @@ object SpeakerSpeedManager {
             charsPerSec = cps,
             displayName = displayNameOf(config),
             raw = RawSample(chars = chars, voicedSeconds = voicedSeconds, pauseMarks = pauseMarks),
+            pluginId = SpeakerKeys.pluginIdOf(config),
         )
     }
 
@@ -907,9 +917,8 @@ object SpeakerSpeedManager {
      * 拟合结果每次读取时现算（样本最多 12 条/音色，插件内音色数有限，开销可忽略），
      * 不落盘——避免多一份需要维护状态、也不会出现「拟合值与样本不一致」的脏数据。
      */
-    private fun pauseSecondsPerMark(speakerKey: String): Float {
-        if (!speakerKey.startsWith("plugin|")) return DEFAULT_PAUSE_PER_MARK
-        val pluginId = speakerKey.split('|').getOrNull(1) ?: return DEFAULT_PAUSE_PER_MARK
+    private fun pauseSecondsPerMark(pluginId: String): Float {
+        if (pluginId.isBlank()) return DEFAULT_PAUSE_PER_MARK
         // ⚠️ 自学习**暂时禁用**（12-07 深夜实测证伪，详见 [fittedPauseForPlugin] 注释）。
         // 曾写成 `fittedPauseForPlugin(pluginId)?.let { return it }`，
         // 但用本会话真实数据验证：讯飞拟合 1.572、千问 1.334、悦读 1.357，
@@ -972,8 +981,9 @@ object SpeakerSpeedManager {
         val all = synchronized(lock) { stats() }
         // 收集该插件下所有音色的原始样本
         val perVoice = ArrayList<List<RawSample>>()
-        for ((k, stat) in all) {
-            if (!k.startsWith("plugin|$pluginId|")) continue
+        for (stat in all.values) {
+            // 12-22：插件 ID 已不在主键里，按记录的 pluginId 字段分组
+            if (stat.pluginId != pluginId) continue
             if (stat.rawSamples.size >= 2) perVoice.add(stat.rawSamples)
         }
         if (perVoice.isEmpty()) return null
@@ -1027,7 +1037,7 @@ object SpeakerSpeedManager {
     fun flattenGainFor(config: TtsConfiguration?): Float? {
         if (config == null) return null
         val key = speakerKey(config)
-        val cps = effectiveCpsFor(key, stats()[key]) ?: return null
+        val cps = effectiveCpsFor(SpeakerKeys.pluginIdOf(config), stats()[key]) ?: return null
         return deadBandGain(cps)
     }
 
@@ -1035,7 +1045,7 @@ object SpeakerSpeedManager {
     fun measuredCharsPerSec(config: TtsConfiguration?): Float? {
         if (config == null) return null
         val key = speakerKey(config)
-        return effectiveCpsFor(key, stats()[key])
+        return effectiveCpsFor(SpeakerKeys.pluginIdOf(config), stats()[key])
     }
 
     private fun recordLocked(
@@ -1043,6 +1053,7 @@ object SpeakerSpeedManager {
         charsPerSec: Float,
         displayName: String,
         raw: RawSample? = null,
+        pluginId: String = "",
     ) {
         synchronized(lock) {
             val map = stats().toMutableMap()
@@ -1070,8 +1081,8 @@ object SpeakerSpeedManager {
             // displayName 会在两个名字间来回翻转 ⇒ 每段刷一条 WARN，但那不是坍缩。
             // 判据必须同时满足「voice 段是不带 # 的退化占位串」才告警。
             val prevName = old?.displayName.orEmpty()
-            val voicePart = key.substringAfterLast('|', "")
-            if (SpeakerKeys.isDegenerateVoicePart(voicePart) &&
+            // 12-22：key 已只剩音色标识本身，直接判即可（旧格式由 SpeakerKeys 统一剥前缀）。
+            if (SpeakerKeys.isDegenerateVoicePart(key) &&
                 prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName
             ) {
                 logger.warn {
@@ -1093,6 +1104,7 @@ object SpeakerSpeedManager {
                 updatedAt = System.currentTimeMillis(),
                 displayName = displayName.takeIf { it.isNotBlank() } ?: old?.displayName ?: "",
                 rawSamples = newRaw,
+                pluginId = pluginId.takeIf { it.isNotBlank() } ?: old?.pluginId ?: "",
             )
             cachedStats = trimLocked(map)
             persistLocked()
@@ -1168,15 +1180,23 @@ object SpeakerSpeedManager {
     private fun parse(root: JSONObject): MutableMap<String, SpeedStat> {
         val result = linkedMapOf<String, SpeedStat>()
         var staleDropped = 0
+        var migrated = 0
+        var merged = 0
         root.keys().forEach { key ->
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
-            val inner = obj.optString("_内部key", "").takeIf { it.isNotBlank() } ?: return@forEach
+            val rawKey = obj.optString("_内部key", "").takeIf { it.isNotBlank() } ?: return@forEach
             // 12-09：同响度侧，丢掉音色标识退化的历史记录（键兜底上线后这类 key 再也拼不出来）。
-            if (SpeakerKeys.isStaleKey(inner)) {
+            if (SpeakerKeys.isStaleKey(rawKey)) {
                 staleDropped++
                 return@forEach
             }
+            // 12-22 迁移：旧格式 `plugin|<插件ID>|<音色标识>` → 主键只留音色标识，
+            // 插件 ID 降级成 [SpeedStat.pluginId] 字段（供同插件基准分组，见 [coherentPluginCps]）。
+            // 不升 SCHEMA_VERSION：升版会整表作废重学。
+            val speakerKeyOfRecord = SpeakerKeys.voiceOfAny(rawKey)
+            val pluginIdOfRecord = obj.optString("_插件", "")
+                .ifBlank { SpeakerKeys.pluginIdOfAny(rawKey) }
             // 样本 = 活跃帧语速（字数 ÷ 活跃帧时长，**不扣**标点停顿；12-09 复核订正旧注释）。
             // 读取端保留对旧「语速」单值的容错（正常不会走到：版本不符时整个文件已作废）。
             val arr = obj.optJSONArray("样本")
@@ -1205,18 +1225,59 @@ object SpeakerSpeedManager {
                     if (ch > 0 && vo > 0f) raw.add(RawSample(ch, vo, mk))
                 }
             }
-            result[inner] = SpeedStat(
+            val fresh = SpeedStat(
                 count = obj.optInt("学习次数", 0),
                 samples = samples,
                 updatedAt = obj.optLong("_更新时间戳", 0L),
                 displayName = obj.optString("发音人", ""),
                 rawSamples = raw,
+                pluginId = pluginIdOfRecord,
             )
+            val old = result[speakerKeyOfRecord]
+            if (old == null) {
+                result[speakerKeyOfRecord] = fresh
+                if (SpeakerKeys.isLegacyKey(rawKey)) migrated++
+            } else {
+                result[speakerKeyOfRecord] = mergeSameVoice(old, fresh)
+                merged++
+            }
         }
         if (staleDropped > 0) {
             logger.info { "speed stats: dropped $staleDropped stale record(s) with degenerate voice id" }
         }
+        if (migrated > 0 || merged > 0) {
+            logger.info {
+                "speed stats: key migrated to voice-only, $migrated record(s) converted, " +
+                        "$merged merged (plugin id no longer part of the key)"
+            }
+        }
         return result
+    }
+
+    /**
+     * 同一音色的两条记录合并（12-22 键迁移专用：老格式下不同插件 ID 会把同一音色劈成两条）。
+     *
+     * 样本按时间顺序拼接、只保留最近 [MAX_SAMPLE_BUFFER] 条；原始三元组与样本等长同步截断
+     * （[SpeedStat.rawSamples] 的注释写明两者必须等长）。
+     */
+    private fun mergeSameVoice(a: SpeedStat, b: SpeedStat): SpeedStat {
+        val newer = if (b.updatedAt >= a.updatedAt) b else a
+        val merged = ArrayList<Float>(a.samples.size + b.samples.size)
+        merged.addAll(a.samples)
+        merged.addAll(b.samples)
+        while (merged.size > MAX_SAMPLE_BUFFER) merged.removeAt(0)
+        val mergedRaw = ArrayList<RawSample>(a.rawSamples.size + b.rawSamples.size)
+        mergedRaw.addAll(a.rawSamples)
+        mergedRaw.addAll(b.rawSamples)
+        while (mergedRaw.size > merged.size) mergedRaw.removeAt(0)
+        return SpeedStat(
+            count = (a.count + b.count).coerceAtMost(9999),
+            samples = merged,
+            updatedAt = maxOf(a.updatedAt, b.updatedAt),
+            displayName = newer.displayName,
+            rawSamples = mergedRaw,
+            pluginId = newer.pluginId,
+        )
     }
 
     private fun persistLocked() {
@@ -1233,7 +1294,7 @@ object SpeakerSpeedManager {
             cachedStats.forEach { (key, stat) ->
                 val displayKey = buildDisplayKey(stat.displayName, key)
                 root.put(displayKey, JSONObject().apply {
-                    put("发音人", stat.displayName.ifBlank { key.substringAfterLast('|') })
+                    put("发音人", stat.displayName.ifBlank { SpeakerKeys.voiceOfAny(key) })
                     put("学习次数", stat.count)
                     put("语速", "%.2f 字/秒".format(Locale.US, stat.charsPerSec))
                     put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
@@ -1261,7 +1322,10 @@ object SpeakerSpeedManager {
                         }
                     })
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
+                    // 内部 key＝音色标识（12-22 起不含插件 ID），用于重启后重建 speakerKey 映射
                     put("_内部key", key)
+                    // 插件 ID 只作参考/分组（同插件基准见 coherentPluginCps），空值不写
+                    if (stat.pluginId.isNotBlank()) put("_插件", stat.pluginId)
                     put("_更新时间戳", stat.updatedAt)
                 })
             }
@@ -1278,8 +1342,8 @@ object SpeakerSpeedManager {
 
     /** 顶层展示 key：优先 displayName，重名时带 voice 后缀区分 */
     private fun buildDisplayKey(displayName: String, speakerKey: String): String {
-        val voice = speakerKey.substringAfterLast('|')
-        return if (displayName.isBlank()) voice.ifBlank { speakerKey }
+        val voice = SpeakerKeys.voiceOfAny(speakerKey)
+        return if (displayName.isBlank()) voice
         else "$displayName ($voice)"
     }
 }

@@ -226,6 +226,8 @@ object SpeakerLoudnessManager {
     /**
      * 内部统计：保留 dB 等数值用于增益计算。
      * [displayName] 为用户可见发音人名，写文件时作为顶层 key 展示。
+     * [pluginId] 是该音色所属插件（12-22 起主键只留音色标识，插件 ID 降级成字段，
+     * 只服务「同插件兄弟先验」与排障展示——插件改 ID 不再让学习记录变孤儿）。
      */
     private data class LoudnessStat(
         val count: Int,
@@ -235,6 +237,7 @@ object SpeakerLoudnessManager {
         val voicedRatio: Float,
         val updatedAt: Long,
         val displayName: String = "",
+        val pluginId: String = "",
     )
 
     private data class AudioAnalysis(
@@ -331,7 +334,7 @@ object SpeakerLoudnessManager {
             // 冷启动：该发音人还没有任何样本。
             // 先用同插件已学发音人的均值作先验（见上方「同插件均值预热」注释），
             // 没有足够兄弟样本时才退回 1.0（不猜）。本段播完就开始按自己的真实值学习。
-            val priorDb = siblingLoudnessPriorDb(key)
+            val priorDb = siblingLoudnessPriorDb(SpeakerKeys.pluginIdOf(config), key)
             if (priorDb == null || !priorDb.isFinite()) {
                 return LoudnessInfo(key, 1f, false)
             }
@@ -346,13 +349,13 @@ object SpeakerLoudnessManager {
         // 旧算法直接把它当均值 ⇒ 第 2 句吃 -3.7 dB，原始 -17.0 的句子被打到 -20.7 dB（听感「没拉高」）；
         // 收缩后第 2 句估计值 -14.9 dB ⇒ 只吃 -2.1 dB，同一句落到 -19.1 dB。
         // 注意：**不是延后生效**——第 1 句仍然立刻按先验施加增益，这里只是让后续几段的估计更稳。
-        val estDb = shrinkTowardSiblingPrior(key, measuredDb, stat.count)
+        val estDb = shrinkTowardSiblingPrior(key, SpeakerKeys.pluginIdOf(config), measuredDb, stat.count)
         var correctionDb = (targetDb() - estDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
 
         // 没有兄弟先验时（新插件/首个音色）退化成「单样本直采」：只施加一部分纠正。
         // 依据：单样本残差实测 P90 3.3 dB，全强度会把一次性异常误差原样带进播放；
         // 第 2 段起（count≥2）恢复全强度，所以仍在前几句内收敛，不牺牲「早拉」。
-        if (stat.count <= 1 && siblingLoudnessPriorDb(key) == null) {
+        if (stat.count <= 1 && siblingLoudnessPriorDb(SpeakerKeys.pluginIdOf(config), key) == null) {
             correctionDb *= FIRST_SAMPLE_CONFIDENCE
         }
 
@@ -370,8 +373,13 @@ object SpeakerLoudnessManager {
      * - 先验权重 [PRIOR_SHRINK_WEIGHT] = 2 ⇒ 1 个样本时自身只占 1/3、2 个占 1/2、5 个占 5/7，
      *   样本攒够后先验自动淡出，不会长期压制真实差异。
      */
-    private fun shrinkTowardSiblingPrior(key: String, measuredDb: Float, count: Int): Float {
-        val prior = siblingLoudnessPriorDb(key) ?: return measuredDb
+    private fun shrinkTowardSiblingPrior(
+        key: String,
+        pluginId: String,
+        measuredDb: Float,
+        count: Int,
+    ): Float {
+        val prior = siblingLoudnessPriorDb(pluginId, key) ?: return measuredDb
         val w = count.coerceAtMost(MAX_AVERAGE_WEIGHT).toFloat()
         return (measuredDb * w + prior * PRIOR_SHRINK_WEIGHT) / (w + PRIOR_SHRINK_WEIGHT)
     }
@@ -379,23 +387,22 @@ object SpeakerLoudnessManager {
     /**
      * 同插件已学发音人的响度均值（dBFS）；不足 [WARMUP_MIN_SIBLINGS] 个时返回 null。
      *
-     * 只对插件型发音人生效（key 形如 `plugin|插件ID|发音人ID`），
-     * 本地/系统 TTS 返回 null（行为与改动前一致）。
+     * 只对插件型发音人生效（[pluginId] 非空），本地/系统 TTS 返回 null（行为与改动前一致）。
      *
-     * 实现细节：按 key 前缀 `plugin|<pluginId>|` 聚合，**排除自己**——
+     * 实现细节（12-22 起）：按记录的 [LoudnessStat.pluginId] 字段聚合，**排除自己**——
+     * 插件 ID 已不进主键（见 [SpeakerKeys]），所以不能再靠 key 前缀分组；
      * 冷启动时自己不可能已在表里，但保留排除逻辑可防未来有人在半学状态下复用。
      * 用算术平均而非中位数：同插件音色差异实测仅 1.1 dB，样本通常只有 2~4 个，
      * 均值对小数样本更稳（中位数在 2 个样本时等于两者中点，没有额外收益）。
      */
-    private fun siblingLoudnessPriorDb(key: String): Float? {
-        if (!key.startsWith("plugin|")) return null
-        val prefix = key.substringBeforeLast('|') + "|"
+    private fun siblingLoudnessPriorDb(pluginId: String, key: String): Float? {
+        if (pluginId.isBlank()) return null
         var sum = 0f
         var n = 0
         // 用显式 for 而不是 forEach + return@forEach：后者依赖标签的隐式作用域，
         // 在本仓历史上出过「以为跳过一项、实际直接返回整个函数」的误读，显式循环不留歧义。
         for ((k, v) in stats()) {
-            if (k == key || !k.startsWith(prefix)) continue
+            if (k == key || v.pluginId != pluginId) continue
             val db = v.dbForGain()
             if (!db.isFinite()) continue
             sum += db
@@ -495,6 +502,7 @@ object SpeakerLoudnessManager {
                 peak = analysis.peak,
                 voicedRatio = analysis.voicedRatio,
                 displayName = config?.speechInfo?.displayName.orEmpty(),
+                pluginId = SpeakerKeys.pluginIdOf(config),
             )
         } finally {
             synchronized(lock) { analyzingKeys.remove(key) }
@@ -526,6 +534,7 @@ object SpeakerLoudnessManager {
                 peak = result.peak,
                 voicedRatio = voicedRatio,
                 displayName = config?.speechInfo?.displayName.orEmpty(),
+                pluginId = SpeakerKeys.pluginIdOf(config),
             )
         } finally {
             synchronized(lock) { analyzingKeys.remove(key) }
@@ -561,6 +570,7 @@ object SpeakerLoudnessManager {
                 peak = peak,
                 voicedRatio = voiceRatio.coerceIn(0f, 1f),
                 displayName = config?.speechInfo?.displayName.orEmpty(),
+                pluginId = SpeakerKeys.pluginIdOf(config),
             )
         } finally {
             synchronized(lock) { analyzingKeys.remove(key) }
@@ -582,6 +592,7 @@ object SpeakerLoudnessManager {
         peak: Float,
         voicedRatio: Float,
         displayName: String,
+        pluginId: String,
     ) {
         synchronized(lock) {
             val map = stats().toMutableMap()
@@ -610,8 +621,8 @@ object SpeakerLoudnessManager {
             // 真正的坍缩（12-09 火山翻译那次）是 voice 退化成 `custom`，四个音色混成一条。
             // ⇒ 判据必须同时满足「voice 段是占位串」，否则真实 ID 的多配置共用会被误报。
             val prevName = old?.displayName.orEmpty()
-            val voicePart = key.substringAfterLast('|', "")
-            val degenerate = SpeakerKeys.isDegenerateVoicePart(voicePart)
+            // 12-22：key 已只剩音色标识本身，直接判即可（旧格式由 SpeakerKeys 统一剥前缀）。
+            val degenerate = SpeakerKeys.isDegenerateVoicePart(key)
             if (degenerate && prevName.isNotBlank() && displayName.isNotBlank() && prevName != displayName) {
                 logger.warn {
                     "发音人key坍缩嫌疑：key=$key 已有发音人=$prevName，本次写入=$displayName" +
@@ -627,6 +638,8 @@ object SpeakerLoudnessManager {
                 voicedRatio = voicedAvg.coerceIn(0f, 1f),
                 updatedAt = System.currentTimeMillis(),
                 displayName = displayName.takeIf { it.isNotBlank() } ?: old?.displayName ?: "",
+                // 插件 ID 变了只更新字段，不影响主键认领；空值不覆盖已有值。
+                pluginId = pluginId.takeIf { it.isNotBlank() } ?: old?.pluginId ?: "",
             )
             cachedStats = trimLocked(map)
             persistLocked()
@@ -755,6 +768,8 @@ object SpeakerLoudnessManager {
     private fun parse(root: JSONObject): MutableMap<String, LoudnessStat> {
         val result = linkedMapOf<String, LoudnessStat>()
         var staleDropped = 0
+        var migrated = 0
+        var merged = 0
         root.keys().forEach { key ->
             if (key == FILE_SCHEMA_KEY) return@forEach
             val obj = root.optJSONObject(key) ?: return@forEach
@@ -765,24 +780,73 @@ object SpeakerLoudnessManager {
             val voicedRatio = parsePercent(obj.optString("语音占比", ""))
             val updatedAt = parseTime(obj.optString("最后更新", ""))
             // 内存 map 必须用 speakerKey 作 key（与 infoFor/needsAnalysis 查找一致），
-            // 文件顶层是展示用的 displayKey，真正的 speakerKey 存在 _内部key 字段
-            val internalKey = obj.optString("_内部key", "").ifBlank { key }
+            // 文件顶层是展示用的 displayKey，真正的 speakerKey 存在 _内部key 字段。
+            val rawKey = obj.optString("_内部key", "").ifBlank { key }
+            // 12-22 迁移：旧格式 `plugin|<插件ID>|<音色标识>` → 主键只留音色标识，
+            // 插件 ID 降级成 [LoudnessStat.pluginId] 字段（只服务同插件兄弟先验与排障）。
+            // 这样插件改 ID 时学习记录不会再变孤儿；真机实锤过 ai.breezeblue.tts 与
+            // ai.breezeblue.tts.pro 两组记录并存（同一插件改过一次 ID，数据被劈成两半）。
+            // 不升 SCHEMA_VERSION：升版会整表作废重学，那才是真的丢数据。
+            val speakerKeyOfRecord = SpeakerKeys.voiceOfAny(rawKey)
+            val pluginIdOfRecord = obj.optString("_插件", "")
+                .ifBlank { SpeakerKeys.pluginIdOfAny(rawKey) }
             // 12-09：丢掉音色标识退化的历史记录（实测 translate 的 `…|custom` 一条混了 4 个音色）。
             // 键兜底上线后这类 key 再也拼不出来，留着只占名额、还每次写盘被搬回去。
-            if (SpeakerKeys.isStaleKey(internalKey)) {
+            if (SpeakerKeys.isStaleKey(rawKey)) {
                 staleDropped++
                 return@forEach
             }
             if (count > 0 && activeRmsDb.isFinite()) {
-                result[internalKey] = LoudnessStat(
-                    count, activeRmsDb, activeRmsDb, peak, voicedRatio, updatedAt, displayNameCn
+                val fresh = LoudnessStat(
+                    count, activeRmsDb, activeRmsDb, peak, voicedRatio, updatedAt,
+                    displayNameCn, pluginIdOfRecord,
                 )
+                val old = result[speakerKeyOfRecord]
+                if (old == null) {
+                    result[speakerKeyOfRecord] = fresh
+                    if (SpeakerKeys.isLegacyKey(rawKey)) migrated++
+                } else {
+                    result[speakerKeyOfRecord] = mergeSameVoice(old, fresh)
+                    merged++
+                }
             }
         }
         if (staleDropped > 0) {
             logger.info { "loudness stats: dropped $staleDropped stale record(s) with degenerate voice id" }
         }
+        if (migrated > 0 || merged > 0) {
+            logger.info {
+                "loudness stats: key migrated to voice-only, $migrated record(s) converted, " +
+                        "$merged merged (plugin id no longer part of the key)"
+            }
+        }
         return result
+    }
+
+    /**
+     * 同一音色的两条记录合并（12-22 键迁移专用：老格式下不同插件 ID 会把同一音色劈成两条）。
+     *
+     * 合并规则按「可信度加权」：
+     * - 次数相加（封顶与学习路径一致）；
+     * - 响度/语音占比按各自次数加权平均；
+     * - 峰值取较大值（宁可保守，别把真实峰值抹低后误判"还有余量"）；
+     * - 展示名与插件 ID 取较新那条的（人读的名字才跟得上用户当前配置）。
+     */
+    private fun mergeSameVoice(a: LoudnessStat, b: LoudnessStat): LoudnessStat {
+        val na = a.count.toFloat()
+        val nb = b.count.toFloat()
+        val total = (na + nb).coerceAtLeast(1f)
+        val newer = if (b.updatedAt >= a.updatedAt) b else a
+        return LoudnessStat(
+            count = (a.count + b.count).coerceAtMost(9999),
+            activeRmsDb = (a.activeRmsDb * na + b.activeRmsDb * nb) / total,
+            fullRmsDb = (a.fullRmsDb * na + b.fullRmsDb * nb) / total,
+            peak = maxOf(a.peak, b.peak),
+            voicedRatio = (a.voicedRatio * na + b.voicedRatio * nb) / total,
+            updatedAt = maxOf(a.updatedAt, b.updatedAt),
+            displayName = newer.displayName,
+            pluginId = newer.pluginId,
+        )
     }
 
     /**
@@ -803,14 +867,16 @@ object SpeakerLoudnessManager {
             cachedStats.forEach { (key, stat) ->
                 val displayKey = buildDisplayKey(stat.displayName, key)
                 root.put(displayKey, JSONObject().apply {
-                    put("发音人", stat.displayName.ifBlank { extractVoice(key) })
+                    put("发音人", stat.displayName.ifBlank { SpeakerKeys.voiceOfAny(key) })
                     put("学习次数", stat.count)
                     put("平均响度", "%.1f dB".format(stat.activeRmsDb))
                     put("峰值音量", "%.0f%%".format(stat.peak * 100))
                     put("语音占比", "%.0f%%".format(stat.voicedRatio * 100))
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
-                    // 内部 key，用于重启后重建 speakerKey 与 LoudnessStat 的映射
+                    // 内部 key＝音色标识（12-22 起不含插件 ID），用于重启后重建 speakerKey 映射
                     put("_内部key", key)
+                    // 插件 ID 只作参考/分组，空值不写（local/系统 TTS 没有插件 ID）
+                    if (stat.pluginId.isNotBlank()) put("_插件", stat.pluginId)
                 })
             }
             file.writeText(root.toString(2))
@@ -829,23 +895,14 @@ object SpeakerLoudnessManager {
      * 例："晓晓 (zh-CN-XiaoxiaoNeural)"
      */
     private fun buildDisplayKey(displayName: String, speakerKey: String): String {
-        val voice = extractVoice(speakerKey)
+        val voice = SpeakerKeys.voiceOfAny(speakerKey)
         return if (displayName.isBlank()) {
-            voice.ifBlank { speakerKey }
+            voice
         } else if (voice.isBlank()) {
             displayName
         } else {
             "$displayName ($voice)"
         }
-    }
-
-    /**
-     * 从 speakerKey 中提取 voice 部分（最后一段 | 之后）。
-     * 例："plugin|com.xxx|zh-CN-XiaoxiaoNeural" → "zh-CN-XiaoxiaoNeural"
-     */
-    private fun extractVoice(speakerKey: String): String {
-        val idx = speakerKey.lastIndexOf('|')
-        return if (idx >= 0 && idx < speakerKey.length - 1) speakerKey.substring(idx + 1) else ""
     }
 
     private fun parseDb(s: String): Float {
