@@ -115,8 +115,15 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          * 服务端在合成被打断时下发这条子行，日志页据此画灰丸「已取消」。
          */
         internal const val CANCEL_CHILD_MARKER = "〖已取消〗"
-        /** 纯符号段/空文本应答的静音长度（毫秒）。见 [emitSilence]。 */
-        private const val SILENCE_MS_FOR_UNSPEAKABLE = 200
+        /**
+         * 纯符号段/空文本应答的静音长度（毫秒）。见 [emitSilence]。
+         *
+         * 12-22 复核修：**必须 > U阅 `PLACEHOLDER_MAX_MS`(400)**。阅读端把 1~400ms 的
+         * 外置引擎音频判成「空音频占位」，会删文件、记失败，连续几段还抛 SynthesisGiveUp；
+         * 原来 200ms 正好落在窗口里，等于把闸的效果又抵消回去。500ms 出去仍是一段短静音，
+         * 听感上就是「这一段没声」。
+         */
+        private const val SILENCE_MS_FOR_UNSPEAKABLE = 500
         /**
          * 12-06：请求作用域 MDC 的**全部 7 个键**（与 logback pattern 的字段位一一对应）。
          *
@@ -1177,14 +1184,23 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      * 「没有返回音频」，触发重试与兜底音色——那正是这道闸要消掉的行为
      *（真机实证：纯符号段 18 笔请求全部这样白跑）。
      * 阅读端对纯符号段的合法产物本来就是静音文件（`createSilentSound`），
-     * 这里给 200ms 静音，与它的口径一致。
+     * 这里给 [SILENCE_MS_FOR_UNSPEAKABLE] 毫秒静音（500ms，须大于阅读端 400ms 占位判据）。
      */
     private fun emitSilence(callback: android.speech.tts.SynthesisCallback) {
         val sampleRate = 16000
         val silence = ByteArray(sampleRate * SILENCE_MS_FOR_UNSPEAKABLE / 1000 * 2)
+        var rc = TextToSpeech.ERROR
         runCatching {
-            callback.start(sampleRate, AudioFormat.ENCODING_PCM_16BIT, 1)
-            // 分段写：回调声明的 maxBufferSize 可能只有 4KB，一次塞 6400 字节会被截断。
+            rc = callback.start(sampleRate, AudioFormat.ENCODING_PCM_16BIT, 1)
+        }.onFailure { logW("静音应答 start 失败: ${it.message}") }
+        if (rc != TextToSpeech.SUCCESS) {
+            // 12-22 复核修：start 返回 ERROR 时继续写 audioAvailable 会产出 0 字节/残缺音频。
+            logW("静音应答 start 返回 $rc，放弃本段静音")
+            runCatching { callback.done() }
+            return
+        }
+        runCatching {
+            // 分段写：回调声明的 maxBufferSize 可能只有 4KB，一次塞整段（500ms=16000 字节）会被截断。
             //（此处的闸在合成协程创建之前，不能复用 writeToCallBack——那个 helper 认
             //  synthesizerJob，闸口可能还没有 job。）
             val raw = callback.maxBufferSize.coerceAtLeast(2)

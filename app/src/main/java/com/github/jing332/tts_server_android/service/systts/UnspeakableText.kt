@@ -17,7 +17,9 @@ package com.github.jing332.tts_server_android.service.systts
  * 注意：**数字算可读**（「1984 年」必须念），所以这不是「短段过滤」。
  */
 object UnspeakableText {
-    private val tagBlock = Regex("<[^>]*>")
+    // 12-22 复核修：与 U阅 `AppPattern.htmlTagRegex` 逐字一致（原本 `<[^>]*>` 更宽，
+    // 会把「<系统>」「5<7 且 8>3」这类字面量也剥掉→静音，而 App 侧判可读→照样送引擎）。
+    private val tagBlock = Regex("<[a-zA-Z/!][^>]*>")
     private val inlineJson = Regex("\\{\\s*\"[^{}]*\\}")
     private val htmlEntity = Regex("&[a-zA-Z#0-9]+;")
     private val hostPlaceholder = Regex("[袮꧁]")
