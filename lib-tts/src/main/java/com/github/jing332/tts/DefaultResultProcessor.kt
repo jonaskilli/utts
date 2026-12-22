@@ -31,6 +31,7 @@ import com.github.jing332.tts.speech.plugin.engine.bridgeStreamFormat
 import com.github.jing332.tts.speed.SpeakerOutputVolumeManager
 import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.loudness.SpeakerLoudnessManager
+import com.github.jing332.tts.loudness.SegmentLoudnessCompensator
 import com.github.jing332.tts.synthesizer.IResultProcessor
 import com.github.jing332.tts.synthesizer.PcmAudioDataListener
 import com.github.jing332.tts.synthesizer.RequestPayload
@@ -167,6 +168,46 @@ internal class DefaultResultProcessor(
             hardCutAboveFloorDb = context.cfg.tailCheckHardCutDb(),
             minDurationMs = context.cfg.tailCheckMinDurationMs(),
         )
+    }
+
+    /**
+     * 段级响度限幅补偿（12-22）：对整段成品 PCM 就地乘一个**整段常数**增益，只补不压。
+     *
+     * ## 为什么不是 [SpeakerLoudnessManager] 的活
+     * 响度均衡是「按发音人一条固定增益」，对齐的是均值；同一发音人**句间方差**
+     * 它结构上补不了（常数乘同一个数不改变方差）。实测磁性俊宇同章 7 句极差 14 dB，
+     * 均值却已经对齐（77 段成品中位 -18.3 dB，目标 -17）——差的全是方差。
+     * 参数与判据见 [SegmentLoudnessCompensator] 的类注释。
+     *
+     * ## 为什么放在出口而不是管线里
+     * 管线里的增益是**开环**的：采样点在它之前，所以增益不进学习环（12-06 的根因修复）。
+     * 本方法在出口，量的是**已经加过固定增益的成品**，直接跟目标比、当场补差值，
+     * 因此不需要改学习口径，也不会污染任何已学数据。
+     *
+     * ## 为什么不加渐变
+     * 段内是常数增益、没有跳变；段与段之间本来就是各自独立的 wav。
+     * 加淡入反而会把「首采样本为 0」这个特性破坏掉（12-18 结论）。
+     */
+    private fun applySegmentLoudness(pcm: ByteArray, text: String) {
+        val targetDb = context.cfg.loudnessTargetDb()
+        val stats = SegmentLoudnessCompensator.compensate(pcm, targetDb)
+        // 数字先格式化再插值：正文含 `%` 时对整串 format() 会抛 IllegalFormatException
+        val peakPct = "%.0f".format(stats.peak * 100f)
+        val voicedPct = "%.0f".format(stats.voicedRatio * 100f)
+        val measured = "%.1f".format(stats.measuredDb)
+        val target = "%.1f".format(targetDb)
+        val tail = if (stats.applied) {
+            val applied = "%.1f".format(stats.appliedDb)
+            val result = "%.1f".format(stats.resultDb)
+            " 补偿=+${applied}dB → 估算成品=${result}dB"
+        } else {
+            val reason = stats.skipped.orEmpty()
+            " 未补偿($reason)"
+        }
+        logger.debug {
+            "段级响度: 实测=${measured}dB 峰值=${peakPct}% 语音占比=${voicedPct}% " +
+                "目标=${target}dB$tail：${text.take(20)}"
+        }
     }
 
     /** 当前持锁方从何时开始持有（ActiveClock；0 = 无人持锁）。见 [HOLD_SUSPECT_MS]。 */
@@ -546,10 +587,17 @@ internal class DefaultResultProcessor(
         // 开启时先把「原始解码 PCM」（判尾音用，与 U阅 同口径：必须在变速/去静音之前量）
         // 和「处理后的成品 PCM」（合格才交给调用方）各自缓冲起来。
         // 不合格就整次丢弃、不写任何缓存，由 AbstractMixSynthesizer 同音色打回重合成。
+        //
+        // ===== 12-22 段级响度限幅补偿 =====
+        // 成品 PCM 还需要在同一次缓冲里再做一次「段级」增益：按发音人一条固定增益
+        // 只能对齐均值、对不齐方差（磁性俊宇同章 7 句极差 14 dB，见 SegmentLoudnessCompensator）。
+        // 两件事共用同一个 `pendingOutput` 缓冲，所以缓冲条件改成「两者任一需要」——
+        // 关掉尾音检测也不应连带关掉响度补偿，反之亦然。
         val tailCheckCfg = tailCheckConfigFor(request)
         val tailCheckActive = tailCheckCfg != null
+        val segmentLoudnessActive = context.cfg.segmentLoudnessEnabled()
         val rawTailBuffer = if (tailCheckActive) ByteArrayOutputStream() else null
-        val pendingOutput = if (tailCheckActive) ByteArrayOutputStream() else null
+        val pendingOutput = if (tailCheckActive || segmentLoudnessActive) ByteArrayOutputStream() else null
         try {
             // 响度均衡：始终开启，计算当前发音人的增益
             val loudnessInfo = SpeakerLoudnessManager.infoFor(config)
@@ -724,9 +772,10 @@ internal class DefaultResultProcessor(
             fun emit(out: ByteBuffer) {
                 val bytes = out.toByteArray()
                 if (pendingOutput != null) {
-                    // 尾音检测开启：成品先攒着，检测通过再一次性交给调用方；
-                    // 不合格时整次丢弃（调用方收到 TailAbrupt 后走重合成），
-                    // 避免半截音频先写进 U阅 的临时文件。
+                    // 成品先攒着（尾音检测 / 段级响度补偿任一开启都会走到这）：
+                    // 尾音检测通过后一次性交给调用方；不合格时整次丢弃（调用方收到
+                    // TailAbrupt 后走重合成），避免半截音频先写进 U阅 的临时文件。
+                    // 段级响度补偿同样要求整段：先量完本段响度、再统一施加增益。
                     if (bytes.isNotEmpty()) pendingOutput.write(bytes)
                     return
                 }
@@ -802,40 +851,52 @@ internal class DefaultResultProcessor(
             // ===== 尾音检测（在响度/语速学习之前）=====
             // 不合格：丢弃本次成品 PCM，返回 TailAbrupt 交给合成器打回重试；
             // 合格：把缓冲的成品按块发给调用方（与未开启时的输出内容一致）。
-            if (tailCheckActive && tailCheckCfg != null &&
-                rawTailBuffer != null && pendingOutput != null
-            ) {
-                val raw = rawTailBuffer.toByteArray()
+            //
+            // ⚠️ 12-22 顺序定死「先判尾音、后做段级响度补偿」：
+            //   ① 尾音用 rawTailBuffer 判定，与成品是否补偿过无关；
+            //   ② 不合格时 TailAbrupt 里带的 pcm 是**未补偿**的成品——它真正的用途是
+            //      「打回用尽后的兜底音频」（见 AbstractMixSynthesizer 的 bestTailPcm），
+            //      保持与 12-21 完全一致的语义，别让补偿值混进兜底链路。
+            if (pendingOutput != null) {
                 val output = pendingOutput.toByteArray()
-                val result = AudioTailChecker.check(raw, inputSampleRate, inputChannelCount, tailCheckCfg)
-                if (result.abrupt && output.isNotEmpty()) {
-                    // ⚠️ 数字先格式化再插值：正文里若含 `%`，对拼接后的整串调 `format()` 会抛
-                    // IllegalFormatException（小说正文出现百分号并不罕见）。
-                    val tailLvl = "%.1f".format(result.tailLevelDb)
-                    logger.warn {
-                        "尾音检测不合格（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
-                            "时长=${result.durationMs}ms, 输出=${output.size}B）：${request.text.take(30)}"
-                    }
-                    // 丢弃本次的响度/语速采样，避免被拒的音频污染学习值
-                    if (samplerAttached) loudnessSamplingProcessor.resetStats()
-                    if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
-                    return Err(
-                        StreamProcessorError.TailAbrupt(
-                            tailLevelDb = result.tailLevelDb,
-                            reason = result.reason,
-                            pcm = output,
-                            sourceSize = sourceSize,
-                            costMs = sourceCostMs,
+                if (tailCheckActive && tailCheckCfg != null && rawTailBuffer != null) {
+                    val raw = rawTailBuffer.toByteArray()
+                    val result = AudioTailChecker.check(raw, inputSampleRate, inputChannelCount, tailCheckCfg)
+                    if (result.abrupt && output.isNotEmpty()) {
+                        // ⚠️ 数字先格式化再插值：正文里若含 `%`，对拼接后的整串调 `format()` 会抛
+                        // IllegalFormatException（小说正文出现百分号并不罕见）。
+                        val tailLvl = "%.1f".format(result.tailLevelDb)
+                        logger.warn {
+                            "尾音检测不合格（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
+                                "时长=${result.durationMs}ms, 输出=${output.size}B）：${request.text.take(30)}"
+                        }
+                        // 丢弃本次的响度/语速采样，避免被拒的音频污染学习值
+                        if (samplerAttached) loudnessSamplingProcessor.resetStats()
+                        if (needsSpeedAnalysis) speedSamplingProcessor.resetStats()
+                        return Err(
+                            StreamProcessorError.TailAbrupt(
+                                tailLevelDb = result.tailLevelDb,
+                                reason = result.reason,
+                                pcm = output,
+                                sourceSize = sourceSize,
+                                costMs = sourceCostMs,
+                            )
                         )
-                    )
-                }
-                run {
-                    val tailLvl = "%.1f".format(result.tailLevelDb)
-                    logger.debug {
-                        "尾音检测通过（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
-                            "时长=${result.durationMs}ms）：${request.text.take(30)}"
+                    }
+                    run {
+                        val tailLvl = "%.1f".format(result.tailLevelDb)
+                        logger.debug {
+                            "尾音检测通过（reason=${result.reason}, 末尾电平=${tailLvl}dBFS, " +
+                                "时长=${result.durationMs}ms）：${request.text.take(30)}"
+                        }
                     }
                 }
+
+                // ===== 12-22 段级响度限幅补偿（就地改写 output）=====
+                if (segmentLoudnessActive && output.isNotEmpty()) {
+                    applySegmentLoudness(output, request.text)
+                }
+
                 if (output.isEmpty()) {
                     callback.receive(ByteBuffer.wrap(output))
                 } else {

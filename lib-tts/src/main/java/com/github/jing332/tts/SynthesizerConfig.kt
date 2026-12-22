@@ -47,6 +47,20 @@ data class SynthesizerConfig(
     /** 尾音检测总开关。默认开启（12-21 用户令）：开启后非流式合成会先缓冲整段 PCM 再判尾音。 */
     var tailCheckEnabled: ValueProvider<Boolean> = { true },
 
+    /**
+     * 段级响度限幅补偿（12-22 新增）。默认开启。
+     *
+     * 补 [SpeakerLoudnessManager] 结构上补不了的那块：响度均衡是「按发音人一条固定增益」，
+     * 对齐均值、对不齐同一发音人**句间方差**（实测豆包 磁性俊宇 同章 7 句极差 14 dB）。
+     * 本开关控制成品出口处的段级补偿（算法见 [com.github.jing332.tts.loudness.SegmentLoudnessCompensator]）。
+     *
+     * 生效前提：非流式合成且文本 ≥2 有效字（与尾音检测共用整段成品缓冲）——
+     * 流式模式下没有「整段成品」可量，本补偿自动不生效，不另行报错。
+     * 与 [tailCheckEnabled] **互相独立**：关掉尾音检测不连带关掉响度补偿，
+     * 反之亦然（12-22 用户令口径）。
+     */
+    var segmentLoudnessEnabled: ValueProvider<Boolean> = { true },
+
     /** 打回重合成的最多次数（0 = 只检测记录、不打回）。 */
     var tailCheckMaxRetry: ValueProvider<Int> = { 2 },
 
