@@ -1332,6 +1332,10 @@ internal class LogGroups(
                 } else if (head >= 0 && canceledGroup) {
                     // 记下被丢弃的请求 id：它之后补上来的结果子行一并吞掉（见上方注释）
                     list[head].reqId.takeIf { it.isNotEmpty() }?.let { droppedReqIds.add(it) }
+                    // 12-22（复核 rev-logcard 补）：续卡并进来的那一笔也要吞。
+                    // 只记卡头 reqId 时，链上 reqId 的尾巴「获取成功」判不掉，
+                    // 会在 1825 那条闸之外落成无主裸行（11-16 修过的那类残行）。
+                    chainHeadOf.filterValues { it == head }.keys.forEach { droppedReqIds.add(it) }
                 }
                 head = -1
                 members = ArrayList()
@@ -1550,7 +1554,11 @@ internal class LogGroups(
                     val g = raw[k] as? Item.Group ?: continue
                     val h = list.getOrNull(g.head) ?: continue
                     if (!withinSeconds(h.time, e.time, 120)) continue
-                    val sameReq = e.reqId.isNotEmpty() && h.reqId == e.reqId
+                    // 12-22（复核 rev-logcard 补）：续卡并进来的那一笔也算「同一条链」。
+                    // 兜底/备用/空音频占位行只认 reqId，链上第二笔的 reqId ≠ 卡头 reqId
+                    // ⇒ head>=0 时挂不回卡，落进 pendingStandby 后无人认领，最终成裸行。
+                    val sameReq = e.reqId.isNotEmpty() &&
+                        (h.reqId == e.reqId || chainHeadOf[e.reqId] == g.head)
                     // 旧日志退化（兜底行无 MDC）：只认同段号，不再用「同书章」猜。
                     val sameSegLegacy = e.reqId.isEmpty() && e.paraIndex >= 0 &&
                         h.paraIndex == e.paraIndex &&
