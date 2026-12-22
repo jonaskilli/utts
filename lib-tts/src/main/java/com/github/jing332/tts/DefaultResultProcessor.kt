@@ -171,6 +171,28 @@ internal class DefaultResultProcessor(
     }
 
     /**
+     * 这一次请求要不要做段级响度补偿。
+     *
+     * 排除条件与 [tailCheckConfigFor] 同源（两者都要「整段成品」才能干活），但**开关互相独立**：
+     * 关掉尾音检测不该连带关掉响度补偿，反之亦然（12-22 用户令）。
+     *
+     * 三类不做：
+     *  1. **流式播放**：边下边解边播，根本没有「整段成品」可量；一旦为了补偿去缓冲整段，
+     *     流式就退化成整段合成——首句出声延迟会退回整段时长，这是 12-22 复核抓到的回归，
+     *     必须由这里挡住（不能只写在文档里）。
+     *  2. **本地音效 / 本地 TTS**（[LocalTtsSource]）：音效是固定素材、有自己的设计音量，
+     *     本地 TTS 也没有服务端电平抖动，补了就是改素材。
+     *  3. **去标点后不足 2 个字的极短句**（「哦」「嗯」）：整段只有一两个包络窗，
+     *     语音占比与 RMS 都测不准，补上去容易过冲。
+     */
+    private fun segmentLoudnessAllowed(request: RequestPayload): Boolean {
+        if (!context.cfg.segmentLoudnessEnabled()) return false
+        if (context.cfg.streamPlayEnabled()) return false
+        if (request.config.source is LocalTtsSource) return false
+        return request.text.count { it.isLetterOrDigit() } >= 2
+    }
+
+    /**
      * 段级响度限幅补偿（12-22）：对整段成品 PCM 就地乘一个**整段常数**增益，只补不压。
      *
      * ## 为什么不是 [SpeakerLoudnessManager] 的活
@@ -595,7 +617,7 @@ internal class DefaultResultProcessor(
         // 关掉尾音检测也不应连带关掉响度补偿，反之亦然。
         val tailCheckCfg = tailCheckConfigFor(request)
         val tailCheckActive = tailCheckCfg != null
-        val segmentLoudnessActive = context.cfg.segmentLoudnessEnabled()
+        val segmentLoudnessActive = segmentLoudnessAllowed(request)
         val rawTailBuffer = if (tailCheckActive) ByteArrayOutputStream() else null
         val pendingOutput = if (tailCheckActive || segmentLoudnessActive) ByteArrayOutputStream() else null
         try {
@@ -773,8 +795,10 @@ internal class DefaultResultProcessor(
                 val bytes = out.toByteArray()
                 if (pendingOutput != null) {
                     // 成品先攒着（尾音检测 / 段级响度补偿任一开启都会走到这）：
-                    // 尾音检测通过后一次性交给调用方；不合格时整次丢弃（调用方收到
-                    // TailAbrupt 后走重合成），避免半截音频先写进 U阅 的临时文件。
+                    // 尾音检测通过后按 [TAIL_FLUSH_CHUNK_BYTES]（96KB，偶数、必落在样本边界）
+                    // **分块**交给调用方——不是一次性 receive，为的是不改变
+                    // SystemTtsService 侧 audioAvailable 的分片节奏；不合格时整次丢弃
+                    // （调用方收到 TailAbrupt 后走重合成），避免半截音频先写进 U阅 的临时文件。
                     // 段级响度补偿同样要求整段：先量完本段响度、再统一施加增益。
                     if (bytes.isNotEmpty()) pendingOutput.write(bytes)
                     return

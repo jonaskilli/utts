@@ -54,10 +54,14 @@ data class SynthesizerConfig(
      * 对齐均值、对不齐同一发音人**句间方差**（实测豆包 磁性俊宇 同章 7 句极差 14 dB）。
      * 本开关控制成品出口处的段级补偿（算法见 [com.github.jing332.tts.loudness.SegmentLoudnessCompensator]）。
      *
-     * 生效前提：非流式合成且文本 ≥2 有效字（与尾音检测共用整段成品缓冲）——
-     * 流式模式下没有「整段成品」可量，本补偿自动不生效，不另行报错。
-     * 与 [tailCheckEnabled] **互相独立**：关掉尾音检测不连带关掉响度补偿，
-     * 反之亦然（12-22 用户令口径）。
+     * 生效前提（由 `DefaultResultProcessor.segmentLoudnessAllowed` 统一门控，不是口头约定）：
+     * 非流式合成、非 [com.github.jing332.database.entities.systts.source.LocalTtsSource]
+     * （本地音效/本地 TTS 是固定素材，不动）、去标点后 ≥2 个有效字。
+     * 流式模式下强行缓冲会把流式退化成整段合成（首句延迟回到整段时长），所以直接不生效、不报错。
+     * 与 [tailCheckEnabled] **互相独立**：关掉尾音检测不连带关掉响度补偿，反之亦然。
+     *
+     * 暂无设置项 UI：App 层构造 [SynthesizerConfig] 时不传本字段，取默认 true。
+     * 需要临时关闭时走这条 provider（测试/排障用），不要为此加一个用户看不见的开关。
      */
     var segmentLoudnessEnabled: ValueProvider<Boolean> = { true },
 

@@ -45,8 +45,11 @@ import kotlin.math.tanh
  * - 目标 [targetDb] 由调用方给（`SynthesizerConfig.loudnessTargetDb`，默认 -17 dBFS），
  *   与本仓学习口径**同一个目标**，不另立一套标准；
  * - 死区 1.5 dB：`目标 − 实测 ≤ 1.5` 就不动（含所有「偏大」的段）；
- * - 单段最多 +9 dB：与 [SpeakerLoudnessManager.MAX_GAIN_DB]、[LoudnessAudioProcessor.MAX_GAIN]
- *   同源（三处必须一致，否则又是「调了被静默砍掉」那类隐患）；
+ * - 单段最多 +9 dB：这是本类**独立、更保守**的上限，与管线增益上限
+ *   [SpeakerLoudnessManager.MAX_GAIN_DB]（9.54 dB，= [LoudnessAudioProcessor.MAX_GAIN] 3.0x）
+ *   不是同一个数，也不要求相等：管线增益是「按发音人对齐均值」，本类只在出口补残差，
+ *   单段补到 9 dB 已经足够（实测最差那一段需要 +11.8 dB，取 9 后成品到 -19.8 dB）；
+ *   取更小值可以避免「把一句十分安静的低语硬拉成正常音量」破坏情绪表达。
  * - 语音占比 < 15% 或整段接近静音：跳过（放大底噪/呼吸声比小声音更难听）；
  * - 峰值保护：补偿后峰值不得超过 0.92（软限幅起点）。
  *   若成品峰值本就 > 0.92（例如固定增益已经把某段推到 0 dB），**不压**——直接跳过本段，
@@ -70,16 +73,20 @@ object SegmentLoudnessCompensator {
     /** 与 SpeakerLoudnessManager.MIN_RMS 同值：低于此视为整段无内容。 */
     private const val MIN_RMS = 0.001f
 
-    /** 段内 active 样本少于此数时退回「全段 RMS」口径（与 SpeakerLoudnessManager 一致）。 */
+    /**
+     * 段内 active 样本少于此数时退回「全段 RMS」口径。
+     * 数值 = [SpeakerLoudnessManager.MIN_ANALYSIS_SAMPLES] / 6（同样取 4000/6=666），
+     * 与在线学习侧的「usableActive」判据对齐。
+     */
     private const val MIN_ACTIVE_SAMPLES = 666L
 
-    /** 短于此样本数的段不处理（约 20ms @24kHz），防止极端短句上做统计。 */
+    /** 短于此样本数的段不处理：24kHz 时 20ms、48kHz 时 10ms（采样率由配置决定，不写死 24k）。 */
     private const val MIN_SAMPLES = 480L
 
     /** 死区：需要补的量不超过它就不动。 */
     private const val DEAD_ZONE_DB = 1.5f
 
-    /** 单段最大补偿量（dB）。与 MAX_GAIN_DB 同源。 */
+    /** 单段最大补偿量（dB）。本类独立上限，见类注释「参数」第一条。 */
     const val DEFAULT_MAX_BOOST_DB = 9.0f
 
     /** 实际施加的下限：不足 0.5 dB 的处理没有听感收益，只有浮点误差风险。 */
@@ -104,7 +111,11 @@ object SegmentLoudnessCompensator {
         val voicedRatio: Float,
         /** 实际施加的增益（dB）；0 表示没动。 */
         val appliedDb: Float,
-        /** 非 null = 跳过的原因（`too-short` / `silent` / `low-voiced` / `no-need` / `peak-limited`）。 */
+        /**
+         * 非 null = 跳过的原因：
+         * `bad-config`（目标/上限不是有限值）/ `boost-disabled`（上限 ≤0）/ `too-short` /
+         * `silent` / `low-voiced` / `no-need`（含比目标大的段）/ `peak-limited`（峰值保护把可用量压到下限以下）。
+         */
         val skipped: String?,
     ) {
         val applied: Boolean get() = skipped == null
@@ -126,6 +137,15 @@ object SegmentLoudnessCompensator {
         targetDb: Float,
         maxBoostDb: Float = DEFAULT_MAX_BOOST_DB,
     ): Stats {
+        // 配置层异常保护（12-22 复核提出）：targetDb/maxBoostDb 若是 NaN/Inf，
+        // 下面 `(shaped * gain)` 会算出 NaN，最后的 `(NaN * 32767).toInt()` 在 JVM 上等于 0，
+        // 整段音频会被静默清零、却仍然报 applied=true——比不补糟糕得多，所以先挡掉。
+        if (!targetDb.isFinite() || !maxBoostDb.isFinite()) {
+            return Stats(0f, 0f, 0f, 0f, "bad-config")
+        }
+        if (maxBoostDb <= 0f) {
+            return Stats(0f, 0f, 0f, 0f, "boost-disabled")
+        }
         val totalSamples = pcm.size / 2L
         if (totalSamples < MIN_SAMPLES) {
             return Stats(0f, 0f, 0f, 0f, "too-short")
@@ -149,7 +169,11 @@ object SegmentLoudnessCompensator {
             }
         }
 
-        // 口径与 SpeakerLoudnessManager 完全一致：active 样本够用就用 active RMS，否则退回全段
+        // 口径：active 样本够用就用 active RMS，否则退回全段 RMS。
+        // ⚠️ 只与**在线学习采样器**（LoudnessSamplingAudioProcessor：固定 VOICE_GATE 绝对门限）同口径；
+        // SpeakerLoudnessManager.readPcm16 用的是**相对峰值门限**（20ms 帧 RMS 的 P90×0.35），
+        // 两者数值在安静段上会不同——这是有意为之：出口这里已经过固定增益，用绝对门限才不会
+        // 随「这一段整体多大」漂移。
         val useActive = activeCount >= MIN_ACTIVE_SAMPLES
         val rms = sqrt(
             if (useActive) activeSum / activeCount else fullSum / totalSamples
@@ -177,8 +201,9 @@ object SegmentLoudnessCompensator {
             val peakLimitDb = dbOf(SOFT_LIMIT_THRESHOLD / peak)
             if (peakLimitDb < gainDb) gainDb = peakLimitDb
         }
-        // 保护把可用量压到 1 以下 ⇒ 说明成品本身已经顶满（多由固定增益造成），
-        // 这一层不再往里补，交给 tanh 兜底，避免「越补越闷」。
+        // 峰值保护把可用量压到施加下限（0.5 dB）以下 ⇒ 这一段已经接近顶满，本层不再补。
+        // 注意触发面比「顶到 0 dB」宽：成品峰值落在 0.61~0.87 之间就可能算出 <0.5 dB 的可用余量，
+        // 因为软限幅起点是 0.92。留着给管线里的 tanh 兜底，避免「越补越闷」。
         if (gainDb < MIN_APPLY_DB) {
             return Stats(measuredDb, peak, voicedRatio, 0f, "peak-limited")
         }
