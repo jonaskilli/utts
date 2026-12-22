@@ -737,6 +737,16 @@ class TtsLogViewModel : ViewModel() {
      */
     private fun mergeInto(target: MutableList<LogEntry>, entry: LogEntry): MergeResult? {
         if (entry.level != LogLevel.ERROR && entry.level != LogLevel.WARN) return null
+        // ===== 12-22：带 reqId 的失败/重试行**不折叠** =====
+        // 主流程的 ERROR（源错误/超时）与 WARN（开始第 N 次重试/预热失败）都带
+        // reqId，它们是请求卡失败链的一环：LogScreen 把每条 ERROR 当一次失败、
+        // 按「第 N 次」逐条编号渲染（12-09/12-12 定案「失败原因逐条列」）。
+        // 若在这里把相邻同因两条折成一条 repeatCount，卡上就只剩一次失败原因、
+        // 「失败 ×2」缩成「失败」——正是用户报「重试如果获取失败了，那不是得
+        // 显示失败吗」的隐形杀手（本轮实锤：源错误两条只差一个尾随空格才侥幸
+        // 没被折叠）。折叠只保留给插件/朗读规则裸行刷屏：Console 通道日志没有
+        // reqId、也不进请求卡，×N 语义由裸行行尾「（×N）」表达。
+        if (entry.reqId.isNotEmpty()) return null
         val fp = failureFingerprint(entry.message) ?: return null
         // 向后越过重试行，找最近一条非重试日志
         var i = target.lastIndex

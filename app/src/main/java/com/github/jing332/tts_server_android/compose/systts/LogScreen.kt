@@ -804,6 +804,12 @@ internal class LogGroups(
                 //     清缓存后重读、跳回前面已读段，都属于这一条；用「倒退」而不是
                 //     「出现过 + 间隔 5 秒」，是因为同段双角色并发时后一笔请求可能
                 //     晚于前一笔 5 秒以上，按间隔判会把同一段的第二笔误切成新一遍。
+                //   · 12-22 补（用户实报「旧包反复重试纯符号段后，日志卡片乱七八糟」）：
+                //     段号倒退还要**确认是回读**才切——同书章下一个不同段号仍低于
+                //     本遍已读最大段号（重读 8→9→10，max=84 时 9/10 都 <84）才算；
+                //     失败段的重提（下一不同段回到 ≥max，如 65 重提后接 70/72/74）
+                //     与本章到头的重提不算，交给同段合并收成一张卡。详见
+                //     nextDiffIdxOf 预扫处注释。
                 // ⚠️ 预合成行（isPreload）不参与后两条判定、也不记「已读过」：预取会让
                 //    下一章的行提前插进时间序，若让它把该章记上，正常连读到那一章时会被
                 //    误判成重读、每章都切成新一遍。① 的间隔基线仍用任意行（含预合成）。
@@ -816,7 +822,61 @@ internal class LogGroups(
                 // 上万行时是主线程重建的热点；只做差值比较，UTC 折算不影响结果。
                 // 解析失败的行置 MIN_VALUE，不参与间隔判定（也不污染间隔基线）。
                 val tsMs = LongArray(n) { i -> parseLogTimeMs(input[i].time) }
+                // ===== 12-22：段号倒退的「回读 vs 重提」前瞻表 =====
+                //
                 // 遍号预扫：input 已按时间排序（TtsLogViewModel.filteredLogs 保证），顺扫即可。
+                //
+                // ## 现场（system_tts.log 08:04–08:10 第34章）
+                // 旧 U阅 对纯符号段「……」(seg65) 反复重新提交（每笔新 reqId，共 11 笔），
+                // 时间序夹在 seg 66..92 的正常推进之间：
+                //   …64 65 66..69 → 65 → 70..72 → 65 → 72..74 → 65 → 74..92 → 65 ×N
+                // 旧判据 `seg < 本遍该章 maxSeg` 每遇一笔重提就切一遍 ⇒ 第34章被切成
+                // 6 遍，排序键「遍→书→章→段」把 seg65 整块沉到各遍末尾、穿插在
+                // 70/72/74 之间；同段合并键又带遍号（12-08 清缓存重读防合并）⇒
+                // 11 张同段卡散落各遍、段号来回跳——用户看到的就是「乱七八糟」。
+                //
+                // ## 区分「回读」与「重提」
+                // · **回读**（清缓存重读 / 跳回前面已读段）：倒退之后播放**从倒退点
+                //   重新顺序往下走**——同书章下一个不同段号仍低于本遍已读最大段号
+                //   （重读 8 → 9 → 10，max=84 时 9/10 都 <84）⇒ 切新遍。
+                // · **重提**（失败段的重试链 / U阅 重新提交同一段）：这一笔是孤立插曲，
+                //   播放随即**回到原进度继续往前**——下一个不同段号 ≥ 本遍已读最大
+                //   段号（65 重提后接 70/72/74/92）⇒ 不切，交给同段合并收成一张卡，
+                //   失败行照旧搬进保留卡成员区，段序不再被打断。
+                // · 同书章下一个不同段号取不到（本章到头，只剩这一段在反复重提）或
+                //   隔了 3 分钟以上（longGap 自会切）时同样不切——宁可把重提并进本遍，
+                //   不凭空多切一遍。
+                // ⚠️ 只看非预合成播放行（与切遍其余判据同口径）；预合成/无段号行不参与。
+                // 取法与 reqSegOf 同理：同一段的重试链多行同段号，倒查时取**段值**比较。
+                val nextDiffIdxOf = IntArray(n) { -1 }
+                run {
+                    // 书章 → 最近一笔播放行（下标/段号）与再往前一个**不同段号**的行下标
+                    val nearIdxOf = HashMap<String, Int>()
+                    val nearSegOf = HashMap<String, Int>()
+                    val farIdxOf = HashMap<String, Int>()
+                    for (i in n - 1 downTo 0) {
+                        val e = input[i]
+                        if (e.isPreload || e.paraIndex < 0) continue
+                        val b = bookOf(i)
+                        val c = chapterOf(i)
+                        if (b.isBlank() && c.isBlank()) continue
+                        val sc = "$b\u0000$c"
+                        val near = nearIdxOf[sc]
+                        nextDiffIdxOf[i] = if (near == null) -1
+                        else if (nearSegOf[sc] != e.paraIndex) near
+                        else farIdxOf[sc] ?: -1
+                        if (near == null) {
+                            nearIdxOf[sc] = i
+                            nearSegOf[sc] = e.paraIndex
+                        } else if (nearSegOf[sc] != e.paraIndex) {
+                            farIdxOf[sc] = near
+                            nearIdxOf[sc] = i
+                            nearSegOf[sc] = e.paraIndex
+                        } else {
+                            nearIdxOf[sc] = i
+                        }
+                    }
+                }
                 val sessOf = IntArray(n)
                 run {
                     var sess = 0
@@ -847,8 +907,17 @@ internal class LogGroups(
                             // 补 prevSc 比较即可：同章连续行不再切遍。
                             val backToReadChapter = !e.isPreload && sc != prevSc &&
                                 seenChapters.contains(sc)
-                            val segWentBack = !e.isPreload && e.paraIndex >= 0 &&
-                                (maxSegOf[sc]?.let { e.paraIndex < it } == true)
+                            // 12-22：段号倒退只在「回读」时切遍（见上方 nextDiffIdxOf 注释）——
+                            // 同一段的重提/重试（下一不同段回到 ≥max，或本章到头/超 3 分钟）
+                            // 不切，由同段合并收拢，段序不再被打断。
+                            val maxSeen = maxSegOf[sc]
+                            val segWentBack = !e.isPreload && e.paraIndex >= 0 && maxSeen != null &&
+                                e.paraIndex < maxSeen &&
+                                nextDiffIdxOf[i].let { nx ->
+                                    nx >= 0 && input[nx].paraIndex < maxSeen &&
+                                        tsMs[nx] != Long.MIN_VALUE && ms != Long.MIN_VALUE &&
+                                        tsMs[nx] - ms <= PASS_LONG_GAP_MS
+                                }
                             val longGap = gap != Long.MIN_VALUE && gap > PASS_LONG_GAP_MS
                             // ===== 12-08（用户定「内部/外部」两分，清空音频重读要独立成遍）=====
                             //
@@ -1098,7 +1167,9 @@ internal class LogGroups(
              * 右上角各自一个丸，用户看不出这是一段的三次尝试。
              *
              * 判据（三条同时成立才续，宁可多一张卡也不错并）：
-             *   ① raw 末项必须是**已收卡的失败组**（failedHeads 记过）——成功的卡不续，
+             *   ① 必须是**已收卡的失败组**（failedHeads 记过；12-09 夜起从 raw 末尾
+             *      往前找最近一张，不要求是 raw 末项——并发夹卡时末项常是别的卡）
+             *      ——成功的卡不续，
              *      否则「隔一阵重读同一段」会被并成一次（用户明确要求那种情况分成两张）；
              *   ② 同一个 reqId（UTTS 的多次尝试沿用同一 reqId），
              *      或旧格式行没有 reqId 时退化为「同书+同章+同段号」；
@@ -1792,22 +1863,34 @@ internal class LogGroups(
                             // 「第二次失败行」甚至其他请求，lastOrNull 就不再是目标卡 ⇒ 重试
                             // 认不出自己家、退回裸行（用户看到的「重试变成黑字独立行」）。
                             // 现在从后往前按 reqId 精确找：同 reqId + failedHeads + 60 秒内。
-                            val gIdx = raw.indexOfLast { it is Item.Group }.let { k ->
-                                if (k < 0) -1 else {
-                                    val g = raw[k] as Item.Group
+                            // ⚠️ 12-22 复核修：这句说的「从后往前」此前实现是 `indexOfLast`
+                            // 只认 raw 最后一项——并发夹卡时末项常是别的段/别的笔的卡，
+                            // 重试照样认不出自己家、退回裸行。现在真的逐张倒查
+                            //（与下面 ERROR 认领分支同款），倒查无时间 break：更早的组
+                            // 时间只会更早，超过 60 秒的直接 continue。
+                            val gIdx = run {
+                                var found = -1
+                                for (k in raw.indices.reversed()) {
+                                    val g = raw[k] as? Item.Group ?: continue
+                                    if (!failedHeads.contains(g.head)) continue
+                                    val h = list[g.head]
+                                    if (h.reqId.isEmpty() || h.reqId != e.reqId) continue
                                     val tailIdx = if (g.absorbError >= 0) g.absorbError
                                     else g.members.lastOrNull() ?: g.head
-                                    val ok = failedHeads.contains(g.head) &&
-                                        list[g.head].reqId.isNotEmpty() &&
-                                        list[g.head].reqId == e.reqId &&
-                                        withinSeconds(list[tailIdx].time, e.time, 60)
-                                    if (ok) k else -1
+                                    if (!withinSeconds(list[tailIdx].time, e.time, 60)) continue
+                                    found = k
+                                    break
                                 }
+                                found
                             }
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
                                 raw[gIdx] = Item.Group(
                                     g.head, g.members, g.absorbError, g.retryCount + 1, g.pending,
+                                    // ⚠️ 12-22 复核补：重建必须带身份类字段（dupCount/isPreload），
+                                    // 否则「合成 N 次」回落成 1、预加载卡丢「预」标记
+                                    //（12-09 复核在 ERROR 认领分支修过同款，这里漏网）。
+                                    dupCount = g.dupCount, isPreload = g.isPreload,
                                     standby = g.standby,
                                 )
                             } else {
@@ -1835,20 +1918,27 @@ internal class LogGroups(
                             if (!e.message.contains("到达重试上限")) groupFailed = true
                             closeCard()
                         } else {
-                            val gIdx = raw.indexOfLast { it is Item.Group }.let { k ->
-                                if (k < 0) -1 else {
-                                    val g = raw[k] as Item.Group
-                                    val ok = failedHeads.contains(g.head) &&
-                                        e.reqId.isNotEmpty() &&
-                                        list[g.head].reqId == e.reqId
-                                    if (ok) k else -1
+                            // 12-22 复核修：同款——原 `indexOfLast` 只认 raw 最后一项，
+                            // 并发夹卡时预热失败挂不上卡；改为逐张倒查同 reqId 失败组。
+                            val gIdx = run {
+                                var found = -1
+                                for (k in raw.indices.reversed()) {
+                                    val g = raw[k] as? Item.Group ?: continue
+                                    if (!failedHeads.contains(g.head)) continue
+                                    val h = list[g.head]
+                                    if (e.reqId.isEmpty() || h.reqId != e.reqId) continue
+                                    found = k
+                                    break
                                 }
+                                found
                             }
                             if (gIdx >= 0) {
                                 val g = raw[gIdx] as Item.Group
                                 raw[gIdx] = Item.Group(
                                     g.head, g.members + i, g.absorbError, g.retryCount, g.pending,
-                                    isPreload = g.isPreload, standby = g.standby,
+                                    // ⚠️ 12-22 复核补：同款漏字段（dupCount 丢回默认 1）
+                                    dupCount = g.dupCount, isPreload = g.isPreload,
+                                    standby = g.standby,
                                 )
                             } else raw.add(Item.Bare(i))
                         }
