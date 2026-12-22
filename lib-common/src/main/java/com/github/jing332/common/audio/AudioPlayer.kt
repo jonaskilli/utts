@@ -18,6 +18,12 @@ class AudioPlayer(context: Context) {
      * 设置试听的 PCM 域增益（须在 [play] 之前）。转发给 [ExoAudioPlayer]，并记下是否存在
      * 非单位增益——存在则裸 PCM 不再走 AudioTrack 直通，确保与真朗读链同源。
      */
+    /** 试听测速：清空采样统计，须在 [play] 之前调用（12-22） */
+    fun resetSpeedSampling() = exoAudioPlayer.resetSpeedSampling()
+
+    /** 试听测速：本次播放的活跃帧总时长（秒），须在 [play] 返回后调用（12-22） */
+    fun sampledActiveSeconds() = exoAudioPlayer.sampledActiveSeconds()
+
     fun setPcmGain(loudnessGain: Float, outputVolume: Float) {
         pcmGainActive = kotlin.math.abs(loudnessGain - 1f) > 0.001f ||
                 kotlin.math.abs(outputVolume - 1f) > 0.001f

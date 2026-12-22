@@ -18,6 +18,7 @@ import com.drake.net.utils.runMain
 import com.github.jing332.common.audio.ExoPlayerHelper.createMediaSourceFromByteArray
 import com.github.jing332.common.audio.ExoPlayerHelper.createMediaSourceFromInputStream
 import com.github.jing332.common.audio.exo.LoudnessAudioProcessor
+import com.github.jing332.common.audio.exo.SpeedSamplingAudioProcessor
 import com.github.jing332.common.audio.exo.OutputVolumeAudioProcessor
 import kotlinx.coroutines.*
 import java.io.InputStream
@@ -69,6 +70,15 @@ class ExoAudioPlayer(val context: Context) {
      * 结论：核心诉求（试听能听到放大后的真实音量）已达成；上述两处差异只在极端峰值音频上
      * 有理论差异，正常朗读音频不可闻。
      */
+    /**
+     * 语速采样（12-22）：试听链也接线的原因——正式朗读在 DefaultResultProcessor
+     * 里学语速，试听走的是本类，原先不经过任何测量 ⇒ 用户配角色试听时那几下
+     * 白白出声，正式朗读前几段仍要重新学。挂上后可在试听播完读一次 activeSeconds，
+     * 把「配角色」变成一次提前标定。
+     *
+     * 纯旁路：统计后原样透传，不改音频一个字节（见 SpeedSamplingAudioProcessor.queueInput）。
+     */
+    private val speedSamplingProcessor = SpeedSamplingAudioProcessor()
     private val loudnessAudioProcessor = LoudnessAudioProcessor()
     private val outputVolumeAudioProcessor = OutputVolumeAudioProcessor()
 
@@ -79,6 +89,16 @@ class ExoAudioPlayer(val context: Context) {
      * [outputVolume] 用户总音量（会被 [OutputVolumeAudioProcessor] 夹到 0.05~2.0）。
      * 传 1.0 表示不处理，与真朗读链口径一致。
      */
+    /** 清空语速采样统计（每次试听播放前调用） */
+    fun resetSpeedSampling() = speedSamplingProcessor.resetStats()
+
+    /**
+     * 本次播放的「活跃帧总时长」（秒）。口径与正式朗读链一致：
+     * 只算有声帧、扣掉气口与首尾静音垫，不含标点停顿。
+     * [sampleRate] 传**原始采样率**（本链此时尚未重采样）。
+     */
+    fun sampledActiveSeconds(): Float = speedSamplingProcessor.activeSeconds()
+
     fun setPcmGain(loudnessGain: Float, outputVolume: Float) {
         loudnessAudioProcessor.setGain(loudnessGain)
         outputVolumeAudioProcessor.setVolume(outputVolume)
@@ -101,7 +121,9 @@ class ExoAudioPlayer(val context: Context) {
             ): AudioSink? {
                 return DefaultAudioSink.Builder(context)
                     .setAudioProcessors(
-                        arrayOf<AudioProcessor>(loudnessAudioProcessor, outputVolumeAudioProcessor)
+                        arrayOf<AudioProcessor>(
+                            speedSamplingProcessor, loudnessAudioProcessor, outputVolumeAudioProcessor
+                        )
                     )
                     // 强制 16bit：两个处理器都只接受 PCM_16BIT（其他编码会抛
                     // UnhandledAudioFormatException），关掉 float 输出确保走整数路径

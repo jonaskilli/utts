@@ -89,6 +89,9 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
     @Volatile
     private var totalSamples = 0L
 
+    /** 最近一次 [onConfigure] 的采样率；0 表示还没配置过 */
+    private var configuredSampleRate = 0
+
     fun resetStats() {
         synchronized(this) {
             frameSumSquares = 0.0
@@ -104,6 +107,9 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         }
         // 帧长随采样率换算：20ms 的样本数。上限保护：极端采样率也不会退化成 0
         samplesPerFrame = (inputAudioFormat.sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
+        // 12-22：记下本链实际配置的采样率，给「不知道自己采样率」的调用方用
+        //（试听链播放的是编码音频时，解码后的采样率只有 ExoPlayer 知道）。
+        configuredSampleRate = inputAudioFormat.sampleRate
         resetStats()
         return inputAudioFormat
     }
@@ -267,6 +273,13 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
         if (count == 0) return 0f
         return count * samplesPerFrame.toFloat() / sampleRate.toFloat()
     }
+
+    /**
+     * 同 [activeSeconds]，但用本链 [onConfigure] 时记录的采样率。
+     * 试听链播放编码音频时拿不到解码后采样率，走这个重载（12-22）。
+     */
+    fun activeSeconds(): Float =
+        if (configuredSampleRate > 0) activeSeconds(configuredSampleRate) else 0f
 
     /** 取帧 RMS（含末尾余量）并做 3 帧平滑，返回 (平滑后帧, 参考峰值)。[voicedSeconds] 与 [activeSeconds] 共用。 */
     private fun smoothedFrames(): Pair<FloatArray, Float> {
