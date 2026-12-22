@@ -212,7 +212,8 @@ object SystemTtsConfig {
     // ========== 尾音检测（12-21 新增） ==========
     // 合成音频末尾「戛然而止」（服务端截断）时打回重合成。
     // 判定在 DefaultResultProcessor 里做，算法见 lib-tts 的 AudioTailChecker
-    // （U阅 detectAbruptTail 同源移植），默认参数与 SynthesizerConfig 的兜底值必须一致。
+    // （移植自 U阅 detectAbruptTail；规则2 已分叉：本仓另要求到下一窗骤降 ≥30dB），
+    // 默认参数与 SynthesizerConfig 的兜底值必须一致。
 
     /**
      * 尾音检测总开关。

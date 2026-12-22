@@ -6,8 +6,11 @@ import kotlin.math.sqrt
 /**
  * 合成音频「尾音戛然而止」检测。
  *
- * 直接从 U阅 的 AudioDecodeUtil.detectAbruptTail 移植（规则与阈值同源），
+ * 移植自 U阅 的 AudioDecodeUtil.detectAbruptTail（规则 1/3 与全部阈值同源），
  * 只依赖纯 Kotlin —— 不碰 Android 解码器，方便离线单测与在 lib-tts 复用。
+ * ⚠️ **规则 2 已分叉（12-22）**：本仓规则 2 额外要求「最后可听窗到下一窗骤降 ≥30dB」，
+ * 只判硬切后补静音的形态；U阅 侧 `detectAbruptTail` 仍是旧判据（贴尾 3 窗 + ≥-42dBFS），
+ * 会把自然衰减收尾误判成截断。**别再把两侧当成同一套规则同步改动**。
  *
  * 检测对象是**原始解码 PCM**（16bit 小端、可按声道数交错），在变速/去静音/
  * 响度均衡之前量。理由与 U阅 一致：自然收尾有衰减拖尾，末窗电平会降到远低于语音电平；
