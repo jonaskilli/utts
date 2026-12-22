@@ -1181,10 +1181,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
      */
     private fun emitSilence(callback: android.speech.tts.SynthesisCallback) {
         val sampleRate = 16000
-        val samples = sampleRate * SILENCE_MS_FOR_UNSPEAKABLE / 1000
+        val silence = ByteArray(sampleRate * SILENCE_MS_FOR_UNSPEAKABLE / 1000 * 2)
         runCatching {
             callback.start(sampleRate, AudioFormat.ENCODING_PCM_16BIT, 1)
-            callback.audioAvailable(ByteArray(samples * 2))
+            // 分段写：回调声明的 maxBufferSize 可能只有 4KB，一次塞 6400 字节会被截断。
+            //（此处的闸在合成协程创建之前，不能复用 writeToCallBack——那个 helper 认
+            //  synthesizerJob，闸口可能还没有 job。）
+            val raw = callback.maxBufferSize.coerceAtLeast(2)
+            val chunk = if (raw % 2 == 0) raw else raw - 1
+            var offset = 0
+            while (offset < silence.size) {
+                val n = minOf(chunk.coerceAtLeast(2), silence.size - offset)
+                callback.audioAvailable(silence, offset, n)
+                offset += n
+            }
         }.onFailure { logW("静音应答失败: ${it.message}") }
         runCatching { callback.done() }
     }
