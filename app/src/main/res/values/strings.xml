@@ -362,7 +362,7 @@
     <string name="speed_balance">语速统一</string>
     <string name="speed_balance_summary">各发音人自动统一 · 目标 %1$s · 已学 %2$d 个</string>
     <string name="speed_target">语速统一到</string>
-    <string name="speed_target_summary">所有发音人的语速都拉到此值；多数有声书发音人实测落在 5.5~6.3 字/秒，5.8 附近最稳</string>
+    <string name="speed_target_summary">所有发音人的语速都拉到此值；5.5 字/秒约等于正常朗读，再高会明显偏赶</string>
     <string name="speed_reset">重置语速学习数据</string>
     <string name="speed_reset_summary">已学习 %1$d 个发音人，点击清空全部重新学习</string>
     <string name="speed_reset_confirm">将清空 %1$d 个发音人的语速学习数据，下次播放会重新开始学习。确定继续吗？</string>

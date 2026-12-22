@@ -6,7 +6,7 @@ import com.github.jing332.tts_server_android.conf.SystemTtsConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
 
 /**
- * 一次性迁移：「语速统一」出厂目标 5.0 → 5.8（12-22 用户令）。
+ * 一次性迁移：「语速统一」出厂目标 5.0 → 5.5（12-22 用户令「5.5 速度就已经够快了」）。
  *
  * ## 为什么必须迁移
  *
@@ -33,13 +33,13 @@ object SpeedTargetDefaultMigration {
     private const val MARKER_PREF = "migration_flags"
 
     /** 执行标记：存在即已迁移过，不再碰用户的滑杆值 */
-    private const val MARKER_KEY = "speedTargetDefaultMigrated58"
+    private const val MARKER_KEY = "speedTargetDefaultMigrated55"
 
     /** 12-06 ~ 12-22 的出厂值，只认这个数 */
     private const val OLD_DEFAULT = 5.0f
 
     /** 12-22 新出厂值，与 SpeakerSpeedManager.TARGET_CHARS_PER_SEC 同源 */
-    private const val NEW_DEFAULT = 5.8f
+    private const val NEW_DEFAULT = 5.5f
 
     fun runOnce() {
         val prefs = (app as Context).getSharedPreferences(MARKER_PREF, Context.MODE_PRIVATE)
