@@ -1092,6 +1092,16 @@ internal class LogGroups(
             val raw = ArrayList<Item>(list.size)
             var head = -1
             var members = ArrayList<Int>()
+            // 12-22（用户实报 19:24 第63章段30：同段同一发音人的重试被劈成两张卡，
+            // 第二张「红字当正文、14sp、没有请求前缀」，第一张还永久挂着「请求中」）：
+            // reqId → 这张卡的卡头下标。开卡时登记；续卡把**另一笔请求**
+            //（reqId 不同，但同段、同书章、同发音人、同正文）并进已有卡时，
+            // 把它的 reqId 也指向同一个卡头。
+            // 为什么必须有这张表：续卡只搬走了「请求行」，后续的失败行/重试行/成功行
+            // 仍按**自己的 reqId** 找卡 —— 找不到就掉进 `configId != 0 -> openCard`，
+            // 以 ERROR 身份当上新卡头（正文按 ERROR 染红、走 14sp 主体、没有「请求音频：」前缀），
+            // 而原卡既收不到结局、又被移出 failedHeads ⇒ 永久「请求中」。
+            val chainHeadOf = HashMap<String, Int>()
             // 失败组头行标记（10-10 行级丸配套）：请求行本身是 INFO，失败丸（失败）的依据
             // 是「该组以失败收场」——ERROR 子行/主行收卡时把 head 记进来，渲染侧查此表
             val failedHeads = HashSet<Int>()
@@ -1200,6 +1210,13 @@ internal class LogGroups(
                     // 时间窗先挡一刀：更早的项只会更早，超过 120 秒就没必要再往回翻了
                     if (!withinSeconds(gh.time, e.time, 120)) break
                     val sReq = e.reqId.isNotEmpty() && gh.reqId == e.reqId
+                    // ===== 12-22 终版（用户令「同一音色失败后重试在一张卡上」，不要拆卡）=====
+                    // 续卡判据**不看 reqId**：U阅 的 play() 掐断在途合成后重提，UTTS 收到的
+                    // 是一笔新请求、给的是新 reqId，可它仍是「同一段、同一发音人」的又一次
+                    // 尝试 —— 用户要看的就是一张卡上「失败 → 重试 → 成功」。
+                    // ⚠️ 跨 reqId 并卡后，结果行为什么还能挂回这张卡：
+                    // 靠 chainHeadOf（续卡时把新 reqId 也登记到本卡卡头），不再要求同 reqId。
+                    // 下面还会再验 configId/roleName/正文，任一不同都不续（宁可多一张卡）。
                     val sPara = e.paraIndex >= 0 && gh.paraIndex == e.paraIndex &&
                         gh.bookName == e.bookName && gh.chapterTitle == e.chapterTitle
                     if (!sReq && !sPara) continue
@@ -1246,6 +1263,9 @@ internal class LogGroups(
                 raw.removeAt(candIdx)
                 failedHeads.remove(last.head)
                 head = last.head
+                // 12-22：本笔（新 reqId）从此归这张卡——它的失败行/重试行/成功行都靠这里
+                // 找回卡头，否则会另开一张「红字正文」的假卡（见 chainHeadOf 注释）。
+                e.reqId.takeIf { it.isNotEmpty() }?.let { chainHeadOf[it] = head }
                 // absorbError 那条（失败全文）原本不進 members，续卡后要把它挪进成员区，
                 // 否则失败原因会整条消失（用户要靠它看「为什么失败」）
                 members = ArrayList(last.members).apply {
@@ -1409,6 +1429,8 @@ internal class LogGroups(
                 // 12-11（用户定稿）：这里**不做吸收**——兜底是另起一张卡（见下方说明）。
                 groupHasStandby = startsAsStandby
                 head = requestIdx
+                list[requestIdx].reqId.takeIf { it.isNotEmpty() }
+                    ?.let { chainHeadOf[it] = requestIdx }
                 // ===== 12-11（用户定稿）：兜底是**另一张卡**，不吸收原音色那张 =====
                 // 用户原话：「第一次失败，第二次触发兜底，兜底那就是换了发音人，所以需要
                 // 另起卡，所以第一张卡是失败，第二张卡是兜底+成功，然后这个第二张卡下面
@@ -1449,7 +1471,9 @@ internal class LogGroups(
                     if (g.members.any { groupHasSuccessSub(list[it]) }) continue
                     if (!failedHeads.contains(g.head) && g.absorbError < 0) continue
                     val h = list.getOrNull(g.head) ?: continue
-                    if (h.reqId != e.reqId) continue
+                    // 12-22：续卡并入的那一笔用过的 reqId（chainHeadOf）也算同一张卡，
+                    // 否则跨 reqId 重提成功后，成功行挂不回失败卡、只能在卡外落成裸行。
+                    if (h.reqId != e.reqId && chainHeadOf[e.reqId] != g.head) continue
                     // 12-09 复核修：一次请求可被规则拆 2~3 笔（旁白/对话共享同一 reqId），
                     // 只比 reqId 会把「对话笔的成功行」挂进「旁白笔的失败卡」。
                     // 成功子行本身不含正文，没法像 reopenSameSegmentCard 那样比 boldBodyOf，
@@ -1599,7 +1623,9 @@ internal class LogGroups(
                     // 判据看文案而非 indent：实时路径（SysttsFilter）给的 indent 恒 0，
                     // 回读路径由 TtsLogViewModel 按前缀还原为 1；两条路都要挂得上。
                     e.level == LogLevel.WARN && isTailCheckProcessRow(e.message) -> {
-                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
+                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId ||
+                                chainHeadOf[e.reqId] == head)
+                        ) {
                             members.add(i)
                         } else {
                             var attached = false
@@ -1607,7 +1633,8 @@ internal class LogGroups(
                                 for (k in raw.indices.reversed()) {
                                     val g = raw[k] as? Item.Group ?: continue
                                     val h = list.getOrNull(g.head) ?: continue
-                                    if (h.reqId != e.reqId) continue
+                                    // 12-22：续卡并入的那一笔用过的 reqId 也算同一张卡
+                                    if (h.reqId != e.reqId && chainHeadOf[e.reqId] != g.head) continue
                                     if (!withinSeconds(h.time, e.time, 120)) continue
                                     raw[k] = Item.Group(
                                         g.head, g.members + i, g.absorbError, g.retryCount, g.pending,
@@ -1653,7 +1680,8 @@ internal class LogGroups(
                     e.level == LogLevel.ERROR && (
                         e.indent > 0 ||
                             (head >= 0 && e.message.contains("<br>") &&
-                                e.reqId.isNotEmpty() && e.reqId == list[head].reqId) ||
+                                e.reqId.isNotEmpty() &&
+                                (e.reqId == list[head].reqId || chainHeadOf[e.reqId] == head)) ||
                             (head < 0 && e.message.contains("<br>") && e.reqId.isNotEmpty())
                         ) -> {
                         val hadHead = head >= 0
@@ -1710,7 +1738,9 @@ internal class LogGroups(
                                     if (!failedHeads.contains(g.head)) continue
                                     val h = list[g.head]
                                     // 同一笔重试链：UTTS 重试沿用同一 reqId
-                                    if (h.reqId.isEmpty() || h.reqId != e.reqId) continue
+                                    if (h.reqId.isEmpty() ||
+                                        (h.reqId != e.reqId && chainHeadOf[e.reqId] != g.head)
+                                    ) continue
                                     // 同一发音人（configId=0 的旧日志无法判身份 ⇒ 放行）
                                     if (h.configId != 0L && e.configId != 0L &&
                                         h.configId != e.configId
@@ -1859,7 +1889,7 @@ internal class LogGroups(
                         // 现在：同 reqId（或旧日志无 reqId 无法判定）才记本卡；否则走下面
                         // 的倒查分支，按 reqId 找回它自己的失败卡。
                         if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId.isEmpty() ||
-                                list[head].reqId == e.reqId)
+                                list[head].reqId == e.reqId || chainHeadOf[e.reqId] == head)
                         ) {
                             // ①本组还开着（失败行之后、收卡之前）：记在本次开卡上且**不关组**，
                             //   后面那次失败与本次重试同属一条失败链。
@@ -1887,7 +1917,9 @@ internal class LogGroups(
                                     val g = raw[k] as? Item.Group ?: continue
                                     if (!failedHeads.contains(g.head)) continue
                                     val h = list[g.head]
-                                    if (h.reqId.isEmpty() || h.reqId != e.reqId) continue
+                                    if (h.reqId.isEmpty() ||
+                                        (h.reqId != e.reqId && chainHeadOf[e.reqId] != g.head)
+                                    ) continue
                                     val tailIdx = if (g.absorbError >= 0) g.absorbError
                                     else g.members.lastOrNull() ?: g.head
                                     if (!withinSeconds(list[tailIdx].time, e.time, 60)) continue
@@ -1926,7 +1958,9 @@ internal class LogGroups(
                         } ||
                             e.message.replace(RE_HTML_TAG, "").contains("到达重试上限")
                         ) -> {
-                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId)) {
+                        if (head >= 0 && (e.reqId.isEmpty() || list[head].reqId == e.reqId ||
+                                chainHeadOf[e.reqId] == head)
+                        ) {
                             members.add(i)
                             if (!e.message.contains("到达重试上限")) groupFailed = true
                             closeCard()
@@ -1939,7 +1973,8 @@ internal class LogGroups(
                                     val g = raw[k] as? Item.Group ?: continue
                                     if (!failedHeads.contains(g.head)) continue
                                     val h = list[g.head]
-                                    if (e.reqId.isEmpty() || h.reqId != e.reqId) continue
+                                    if (e.reqId.isEmpty()) continue
+                                    if (h.reqId != e.reqId && chainHeadOf[e.reqId] != g.head) continue
                                     found = k
                                     break
                                 }
@@ -2304,6 +2339,13 @@ internal class LogGroups(
                     if (g.absorbError >= 0) continue
                     if (failedHeads.contains(g.head)) continue
                     if (g.members.any { groupHasSuccessSub(list[it]) }) continue
+                    // ===== 12-22（用户实报「失败卡上还挂着请求中」）=====
+                    // 卡内已有的**真失败行**（源错误/超时/获取失败）就是结局证据，只是没走
+                    // absorbError。「失败丸 + 请求中」同框自相矛盾，这里一并挡掉。
+                    // 正常路径下续卡并入的那一笔会带上成功行、根本走不到这里；
+                    // 这一条只兜底「失败行在、结局行还没落盘」的半截卡与历史日志。
+                    if (g.members.any { list[it].level == LogLevel.ERROR }) continue
+                    if (list.getOrNull(g.head)?.level == LogLevel.ERROR) continue
                     // 11-30 复核修：重建 Group 必须带上 dupCount，否则「合成 N 次」
                     // 灰字会回落成 1；该卡若一直收不了口就永久丢计数。命名参数写法
                     // 的好处正在此——新增字段时不会静默丢，但这里是**位置参数**混命名，
