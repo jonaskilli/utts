@@ -333,13 +333,20 @@ object SystemTtsConfig {
     /**
      * 语速均衡目标：字/秒。
      *
-     * 中文有声书舒适区间 4~5.5 字/秒，取 5.0 作中位默认，多数发音人只需小幅调整。
+     * 12-22 从 5.0 提到 **5.8**：用户库里 377 个发音人的实测语速中位已到 5.91
+     * （豆包 130 个音色中位 6.24），目标留在 5.0 等于让 84% 的发音人被减速，
+     * 用户听感「豆包拉平后比正常还慢、每次都得手动补偿」。
+     * 带宽随目标走（×0.970 ~ ×1.030）⇒ 5.8 下带 = 5.63 ~ 5.97，两端都只轻拉。
      * 可调区间 3~8（代码里夹紧），超出后 Sonic 变速不变调的失真会明显。
+     *
+     * ⚠️ 本值是**已存设备**的实际生效值，改 [initialValue] 只影响新装；
+     * 老设备的 5.0 由 [com.github.jing332.tts_server_android.service.systts.SpeedTargetDefaultMigration]
+     * 一次性升上来（只升「仍是出厂 5.0」的，用户手调过的值不动）。
      */
     val speedTargetCharsPerSec = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,
         key = "speedTargetCharsPerSec",
-        initialValue = 5f
+        initialValue = 5.8f
     )
 
     /**

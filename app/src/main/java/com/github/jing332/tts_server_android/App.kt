@@ -210,6 +210,15 @@ class App : Application() {
                 }
             }
 
+            // 12-22 一次性迁移：「语速统一」出厂目标 5.0 → 5.8。
+            // 只升「仍是出厂 5.0」的设备，用户手调过的值一律不动（判据见迁移类注释）。
+            // 幂等（带标记只跑一次），失败只记日志、保持 5.0 不阻塞启动。
+            runCatching {
+                com.drake.net.utils.withIO {
+                    com.github.jing332.tts_server_android.service.systts.SpeedTargetDefaultMigration.runOnce()
+                }
+            }
+
             HanlpManager.initDir(
                 context.getExternalFilesDir("hanlp")?.absolutePath
                     ?: "/data/data/$packageName/files/hanlp"
