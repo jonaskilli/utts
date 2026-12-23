@@ -60,7 +60,7 @@ fun GlobalAudioParamsDialog(onDismissRequest: () -> Unit) {
 
         // 重置目标=1.0（跟随），全 1.0 时重置键置灰
         resetValue = 1f,
-        // 范围 = 实际生效区间（装配处夹幅 0.5~2.0），与三层弹窗/插件弹窗同一份常量，
+        // 范围 = 手动层实际生效区间（装配处只夹手动层，拉平倍率不夹；12-23），与三层弹窗/插件弹窗同一份常量，
         // 不再出现「拖到 2.5 没反应」的死区（12-10 用户令）。
         speedRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
         speed = speed,

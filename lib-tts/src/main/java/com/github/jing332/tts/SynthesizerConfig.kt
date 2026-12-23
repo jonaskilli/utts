@@ -48,7 +48,7 @@ data class SynthesizerConfig(
     var tailCheckEnabled: ValueProvider<Boolean> = { true },
 
     /**
-     * 段级响度限幅补偿（12-22 新增）。默认开启。
+     * 段级响度拉平（12-22 新增，12-23 改为双向全量）。默认开启。
      *
      * 补 [SpeakerLoudnessManager] 结构上补不了的那块：响度均衡是「按发音人一条固定增益」，
      * 对齐均值、对不齐同一发音人**句间方差**（实测豆包 磁性俊宇 同章 7 句极差 14 dB）。

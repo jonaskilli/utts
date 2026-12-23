@@ -16,7 +16,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.log10
-import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sqrt
 
@@ -102,41 +101,9 @@ object SpeakerLoudnessManager {
     private const val MIN_TARGET_DBFS = -24.0f
     private const val MAX_TARGET_DBFS = -10.0f
 
-    /**
-     * 增益硬量程（±dB）。**上限 9.54 dB（= 3.0 倍，用户 12-06 定）**。
-     *
-     * 用户原话：「以前有的音量需要调到三倍」，随后拍板「上限改为 3 倍」。
-     *
-     * ## 一稿的两个问题（都已修）
-     *
-     * 1. **上层比下层宽松，调了被静默砍掉**（主因）：本类原允许 +10 dB（3.16 倍），
-     *    但下游 [LoudnessAudioProcessor.setGain] 只放行 0.35~2.4 倍，
-     *    2.4 倍 = +7.6 dB。用户调 3 倍实际只得到 2.4 倍，而且不报错、不提示。
-     *    现在两层统一到 3.0 倍，改一边必须同步另一边。
-     * 2. **量程确实不够**：千嶂-对话男声实测 active RMS -26.4 dB，
-     *    目标 -15 dB 需 +11.4 dB（3.7 倍）。3 倍封顶后仍差 1.9 dB，
-     *    属于用户明示接受的范围（宁可不失真也不要继续放大）。
-     *
-     * ## 为什么 3 倍是上限（实测）
-     *
-     * 拿千嶂原始音频（active RMS -25.0 dB、峰值仅 21%）逐级放大并过 tanh 软限幅：
-     *
-     * | 增益 | 倍率 | 输出 RMS | 峰值 | 硬削波 |
-     * |-----|------|---------|------|--------|
-     * | +7.60 dB | 2.40x（旧夹点） | -18.6 dB | 50% | 0% |
-     * | +9.54 dB | 3.00x（新上限） | -16.9 dB | 63% | 0% |
-     * | +11.40 dB | 3.72x（千嶂所需） | -15.2 dB | 78% | 0% |
-     *
-     * 3 倍时峰值 63%、硬削波 0，余量健康。上限取用户拍板的 3 倍；
-     * 千嶂这类极轻发音人仍差 0.8~1.9 dB（视测量口径），属可接受的尾差。
-     *
-     * ⚠️ 12-07 默认目标由 -15 改回 -17 后，上表里「目标 -15 dB 需 +11.4 dB」这个最坏例子
-     * 按新目标只需 **+9.4 dB（2.95 倍）**，正好落在 3 倍上限之内——
-     * 也就是说默认口径下 3 倍已经够用，那 0.8~1.9 dB 的尾差只在用户把目标调高到 -15 时才出现。
-     *
-     * ⚠️ 必须与 [LoudnessAudioProcessor.MAX_GAIN] 同源（那边是线性 3.0f）。
-     */
-    private const val MAX_GAIN_DB = 9.54f
+    // 12-23 用户令「目标就是拉平，不管语速还是音量，影响到拉平的除非必要都不要保留」：
+    // 取消增益硬量程（原 ±9.54 dB = 3 倍）、首样本半强度、向同插件先验收缩。
+    // 现在直接按「目标 − 实测」全量施加，只保留非法值（NaN/Inf）防护。
 
     /** 前多少段全学（每段都分析），快速把发音人响度测准 */
     private const val FULL_LEARN_SAMPLES = 5
@@ -166,25 +133,6 @@ object SpeakerLoudnessManager {
      * 旧值 48 意味着新样本只占 1/49，响度漂移后几乎追不上。
      */
     private const val MAX_AVERAGE_WEIGHT = 8
-
-    /**
-     * 小样本收缩时「同插件先验」的等效样本数（12-09 新增）。
-     *
-     * 越大越保守（先验压得越久、越不容易被单段带偏），越小越信自己。
-     * 取 2 的依据：真机反推的李铁手案例里，第 1 句原始值比兄弟先验响 2.4 dB，
-     * 权重 2 能把第 2 段的过度压缩从 -3.7 dB 收到 -2.1 dB；
-     * 而样本到 5 条时自身权重已占 5/7，先验自然淡出，不会压制真实差异。
-     */
-    private const val PRIOR_SHRINK_WEIGHT = 2f
-
-    /**
-     * 完全没有兄弟先验时的首样本置信度（12-09 新增）：只施加这个比例的纠正。
-     *
-     * 0.5 = 第一段只走一半（后续段补足）。理由：单样本残差实测 P90 3.3 dB，
-     * 全强度会把一次性异常误差原样播出去；而 0.5 仍能让第一段就明显靠近目标，
-     * 不违背「前几句就开始拉」的诉求。
-     */
-    private const val FIRST_SAMPLE_CONFIDENCE = 0.5f
 
     /**
      * 学习数据文件：/storage/emulated/0/Download/chajian/mingwuyan/loudness_stats.json
@@ -318,7 +266,6 @@ object SpeakerLoudnessManager {
      *
      * 安全约束：
      * - 只有**同插件已学发音人 ≥ [WARMUP_MIN_SIBLINGS] 个**才预热，单个样本不算「均值」。
-     * - 预热同样受 [MAX_GAIN_DB] 量程约束，不会因先验而超量放大。
      * - 局部/系统 TTS 不走插件分组（[SpeakerKeys.pluginIdOf] 对非插件返回空串），行为不变。
      *
      * @param config 当前 TTS 配置
@@ -338,50 +285,19 @@ object SpeakerLoudnessManager {
             if (priorDb == null || !priorDb.isFinite()) {
                 return LoudnessInfo(key, 1f, false)
             }
-            val warmupDb = (targetDb() - priorDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
+            val warmupDb = targetDb() - priorDb
+            if (!warmupDb.isFinite()) return LoudnessInfo(key, 1f, false)
             return LoudnessInfo(key, dbToGain(warmupDb), false)
         }
         val measuredDb = stat.dbForGain()
         if (!measuredDb.isFinite()) return LoudnessInfo(key, 1f, false)
 
-        // 12-09：样本少时把估计值往同插件先验**收缩**，抑制「单段异常值带偏后续段落」。
-        // 真机反推案例（nami 李铁手，兄弟先验 -15.7 dB）：第 1 句引擎原始 -13.3 dB（偏响），
-        // 旧算法直接把它当均值 ⇒ 第 2 句吃 -3.7 dB，原始 -17.0 的句子被打到 -20.7 dB（听感「没拉高」）；
-        // 收缩后第 2 句估计值 -14.9 dB ⇒ 只吃 -2.1 dB，同一句落到 -19.1 dB。
-        // 注意：**不是延后生效**——第 1 句仍然立刻按先验施加增益，这里只是让后续几段的估计更稳。
-        val estDb = shrinkTowardSiblingPrior(key, SpeakerKeys.pluginIdOf(config), measuredDb, stat.count)
-        var correctionDb = (targetDb() - estDb).coerceIn(-MAX_GAIN_DB, MAX_GAIN_DB)
-
-        // 没有兄弟先验时（新插件/首个音色）退化成「单样本直采」：只施加一部分纠正。
-        // 依据：单样本残差实测 P90 3.3 dB，全强度会把一次性异常误差原样带进播放；
-        // 第 2 段起（count≥2）恢复全强度，所以仍在前几句内收敛，不牺牲「早拉」。
-        if (stat.count <= 1 && siblingLoudnessPriorDb(SpeakerKeys.pluginIdOf(config), key) == null) {
-            correctionDb *= FIRST_SAMPLE_CONFIDENCE
-        }
-
+        // 12-23：不再做小样本向先验收缩、不再对首样本打折、不再夹增益量程，
+        // 直接按「目标 − 实测」全量施加（用户令：影响到拉平的除非必要都不要保留）。
+        val correctionDb = targetDb() - measuredDb
+        if (!correctionDb.isFinite()) return LoudnessInfo(key, 1f, false)
         val gain = dbToGain(correctionDb)
         return LoudnessInfo(key, gain, true)
-    }
-
-    /**
-     * 把「自己的实测均值」往「同插件其它发音人的均值」收缩（经验贝叶斯式的小样本平滑）。
-     *
-     * `估计值 = (自身均值 × 自身样本数 + 先验 × 先验权重) / (自身样本数 + 先验权重)`
-     *
-     * - 自身样本数取 [MAX_AVERAGE_WEIGHT] 封顶（与 [recordLocked] 的均值权重同源，避免两处口径打架）；
-     * - 没有兄弟先验（兄弟 < [WARMUP_MIN_SIBLINGS]）时**原样返回**，行为与改动前完全一致；
-     * - 先验权重 [PRIOR_SHRINK_WEIGHT] = 2 ⇒ 1 个样本时自身只占 1/3、2 个占 1/2、5 个占 5/7，
-     *   样本攒够后先验自动淡出，不会长期压制真实差异。
-     */
-    private fun shrinkTowardSiblingPrior(
-        key: String,
-        pluginId: String,
-        measuredDb: Float,
-        count: Int,
-    ): Float {
-        val prior = siblingLoudnessPriorDb(pluginId, key) ?: return measuredDb
-        val w = count.coerceAtMost(MAX_AVERAGE_WEIGHT).toFloat()
-        return (measuredDb * w + prior * PRIOR_SHRINK_WEIGHT) / (w + PRIOR_SHRINK_WEIGHT)
     }
 
     /**

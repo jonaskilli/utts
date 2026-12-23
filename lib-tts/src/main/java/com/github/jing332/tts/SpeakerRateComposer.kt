@@ -14,8 +14,8 @@ import com.github.jing332.tts.synthesizer.TtsConfiguration
  *
  * | 维度 | 倍率 |
  * |---|---|
- * | 语速 | 拉平增益×用户总调节（[balanceSpeed]）× 插件层 × 配置项层 |
- * | 音量 | 响度增益（外部施加）× 全局总音量 × 插件层 × 配置项层 |
+ * | 语速 | 拉平增益×用户总调节（[balanceSpeed]，不夹）× 插件层 × 配置项层（手动层夹 0.5~2.0） |
+ * | 音量 | 响度增益（外部施加，不夹）× 全局总音量（不夹）× 插件层 × 配置项层（手动层夹 0.5~2.0） |
  * | 音高 | 全局层 × 插件层 × 配置项层（无拉平，默认 1.0） |
  *
  * 层归属（别接错，恢复 UI 时踩过一次）：
@@ -27,23 +27,32 @@ import com.github.jing332.tts.synthesizer.TtsConfiguration
  */
 object SpeakerRateComposer {
 
-    /** 最终倍率夹幅：三层相乘可能叠到极端值，超出后 Sonic 失真、音量削波 */
+    /**
+     * 三层手调倍率的滑杆区间（UI 用）。
+     *
+     * 12-23：**不再夹拉平增益**——`balanceSpeed` 是自动拉平的结果，夹它会把拉平算出的
+     * 倍率砍回区间内（用户令：影响到拉平的除非必要都不要保留）。这里只用来限制手动层。
+     */
     const val MIN_RATE = 0.5f
     const val MAX_RATE = 2.0f
 
     private fun pluginParams(config: TtsConfiguration) =
         (config.source as? PluginTtsSource)?.plugin?.audioParams
 
-    /** 最终语速倍率（已含拉平增益与用户总调节） */
+    /** 最终语速倍率（已含拉平增益与用户总调节；拉平倍率不夹） */
     fun speed(config: TtsConfiguration, balanceSpeed: Float): Float {
         val p = pluginParams(config)?.speed ?: 1f
-        return (balanceSpeed * p * config.audioParams.speed).coerceIn(MIN_RATE, MAX_RATE)
+        // 手动层（插件×配置项）仍按滑杆区间夹；拉平增益与用户总调节不夹，
+        // 否则目标/实测算出的倍率会被截断，拉不到目标语速。
+        val manual = (p * config.audioParams.speed).coerceIn(MIN_RATE, MAX_RATE)
+        return balanceSpeed * manual
     }
 
-    /** 最终音量倍率（已含全局总音量；响度增益由调用方单独施加） */
+    /** 最终音量倍率（已含全局总音量；响度增益由调用方单独施加；拉平增益不夹） */
     fun volume(config: TtsConfiguration, outputVolume: Float): Float {
         val p = pluginParams(config)?.volume ?: 1f
-        return (outputVolume * p * config.audioParams.volume).coerceIn(MIN_RATE, MAX_RATE)
+        val manual = (p * config.audioParams.volume).coerceIn(MIN_RATE, MAX_RATE)
+        return outputVolume * manual
     }
 
     /**

@@ -85,7 +85,7 @@ class ExoAudioPlayer(val context: Context) {
     /**
      * 设置试听的 PCM 域增益，须在 [play] 之前调用（下一次 play 生效）。
      *
-     * [loudnessGain] 响度均衡增益（会被 [LoudnessAudioProcessor] 夹到 0.35~3.0）；
+     * [loudnessGain] 响度均衡增益（12-23 起不夹量程，只挡非法值）；
      * [outputVolume] 用户总音量（会被 [OutputVolumeAudioProcessor] 夹到 0.05~2.0）。
      * 传 1.0 表示不处理，与真朗读链口径一致。
      */

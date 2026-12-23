@@ -2,13 +2,12 @@ package com.github.jing332.tts.loudness
 
 import kotlin.math.abs
 import kotlin.math.log10
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * 段级响度限幅补偿（12-22 新增）
+ * 段级响度拉平（12-22 新增；12-23 改为双向全量）
  *
  * ## 它补的是 [SpeakerLoudnessManager] 结构上补不了的那一块
  *
@@ -33,27 +32,12 @@ import kotlin.math.tanh
  * 同一天同一音色 77 段成品的分布：-28.8 ~ -14.7 dB，σ=2.48；
  * 其它音色 σ 只有 0.9~1.5 ⇒ 这不是全局算法缺陷，是**这个音色把情绪写进了音量**。
  *
- * ## 为什么是「只补不压」
+ * ## 12-23 起：双向全量拉平
  *
- * 12-09 已定稿：逐笔归一会抹平「喊话 / 低语」的表现力，
- * 那时判的是「残余 2.4 dB 属引擎句间真实电平抖动，单条增益补不掉；不做逐笔归一」。
- * 本轮实测的 14 dB 已经远超当时的 2.4~7.4 dB 标定，属那个结论的**量变到质变**，
- * 但仍不做全段归一：只把「明显偏小」的段往上抬，偏大的一律不动。
- * ⇒ 大喊的段落还是大喊，低语的段落仍比正常低几 dB（只是不再低到「隔着门」）。
- *
- * ## 参数（12-22 用户拍板，别再自行放宽）
- * - 目标 [targetDb] 由调用方给（`SynthesizerConfig.loudnessTargetDb`，默认 -17 dBFS），
- *   与本仓学习口径**同一个目标**，不另立一套标准；
- * - 死区 1.5 dB：`目标 − 实测 ≤ 1.5` 就不动（含所有「偏大」的段）；
- * - 单段最多 +9 dB：这是本类**独立、更保守**的上限，与管线增益上限
- *   [SpeakerLoudnessManager.MAX_GAIN_DB]（9.54 dB，= [LoudnessAudioProcessor.MAX_GAIN] 3.0x）
- *   不是同一个数，也不要求相等：管线增益是「按发音人对齐均值」，本类只在出口补残差，
- *   单段补到 9 dB 已经足够（实测最差那一段需要 +11.8 dB，取 9 后成品到 -19.8 dB）；
- *   取更小值可以避免「把一句十分安静的低语硬拉成正常音量」破坏情绪表达。
- * - 语音占比 < 15% 或整段接近静音：跳过（放大底噪/呼吸声比小声音更难听）；
- * - 峰值保护：补偿后峰值不得超过 0.92（软限幅起点）。
- *   若成品峰值本就 > 0.92（例如固定增益已经把某段推到 0 dB），**不压**——直接跳过本段，
- *   把「固定增益推到顶」留给 tanh 兜底，不在这一层反向调小。
+ * 用户令「目标就是拉平，不管语速还是音量，影响到拉平的除非必要都不要保留」：
+ * 取消「只补不压」、死区、单段 +9 dB 上限与峰值保护，按 `目标 − 实测` 直接乘整段常数增益
+ * （偏小的段放大、偏大的段压小）。
+ * 只保留测量有效性（段太短 / 静音 / 语音占比过低）与 NaN/Inf 防护。
  *
  * ## 与 [LoudnessAudioProcessor] 的关系（别混）
  * - [LoudnessAudioProcessor]：管线内，**整段一个常数增益**，带 1600 样本渐变，
@@ -83,15 +67,6 @@ object SegmentLoudnessCompensator {
     /** 短于此样本数的段不处理：24kHz 时 20ms、48kHz 时 10ms（采样率由配置决定，不写死 24k）。 */
     private const val MIN_SAMPLES = 480L
 
-    /** 死区：需要补的量不超过它就不动。 */
-    private const val DEAD_ZONE_DB = 1.5f
-
-    /** 单段最大补偿量（dB）。本类独立上限，见类注释「参数」第一条。 */
-    const val DEFAULT_MAX_BOOST_DB = 9.0f
-
-    /** 实际施加的下限：不足 0.5 dB 的处理没有听感收益，只有浮点误差风险。 */
-    private const val MIN_APPLY_DB = 0.5f
-
     /** 语音占比门槛：低于它判为「气声/静音为主」，不放大。 */
     private const val MIN_VOICED_RATIO = 0.15f
 
@@ -113,8 +88,7 @@ object SegmentLoudnessCompensator {
         val appliedDb: Float,
         /**
          * 非 null = 跳过的原因：
-         * `bad-config`（目标/上限不是有限值）/ `boost-disabled`（上限 ≤0）/ `too-short` /
-         * `silent` / `low-voiced` / `no-need`（含比目标大的段）/ `peak-limited`（峰值保护把可用量压到下限以下）。
+         * `bad-config`（目标不是有限值）/ `too-short` / `silent` / `low-voiced`。
          */
         val skipped: String?,
     ) {
@@ -130,21 +104,15 @@ object SegmentLoudnessCompensator {
      * @param pcm 成品 PCM 字节；会被**就地**改写（调用方传的是 `toByteArray()` 的新数组，
      *   不会污染待写缓存之外的任何缓冲）。
      * @param targetDb 目标响度（dBFS，voice-gated active RMS 口径）。
-     * @param maxBoostDb 单段最大补偿量（dB）。
      */
     fun compensate(
         pcm: ByteArray,
         targetDb: Float,
-        maxBoostDb: Float = DEFAULT_MAX_BOOST_DB,
     ): Stats {
-        // 配置层异常保护（12-22 复核提出）：targetDb/maxBoostDb 若是 NaN/Inf，
-        // 下面 `(shaped * gain)` 会算出 NaN，最后的 `(NaN * 32767).toInt()` 在 JVM 上等于 0，
+        // 配置层异常保护：targetDb 若是 NaN/Inf，下面 `(shaped * gain)` 会算出 NaN，
         // 整段音频会被静默清零、却仍然报 applied=true——比不补糟糕得多，所以先挡掉。
-        if (!targetDb.isFinite() || !maxBoostDb.isFinite()) {
+        if (!targetDb.isFinite()) {
             return Stats(0f, 0f, 0f, 0f, "bad-config")
-        }
-        if (maxBoostDb <= 0f) {
-            return Stats(0f, 0f, 0f, 0f, "boost-disabled")
         }
         val totalSamples = pcm.size / 2L
         if (totalSamples < MIN_SAMPLES) {
@@ -189,23 +157,10 @@ object SegmentLoudnessCompensator {
         }
 
         // ---------- 期望补偿 ----------
-        val needDb = targetDb - measuredDb
-        // 只补不压：需要量为负（本段偏大）或落在死区内，一律不动
-        if (needDb <= DEAD_ZONE_DB) {
-            return Stats(measuredDb, peak, voicedRatio, 0f, "no-need")
-        }
-        var gainDb = min(needDb, maxBoostDb)
-
-        // 峰值保护：补偿后峰值不得越过软限幅起点
-        if (peak > 0f) {
-            val peakLimitDb = dbOf(SOFT_LIMIT_THRESHOLD / peak)
-            if (peakLimitDb < gainDb) gainDb = peakLimitDb
-        }
-        // 峰值保护把可用量压到施加下限（0.5 dB）以下 ⇒ 这一段已经接近顶满，本层不再补。
-        // 注意触发面比「顶到 0 dB」宽：成品峰值落在 0.61~0.87 之间就可能算出 <0.5 dB 的可用余量，
-        // 因为软限幅起点是 0.92。留着给管线里的 tanh 兜底，避免「越补越闷」。
-        if (gainDb < MIN_APPLY_DB) {
-            return Stats(measuredDb, peak, voicedRatio, 0f, "peak-limited")
+        // 12-23：双向全量拉平，不再留死区、不再只补不压、不再封顶单段增益或做峰值保护。
+        val gainDb = targetDb - measuredDb
+        if (!gainDb.isFinite()) {
+            return Stats(measuredDb, peak, voicedRatio, 0f, "bad-config")
         }
 
         // ---------- 第二遍：施加 ----------

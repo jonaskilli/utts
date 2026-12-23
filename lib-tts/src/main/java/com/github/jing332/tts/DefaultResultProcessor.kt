@@ -194,7 +194,8 @@ internal class DefaultResultProcessor(
     }
 
     /**
-     * 段级响度限幅补偿（12-22）：对整段成品 PCM 就地乘一个**整段常数**增益，只补不压。
+     * 段级响度拉平（12-22 新增，12-23 改为双向全量）：对整段成品 PCM 就地乘一个**整段常数**增益，
+     * 偏小放大、偏大压小，直接拉到目标响度。
      *
      * ## 为什么不是 [SpeakerLoudnessManager] 的活
      * 响度均衡是「按发音人一条固定增益」，对齐的是均值；同一发音人**句间方差**
@@ -222,7 +223,8 @@ internal class DefaultResultProcessor(
         val tail = if (stats.applied) {
             val applied = "%.1f".format(stats.appliedDb)
             val result = "%.1f".format(stats.resultDb)
-            " 补偿=+${applied}dB → 估算成品=${result}dB"
+            val sign = if (stats.appliedDb >= 0f) "+" else ""
+            " 补偿=${sign}${applied}dB → 估算成品=${result}dB"
         } else {
             val reason = stats.skipped.orEmpty()
             " 未补偿($reason)"
@@ -611,7 +613,7 @@ internal class DefaultResultProcessor(
         // 和「处理后的成品 PCM」（合格才交给调用方）各自缓冲起来。
         // 不合格就整次丢弃、不写任何缓存，由 AbstractMixSynthesizer 同音色打回重合成。
         //
-        // ===== 12-22 段级响度限幅补偿 =====
+        // ===== 12-22 段级响度拉平（12-23 改为双向全量）=====
         // 成品 PCM 还需要在同一次缓冲里再做一次「段级」增益：按发音人一条固定增益
         // 只能对齐均值、对不齐方差（磁性俊宇同章 7 句极差 14 dB，见 SegmentLoudnessCompensator）。
         // 两件事共用同一个 `pendingOutput` 缓冲，所以缓冲条件改成「两者任一需要」——
@@ -917,7 +919,7 @@ internal class DefaultResultProcessor(
                     }
                 }
 
-                // ===== 12-22 段级响度限幅补偿（就地改写 output）=====
+                // ===== 12-22 段级响度拉平（12-23 改为双向全量，就地改写 output）=====
                 if (segmentLoudnessActive && output.isNotEmpty()) {
                     applySegmentLoudness(output, request.text)
                 }

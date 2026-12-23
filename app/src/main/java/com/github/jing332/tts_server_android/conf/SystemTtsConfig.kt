@@ -339,9 +339,7 @@ object SystemTtsConfig {
      * 所以被压最狠，属拉平的正常结果。要单独照顾豆包就用插件层语速，不动这里。
      * 可调区间 3~8（代码里夹紧），超出后 Sonic 变速不变调的失真会明显。
      *
-     * ⚠️ 本值是**已存设备**的实际生效值，改 [initialValue] 只影响新装；
-     * 老设备的 5.0 由 [com.github.jing332.tts_server_android.service.systts.SpeedTargetDefaultMigration]
-     * 一次性升上来（只升「仍是出厂 5.0」的，用户手调过的值不动）。
+     * ⚠️ 本值是**已存设备**的实际生效值，改 [initialValue] 只影响新装。
      */
     val speedTargetCharsPerSec = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,

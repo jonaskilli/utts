@@ -45,7 +45,7 @@ fun PluginAudioParamsDialog(
                     label = "语速",
                     value = speed,
                     onValueChange = { speed = it },
-                    // 12-10：范围收到实际生效区间（装配夹幅 0.5~2.0），消掉两端死区
+                    // 12-10：范围收到实际生效区间（手动层夹幅 0.5~2.0，12-23 起不夹拉平倍率），消掉两端死区
                     valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
                     step = 0.05f,
                     valueFormatter = { "%.2f".format(it) }

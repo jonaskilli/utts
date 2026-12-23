@@ -143,7 +143,7 @@ internal fun LayerSlider(label: String, value: Float, onValueChange: (Float) -> 
         value = value,
         onValueChange = onValueChange,
         // 12-10 用户令「滑杆应用修掉」：范围收到**实际生效区间**。
-        // 装配处 SpeakerRateComposer 把终值夹在 MIN_RATE~MAX_RATE（0.5~2.0），
+        // 装配处 SpeakerRateComposer 把手动层夹在 MIN_RATE~MAX_RATE（0.5~2.0；12-23 起不夹拉平倍率），
         // 旧范围 0.1~3 有两端死区——拖到 2.0 以上、0.5 以下完全没变化，看着像坏了。
         // 09-10 曾拍板「下限 0.1 不改」，那是在没有夹幅的年代；现在统一到夹幅本身。
         valueRange = SpeakerRateComposer.MIN_RATE..SpeakerRateComposer.MAX_RATE,
