@@ -309,14 +309,14 @@ object SpeakerSpeedManager {
 
     /**
      * 样本不足 [MIN_SAMPLES_TO_APPLY] 时的施加档位（12-23 新增）。
-     * 1 → 0.5、2 → 0.75、0 或 ≥3 → 1（0 是异常数据兜底，保持原速）。
+     * 1 → 0.5、2 → 0.75、≥3 → 1；count=0（异常数据）→ 0，保持原速。
      * 只缩「偏离 1.0 的幅度」，带内增益 1.0 映射后仍是 1.0。
      */
     private fun applyTier(count: Int): Float = when {
         count >= MIN_SAMPLES_TO_APPLY -> 1f
         count == 2 -> 0.75f
         count == 1 -> 0.5f
-        else -> 1f
+        else -> 0f
     }
 
     /** 全学结束后，每多少段抽 1 段继续学 */
