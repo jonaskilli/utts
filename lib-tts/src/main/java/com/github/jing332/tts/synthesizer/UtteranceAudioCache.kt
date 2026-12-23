@@ -2,7 +2,6 @@ package com.github.jing332.tts.synthesizer
 
 import android.content.Context
 import android.util.Log
-import com.github.jing332.database.entities.systts.TtsConfiguration
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
