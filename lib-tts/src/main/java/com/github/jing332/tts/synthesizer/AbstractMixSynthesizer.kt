@@ -524,6 +524,32 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 后续真正走网络重试（retry()）时该值不传递，仍照常落「开始第 N 次重试」。
         suppressRequestLog: Boolean = false,
     ) {
+        // ===== 12-23（治「同段重复合成」）：分笔原始音频缓存查询 =====
+        //
+        // 真机实证（19:55:51 第144章段68）：整段 2 笔并发，对话那笔 52.716 已合成完 75.5 KB，
+        // 53.073 用户点卡起读段52 → 播放端 stop() → 整段判失败 → 54.396 整段重提
+        // → 同一句又向豆包要了一遍 75.5 KB（日志页两条一模一样的「请求音频」）。
+        // 前两轮修（1c91a4b6 认预取形态的 utteranceId、4b631954 掐停不连坐清账）都只是
+        // 「少掐一点」，没碰「重打成本」——只要有一次被掐，这一笔就得重新花钱。
+        //
+        // 现在：本笔**首次尝试**（retries==0）先查缓存，命中就改发缓存字节，
+        // 一次网络请求都不发。缓存的是**原始字节**而不是成品 PCM：成品已过语速拉平/
+        // 响度补偿，学到新读数后旧缓存会变成「陈旧增益」；原始字节每次都按当下读数
+        // 重算，永不过期。
+        //
+        // ⚠️ 命中**不能直接发字节**：缓存存的是引擎原始字节（mp3/wav 等），
+        // 必须照样过解码 → 语速拉平 → 响度补偿这条链才是可播 PCM。
+        // 所以命中只替换「取流」这一段，后面的处理链一字不改。
+        //
+        // 重试（retries>0）不查缓存：那时文本尾部已追加了重试字符（retryAppendText），
+        // 是另一段文本，用旧成品糊住会把真实失败伪装成成功。
+        // 尾音打回（tailRetry>0）也不查：那次合成**结果就是坏的**（尾音被截断），
+        // 从缓存取回同一份坏音频只会被再打回一次，白烧到打回上限，最后还拿它兜底。
+        val cacheKey = if (retries == 0 && tailRetry == 0 && prefetchedStream == null) {
+            runCatching { UtteranceAudioCache.keyOf(params.text, config) }.getOrNull()
+        } else null
+        val cachedBytes = cacheKey?.let { UtteranceAudioCache.get(it) }
+
         val request = RequestPayload(
             params, config, roleName, failoverFromTag,
             // 12-05：书/章优先用**调用方随请求带来的那一份**（SystemParams，来自 U阅 Bundle，
@@ -540,6 +566,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             paraSeqTotal = paraSeqTotal,
             eventGate = eventGate,
             segmentKey = segmentKey,
+            // 命中 ⇒ 本笔没请求过引擎，压掉「获取成功」行（见 RequestPayload.fromCache）
+            fromCache = cachedBytes != null,
         )
         // 12-12（用户令「不能解决也得改善」）：[forceStandby] = 内容类拒收（见 isContentReject）。
         // 这类失败同一引擎重发基本还是被拒，所以不再消耗那一轮重试、直接切兜底。
@@ -731,8 +759,14 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             return
         }
 
-        logger.debug { "start request: $retries, ${params}, ${config}" }
-        if (!suppressRequestLog) event(NormalEvent.Request(request, retries), request)
+        // 命中**不出卡**（沿用 11-22 用户定稿口径「备过的段不需要有动静」）：
+        // 没有真实合成发生，就不该在日志页冒充一次「请求音频」。
+        if (cachedBytes == null) {
+            logger.debug { "start request: $retries, ${params}, ${config}" }
+            if (!suppressRequestLog) event(NormalEvent.Request(request, retries), request)
+        } else {
+            logger.info { "utterance cache hit: ${params.text.take(20)}（${cachedBytes.size} B，不请求网络）" }
+        }
 
         // 优先使用预取的流，避免重复请求；重试时 prefetchedStream=null 走正常请求路径
         // 请求段耗时单独计量：ByteArray型插件(豆包/千问)的下载发生在 requestInternal 内部，
@@ -743,19 +777,28 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 12-12：记下本笔取流失败的原因（供下面 retry 判「内容类拒收」直接进兜底）。
         // 每笔一份局部量，fetcher 并发调 requestInternal 也不会串。
         var fetchFailure: Throwable? = null
-        val stream = prefetchedStream ?: requestInternal(
-            request, segmentDeadlineMs = segmentDeadlineMs, playCallback = {
-                logger.debug { "send direct play callback..." }
-                sink.send(ChannelPayload.DirectPlayCallback(request, it))
-            }, onFailure = { fetchFailure = it })
-        val requestCostMs = if (prefetchedStream != null)
-            prefetchedCostMs
-        else
-            ActiveClock.now() - reqStart
+        val stream = when {
+            cachedBytes != null -> cachedBytes.inputStream()
+            else -> prefetchedStream ?: requestInternal(
+                request, segmentDeadlineMs = segmentDeadlineMs, playCallback = {
+                    logger.debug { "send direct play callback..." }
+                    sink.send(ChannelPayload.DirectPlayCallback(request, it))
+                }, onFailure = { fetchFailure = it })
+        }
+        val requestCostMs = when {
+            cachedBytes != null -> 0L
+            prefetchedStream != null -> prefetchedCostMs
+            else -> ActiveClock.now() - reqStart
+        }
 
         // 12-12：内容类拒收（平台明确不念这段文本）直接切兜底——重发同一句必然再被拒。
         if (stream == null) return retry(forceStandby = isContentReject(fetchFailure))
         else if (stream is EmptyInputStream) return // direct play
+
+        // 12-23：把真实网络流包一层，边消费边攒完整副本——读完（EOF）才允许落缓存。
+        // 命中路径不用再攒（它本来就是从缓存来的）。
+        val tee = if (cacheKey != null && cachedBytes == null) TeeInputStream(stream) else null
+        val decodeStream: InputStream = tee ?: stream
 
         // 流处理（解码/读取）不在 requestInternal 的 withTimeout 范围内，
         // 网络流的 read() 可能无限阻塞导致既不成功也不失败、卡住无法重试。
@@ -833,7 +876,8 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         val processResult = try {
             withActiveTimeout(attemptLeftMs) {
                 streamProcessor.processStream(
-                    ins = stream,
+                    // 12-23：用 tee 流（未命中缓存时非空），读完由下面落分笔缓存
+                    ins = decodeStream,
                     request = request,
                     targetSampleRate = maxSampleRate,
                     callback = { pcm -> sink.trySendBlocking(ChannelPayload.Bytes(pcm.toByteArray())) },
@@ -855,6 +899,19 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
                     // 写 `import ...result.isOk` 会 Unresolved reference 直接编译失败。
                     // 所以这里只用 `it.isOk`，不要补 import。
                     succeeded = it.isOk
+
+                    // ===== 12-23：流读到 EOF 且解码成功 ⇒ 把这一笔的原始字节落缓存 =====
+                    //
+                    // 两道闸：① tee.ended（真读到 EOF，被掐断的半截不收）；② it.isOk（解码成功，
+                    // 坏字节进了缓存下次命中就是「念一半断掉」）。任一不成立就不写。
+                    // 写缓存失败只记日志，绝不影响本次播放（UtteranceAudioCache.put 内部已 runCatching）。
+                    if (it.isOk && tee != null && cacheKey != null) {
+                        val raw = tee.collectedOrNull()
+                        if (raw != null) {
+                            UtteranceAudioCache.put(cacheKey, raw)
+                            logger.debug { "utterance cache write: ${request.text.take(20)}（${raw.size} B）" }
+                        }
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -1589,6 +1646,10 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
         // 引擎实例池大小跟随预取并发数（2026-11-15，用户定稿：不新增设置项）。
         // 用 provider 而非取值：并发数原本就是 ValueProvider，用户改设置后无需重建合成器。
         CachedEngineManager.poolSizeProvider = { context.cfg.prefetchConcurrency() }
+
+        // 12-23：分笔原始音频缓存初始化（幂等，只建一次目录）。
+        // 放在引擎预热之前：它只是建目录/探可写性，几十微秒，不影响启动。
+        UtteranceAudioCache.init(context.androidContext)
 
         // 引擎预热：提前初始化所有引擎，避免首请求时同步初始化延迟
         mConfigs.values.map { it.source }.distinctBy { it.getKey() }.forEach { source ->

@@ -1174,7 +1174,10 @@ internal class DefaultResultProcessor(
                         ByteArrayInputStream(bytes),
                         bytes.size,
                         requestCostMs + cost,
-                        emitSuccess = true,
+                        // 12-23：命中分笔缓存时本笔没请求过引擎，连「请求音频」主行都没发，
+                        // 这里再落一条「获取成功」就成了无主裸行（11-16 用户实报过）。
+                        // 改成走 AudioDelivered（静默事件），服务层照旧收尾，只是不落行。
+                        emitSuccess = !request.fromCache,
                     )
                 )
             }

@@ -37,6 +37,14 @@ data class RequestPayload(
     // 刚修掉的 currentParaIndex 串值同型缺陷。载荷是不可变的，每笔各带各的。
     val eventGate: SegmentEventGate? = null,
     val segmentKey: Int = -1,
+    // 12-23：本笔音频来自「分笔原始音频缓存」，没有真的请求过引擎。
+    //
+    // 用来压掉「获取成功」子行：命中时连「请求音频」主行都不发（11-22 用户定稿
+    // 「备过的段不需要有动静」），若仍发成功行，日志页就只剩一条无主的裸「获取成功」
+    // （11-16 用户实报过的同一类事故）。压掉之后处理器改发 NormalEvent.AudioDelivered
+    // （静默事件，服务层照旧做「标记已成功 + 摘在途表 + 记插件见证」），
+    // 账目不受影响，只是不落日志行。
+    val fromCache: Boolean = false,
 ) {
     val text: String
         get() = params.text
