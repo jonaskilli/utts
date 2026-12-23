@@ -954,17 +954,27 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     // 也无法从文件管理器导出。真机出现「合成失败/卡住/-3」时拿不到
                     // 当时的错误详情，11-13 冻结那次就因此排查了很久（只能靠猜）。
                     //
-                    // 现在分两档，**取消不对待成错误**（否则跳段时会刷满假错误）：
+                    // 现在分三档，**取消/客户端撤单都不对待成错误**（否则跳段时会刷满假错误）：
                     //   · CancellationException：跳段、切章、破窗导致的正常中断，只打 debug
                     //     （不进 error 级日志文件）。12-15 起超时是 ActiveTimeoutException，
                     //     它继承 CancellationException，这一条已覆盖，故原先并列的
                     //     `e is TimeoutCancellationException` 是死代码，已删。
+                    //   · ClientDetachedException：audioAvailable 返回 ERROR（客户端已撤单），
+                    //     打 WARN 一行说明，不打红字（见下方 12-23 注释）。
                     //   · 其余异常：走 logE → logger.error → logback 落盘，
                     //     同时带上异常栈（logE 的 throwable 参数会拼进日志）。
                     val isCancel = e is kotlinx.coroutines.CancellationException
                     if (isCancel) {
                         // 正常中断：保留 logcat 一行便于对时序，但不污染落盘日志
                         Log.d(TAG, "Synthesize Interrupted (cancel/timeout): ${e.message}")
+                    } else if (e is ClientDetachedException) {
+                        // 12-23：不是合成失败，是客户端已经把这一笔撤了（stop/翻页/跳段），
+                        // 我们还在往一个已作废的回调里塞 PCM。真机实证 20:45:29.327 与
+                        // 20:55:29.595 两次都紧跟在「尾音检测通过 + 响度补偿 + synthesize done」
+                        // 之后（音频早就交付完），属于收尾竞态。
+                        // 以前走 logE：日志页一条吓人的红字，还会弹「⚠️ Error」通知；
+                        // 现在降成 WARN，并写明是人停了播放、不是合成坏了。
+                        logW("本笔作废：客户端已停收（stop/翻页/撤回），最后一包 PCM 写不进去")
                     } else {
                         logE("Synthesize Interrupted: ${e.javaClass.simpleName}: ${e.message}", e)
                     }
@@ -1036,7 +1046,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 val bytesToWrite = maxBufferSize.coerceAtMost(pcmData.size - offset)
                 val ret = callback.audioAvailable(pcmData, offset, bytesToWrite)
                 if (ret == TextToSpeech.ERROR) {
-                    throw RuntimeException("SynthesisCallback.audioAvailable ERROR")
+                    // 12-23：callback 已作废（客户端 stop/翻页撤单），单独一类，别当合成错误。
+                    throw ClientDetachedException()
                 }
                 offset += bytesToWrite
             }
@@ -2273,3 +2284,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
 }
+
+/**
+ * 客户端已停收（`SynthesisCallback.audioAvailable` 返回 ERROR）。
+ *
+ * 含义不是「合成失败」，而是这一笔已经没人要了：U阅 收到 stop/翻页/跳段后撤回，
+ * 系统 TTS 回调随即作废，再写 PCM 一律返回 ERROR。真机 12-23 20:45:29 / 20:55:29
+ * 两次都发生在音频已完整交付（尾音检测通过、响度补偿完成、synthesize done）之后，
+ * 属收尾竞态，故按 WARN 记录，不打红字、不弹错误通知。
+ */
+private class ClientDetachedException : RuntimeException("client detached")
