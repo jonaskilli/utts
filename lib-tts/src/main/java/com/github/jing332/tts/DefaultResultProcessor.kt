@@ -316,8 +316,10 @@ internal class DefaultResultProcessor(
     private val sonicAudioProcessor by lazy { com.github.jing332.common.audio.exo.SonicAudioProcessor() }
     /**
      * 静音还原（12-26）：Sonic 是整段变速，会把句中停顿与首尾静音垫一起缩放。
-     * 本处理器挂在**总线最末端**，把「连续 ≥250ms 的静音段」按 speed 反算回原长，
-     * 让语速只改变发声本身、不改变停顿的实际长度（用户 12-26：「快了静音区也快，慢了一块慢」）。
+     * 本处理器挂在**总线最末端**：句中「连续 ≥250ms 的停顿」按 speed 反算回原长，
+     * **段尾静音则固定成 600ms 墙钟**（12-26 晚用户定：「还是得固定时长，现在间隙太短了」）——
+     * 前者的诉求是「语速别改停顿」（用户：「快了静音区也快，慢了一块慢」），
+     * 后者的诉求是「气口长度别随音色/引擎飘」。两处口径见 SilenceRateRestoreAudioProcessor 类注释。
      */
     private val silenceRestoreProcessor by lazy {
         com.github.jing332.common.audio.exo.SilenceRateRestoreAudioProcessor()
@@ -889,13 +891,15 @@ internal class DefaultResultProcessor(
                     },
                     onRead = { pcm -> handle(pcm = pcm) })
                 handle(null)
-                // 静音还原诊断（12-26）：本笔有几段 ≥250ms 的停顿被还原成原长、共缩短多少秒。
-                // 只在真的还原过时打一行，便于核对「静音不再跟着语速变」是否生效。
+                // 静音还原诊断（12-26）：本笔有几段 ≥250ms 的句中停顿被还原成原长、共缩短多少秒；
+                // tail= 是段尾相对固定 600ms 的改动量（正 = 砍掉的多余尾垫，负 = 补长）。
+                // 挂了还原就都打一行，便于核对「句中停顿不跟语速、句尾固定」是否生效。
                 silenceRestoreProcessor.let { restore ->
-                    if (silenceRestoreAttached && restore.restoredRuns > 0) {
+                    if (silenceRestoreAttached) {
                         logger.debug {
-                            "静音还原: runs=${restore.restoredRuns} 还原=%.2fs speed=%.3f".format(
+                            "静音还原: runs=${restore.restoredRuns} 还原=%.2fs tail=%+dms speed=%.3f".format(
                                 restore.restoredSeconds,
+                                restore.tailDeltaMs,
                                 restore.speed,
                             )
                         }
