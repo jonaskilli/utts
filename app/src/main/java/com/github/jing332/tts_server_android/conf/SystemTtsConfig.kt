@@ -190,6 +190,33 @@ object SystemTtsConfig {
         initialValue = 0
     )
 
+    // ========== 句尾静音（12-26 新增，配合语速拉平） ==========
+    // 按段尾标点分三档固定墙钟时长（毫秒，0=该档关闭固定）：句末 / 句中逗号类 / 无标点。
+    // 由 SilenceRateRestoreAudioProcessor 在 Sonic 之后把段尾连续静音截/补成该时长——
+    // 气口不随语速、音色、引擎尾垫长短变化；本地音效/本地 TTS 自动跳过。
+    // 默认值必须与 SynthesizerConfig 的兜底值一致。
+
+    /** 句末（。！？…）固定句尾静音，默认 600ms */
+    val tailFixedSentenceMs = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailFixedSentenceMs",
+        initialValue = 600
+    )
+
+    /** 句中逗号类（，、；：—）固定句尾静音，默认 320ms */
+    val tailFixedClauseMs = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailFixedClauseMs",
+        initialValue = 320
+    )
+
+    /** 无标点（续接/极端情况）固定句尾静音，默认 260ms */
+    val tailFixedNoPunctMs = mutableDataSaverStateOf(
+        dataSaverInterface = dataSaverPref,
+        key = "tailFixedNoPunctMs",
+        initialValue = 260
+    )
+
     /**
      * 播放并发数（原名「预取并发数」，11-30 改名，见 SysTtsConfig 同名字段注释）。
      *

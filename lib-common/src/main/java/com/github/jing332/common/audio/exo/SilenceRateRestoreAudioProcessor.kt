@@ -31,18 +31,21 @@ import kotlin.math.sqrt
  * 3. **句中停顿**还原为 **原长**：`新长度 = 当前长度 × speed`（speed<1 是压慢，还原后变短；
  *    >1 是推快，还原后变长），内容用数字静音（全 0）填充——这类停顿本来就是 TTS 垫的空白，
  *    换成纯 0 不会有任何可闻差异（底噪在门限以下）；
- * 4. **句尾静音一律固定为 [TAIL_FIXED_MS]**（12-26 二次定口径，用户：「还是得固定时长」）：
+ * 4. **句尾静音固定为调用方给的 [tailFixedMs]**（12-26 二次定口径，用户：「还是得固定时长」）：
  *    引擎给的尾垫长短不一（200ms~1s），按「原长」还原会让句间气口随音色/引擎漏出来——
  *    同一个气口，快音色听到 0.38s、慢音色听到 0.46s。段尾改成直接截/补成同一个墙钟时长，
- *    与语速、引擎都无关。唯一例外：尾段里**真有可闻内容**（音效余韵、气声尾，帧峰值
- *    达到 [FLOOR_RMS]）时原样保留，绝不截断；
+ *    与语速、引擎都无关。调用方按段尾标点分三档给值（句末 / 逗号 / 无标点，设置页可调）；
+ *    [tailFixedMs] <= 0 表示本档关闭固定，回退到「按原长还原」。
+ *    唯一例外：尾段里**真有可闻内容**（音效余韵、气声尾，帧峰值达到 [FLOOR_RMS]）时原样保留，
+ *    绝不截断；
  * 5. 其余字节（发声段、<250ms 的短间隙）**原样透传**，一个字节都不改。
  *
  * ## 为什么句尾取固定值（12-26 晚，用户实测反馈）
  *
  * 「还原成原长」上线后句间气口明显偏短：真机那个音色被拉平到 0.77 倍，过去 Sonic 会把
- * 约 0.46s 的尾垫一起拉成 0.60s，还原后只剩 0.46s。固定 600ms 正好等于此前听惯的长度，
- * 而且对所有音色一致——这才是「固定时长」：气口不再跟着语速、也不再跟着引擎走。
+ * 约 0.46s 的尾垫一起拉成 0.60s，还原后只剩 0.46s。固定成设置值且按标点分档（句末默认
+ * 600ms、逗号 320ms、无标点 260ms），既回到听惯的气口，又不让逗号处断得过开；对所有音色
+ * 一致——这才是「固定时长」：气口不再跟着语速、也不再跟着引擎走。
  *
  * 需要更长气口时用设置里的「段间停顿」（固定墙钟，插在合成层，不经过本处理器，可叠加）。
  *
@@ -52,7 +55,8 @@ import kotlin.math.sqrt
  *
  * - **必须在 Sonic 之后**：它要还原的是 Sonic 变速后的静音长度；
  * - **必须在响度采集之后**：响度学习量的是 Sonic 出口的真实电平，不能被这里插入的静音影响；
- * - 只在「本笔实际有变速」（effectiveSpeed != 1）时才挂进管线，其余时候零开销。
+ * - 在「本笔实际有变速」（effectiveSpeed != 1）或「本段有固定句尾时长」（tailFixedMs > 0）时
+ *   才挂进管线；两者都没有时零开销（本地音效/本地 TTS 不挂）。
  *
  * ## 为什么不直接让 Sonic 只处理发声段
  *
@@ -69,6 +73,15 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
      */
     @Volatile
     var speed: Float = 1f
+
+    /**
+     * 本笔段尾固定静音（毫秒），由调用方按段尾标点分档给值（12-26 二次定口径）。
+     *
+     * `<= 0` = 本笔不做固定（例如本地音效/本地 TTS，或设置里把该档调到 0）：
+     * 有变速时回退到「按原长还原」，不变速时整笔纯透传。
+     */
+    @Volatile
+    var tailFixedMs: Int = 0
 
     /** 本笔还原的停顿段数（仅诊断用，段首复位） */
     @Volatile
@@ -123,8 +136,8 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
             replaceOutputBuffer(0).flip()
             return
         }
-        // 没变速就纯透传：不做任何分类，省 CPU 也避免无谓改动
-        if (speed == 1f) {
+        // 没变速且不需要固定尾垫就纯透传：不做任何分类，省 CPU 也避免无谓改动
+        if (speed == 1f && tailFixedMs <= 0) {
             val passthrough = replaceOutputBuffer(inputBuffer.remaining())
             passthrough.put(inputBuffer)
             inputBuffer.position(inputBuffer.limit())
@@ -181,11 +194,12 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
     override fun isEnded(): Boolean = super.isEnded() && pendingTail == null
 
     override fun onQueueEndOfStream() {
-        // 段尾（12-26 二次定口径）：尾垫不再按原长还原，而是统一成 [TAIL_FIXED_MS] 的墙钟静音。
+        // 段尾（12-26 二次定口径）：尾垫不再按原长还原，而是统一成 [tailFixedMs] 的墙钟静音
+        //（值由调用方按段尾标点分档给出；<=0 时回退到按原长还原）。
         //
         // ⚠️ 顺序不能一律「静音在前、残帧在后」：不足一帧的残帧（carry）在流里永远排在
         // 停顿段之后。段尾如果是发声帧收尾（runFrames == 0），残帧就是最后那不到 20ms 的
-        // **发声**，必须先于固定尾垫放出，否则那截话会被推到 600ms 静音之后（听着像尾巴丢了）。
+        // **发声**，必须先于固定尾垫放出，否则那截话会被推到固定静音之后（听着像尾巴丢了）。
         val out = ByteArrayOutputStream()
         if (!anyVoiced) {
             // 12-26 复核修：本笔一帧发声都没识别到（总音量压得很低、插件很轻、或整段就是静音）。
@@ -243,8 +257,9 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
         val frames = runFrames
         runFrames = 0
         runPeakRms = 0f
-        if (frames * FRAME_MS < MIN_RUN_MS) {
-            // 短间隙（字间连读、辅音闭塞）不碰：长度保持 Sonic 给的，避免把正常的语音流切碎
+        if (frames * FRAME_MS < MIN_RUN_MS || speed == 1f) {
+            // 短间隙（字间连读、辅音闭塞）不碰：长度保持 Sonic 给的，避免把正常的语音流切碎。
+            // speed == 1f 时也没东西要还原：原样透传，别把门限以下的底噪换成纯 0。
             out.write(raw, 0, raw.size)
             return
         }
@@ -255,12 +270,17 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
     }
 
     /**
-     * 段尾静音：统一成 [TAIL_FIXED_MS] 的数字静音。
+     * 段尾静音：统一成 [tailFixedMs] 的数字静音；<=0 时回退到按 [speed] 还原原长。
      *
      * 例外（12-26 定）：尾段里若有**可闻内容**——音效余韵、气声尾、插件垫的轻音——帧峰值
      * 达到 [FLOOR_RMS] 就原样保留，既不截断也不清零；宁可气口不齐，也不能剪掉声音。
      */
     private fun writeFixedTail(out: ByteArrayOutputStream) {
+        if (tailFixedMs <= 0) {
+            // 本档关闭固定（本地音效/本地 TTS，或用户调到 0）：保持旧行为（有变速时还原原长）
+            flushRun(out)
+            return
+        }
         val raw = run.toByteArray()
         val frames = runFrames
         val runPeak = runPeakRms
@@ -272,8 +292,9 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
             out.write(raw, 0, raw.size)
             return
         }
-        out.write(ByteArray(TAIL_FIXED_FRAMES * bytesPerFrame))
-        tailDeltaMs = (frames - TAIL_FIXED_FRAMES) * FRAME_MS
+        val fixedFrames = (tailFixedMs.toFloat() / FRAME_MS).roundToInt().coerceAtLeast(0)
+        out.write(ByteArray(fixedFrames * bytesPerFrame))
+        tailDeltaMs = (frames - fixedFrames) * FRAME_MS
     }
 
     /** 单帧 RMS（20ms 帧，样本按 /32768f 归一化）。 */
@@ -296,16 +317,6 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
     companion object {
         /** 帧长（毫秒） */
         private const val FRAME_MS = 20
-
-        /**
-         * 段尾固定静音（毫秒）：12-26 二次定口径，用户原话「还是得固定时长，现在间隙太短了」。
-         *
-         * 取值依据：该音色被拉平到 0.77 倍时，过去 Sonic 把约 0.46s 的尾垫一起拉成约 0.60s，
-         * 用户听惯的就是这个长度；固定成 600ms 既回到听惯的气口，也消掉音色之间的差异。
-         * 要与更长的气口叠加，用设置里的「段间停顿」（合成层插入，不在本处理器里）。
-         */
-        private const val TAIL_FIXED_MS = 600
-        private const val TAIL_FIXED_FRAMES = TAIL_FIXED_MS / FRAME_MS
 
         /** 视为停顿的最短连续静音（毫秒）：短于此的间隙属于语音内部，不动 */
         private const val MIN_RUN_MS = 250

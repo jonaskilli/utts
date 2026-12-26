@@ -136,6 +136,27 @@ object SysTtsConfig {
             SystemTtsConfig.segmentPauseMs.value = value
         }
 
+    /** 句末（。！？…）固定句尾静音（毫秒，0=该档不固定） */
+    var tailFixedSentenceMs: Int
+        get() = SystemTtsConfig.tailFixedSentenceMs.value
+        set(value) {
+            SystemTtsConfig.tailFixedSentenceMs.value = value
+        }
+
+    /** 句中逗号类（，、；：—）固定句尾静音（毫秒，0=该档不固定） */
+    var tailFixedClauseMs: Int
+        get() = SystemTtsConfig.tailFixedClauseMs.value
+        set(value) {
+            SystemTtsConfig.tailFixedClauseMs.value = value
+        }
+
+    /** 无标点固定句尾静音（毫秒，0=该档不固定） */
+    var tailFixedNoPunctMs: Int
+        get() = SystemTtsConfig.tailFixedNoPunctMs.value
+        set(value) {
+            SystemTtsConfig.tailFixedNoPunctMs.value = value
+        }
+
     /**
      * 播放并发数（原名「预取并发数」，11-30 改名）。
      *

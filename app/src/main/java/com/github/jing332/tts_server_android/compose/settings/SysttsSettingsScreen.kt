@@ -419,6 +419,130 @@ internal fun ColumnScope.SysttsSettingsScreen(
         )
     }
 
+    // ===== 12-26 句尾静音（语速拉平配套） =====
+    // 按段尾标点分三档固定句尾静音（句末/逗号/无标点）。一个入口 + 弹窗放三个滑杆，
+    // 与「检测尾音」同一套模式（开关无、直接点整行改参数）。
+    // 标点分档口径见 lib-tts 的 TailSilenceTier；默认 600 / 320 / 260 ms。
+    var showTailFixedDialog by remember { mutableStateOf(false) }
+    SettingItem(search, "句尾静音", "tail", "句尾", "标点", "停顿", "气口", "silence", "fixed") {
+        BasePreferenceWidget(
+            onClick = { showTailFixedDialog = true },
+            title = { Text(stringResource(id = R.string.tail_fixed)) },
+            subTitle = { Text(stringResource(id = R.string.tail_fixed_summary)) },
+            icon = { Icon(Icons.Default.Timer, null) },
+        ) {
+            Icon(
+                imageVector = Icons.Default.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (showTailFixedDialog) {
+        var draftSentence by remember { mutableIntStateOf(SystemTtsConfig.tailFixedSentenceMs.value) }
+        var draftClause by remember { mutableIntStateOf(SystemTtsConfig.tailFixedClauseMs.value) }
+        var draftNoPunct by remember { mutableIntStateOf(SystemTtsConfig.tailFixedNoPunctMs.value) }
+        val sliderDescStyle = MaterialTheme.typography.bodySmall.copy(
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        AppDialog(
+            onDismissRequest = { showTailFixedDialog = false },
+            title = { Text(stringResource(id = R.string.tail_fixed)) },
+            content = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.tail_fixed_dialog_desc),
+                        style = sliderDescStyle,
+                    )
+
+                    // 句末档（。！？…），0..1000ms，50ms 步进
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = draftSentence.toFloat(),
+                        onValueChange = { draftSentence = (it / 50f).fastRoundToInt() * 50 },
+                        valueRange = 0f..1000f,
+                        steps = 19,
+                        step = 50f,
+                        buttonSteps = 50f,
+                        buttonLongSteps = 100f,
+                        text = "${stringResource(id = R.string.tail_fixed_sentence_short)}：${draftSentence} ms",
+                    )
+                    Text(
+                        text = stringResource(id = R.string.tail_fixed_sentence_summary),
+                        style = sliderDescStyle,
+                    )
+
+                    // 逗号类档（，、；：—）
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = draftClause.toFloat(),
+                        onValueChange = { draftClause = (it / 50f).fastRoundToInt() * 50 },
+                        valueRange = 0f..1000f,
+                        steps = 19,
+                        step = 50f,
+                        buttonSteps = 50f,
+                        buttonLongSteps = 100f,
+                        text = "${stringResource(id = R.string.tail_fixed_clause_short)}：${draftClause} ms",
+                    )
+                    Text(
+                        text = stringResource(id = R.string.tail_fixed_clause_summary),
+                        style = sliderDescStyle,
+                    )
+
+                    // 无标点档
+                    LabelSlider(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        value = draftNoPunct.toFloat(),
+                        onValueChange = { draftNoPunct = (it / 50f).fastRoundToInt() * 50 },
+                        valueRange = 0f..1000f,
+                        steps = 19,
+                        step = 50f,
+                        buttonSteps = 50f,
+                        buttonLongSteps = 100f,
+                        text = "${stringResource(id = R.string.tail_fixed_nopunct_short)}：${draftNoPunct} ms",
+                    )
+                    Text(
+                        text = stringResource(id = R.string.tail_fixed_nopunct_summary),
+                        style = sliderDescStyle,
+                    )
+                }
+            },
+            buttons = {
+                Row(Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { showTailFixedDialog = false }) {
+                        Text(stringResource(id = R.string.cancel))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        draftSentence = 600
+                        draftClause = 320
+                        draftNoPunct = 260
+                    }) {
+                        Text(stringResource(id = R.string.reset))
+                    }
+                    TextButton(onClick = {
+                        SystemTtsConfig.tailFixedSentenceMs.value = draftSentence.coerceIn(0, 1000)
+                        SystemTtsConfig.tailFixedClauseMs.value = draftClause.coerceIn(0, 1000)
+                        SystemTtsConfig.tailFixedNoPunctMs.value = draftNoPunct.coerceIn(0, 1000)
+                        showTailFixedDialog = false
+                    }) {
+                        Text(stringResource(id = R.string.audio_params_apply))
+                    }
+                }
+            },
+        )
+    }
+
     var prefetchConcurrency by remember { SystemTtsConfig.prefetchConcurrency }
     val prefetchLabel = "${prefetchConcurrency}路"
     // 11-30：设置项改名「播放并发数」（原名「预取并发数」易被误当成预热并发，

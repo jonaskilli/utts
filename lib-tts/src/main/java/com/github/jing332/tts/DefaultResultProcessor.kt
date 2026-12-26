@@ -194,6 +194,23 @@ internal class DefaultResultProcessor(
     }
 
     /**
+     * 本段句尾固定静音的毫秒数（12-26 分档）。
+     *
+     * 本地音效/本地 TTS（[LocalTtsSource]）跳过：那是固定素材，不能给它硬塞尾垫。
+     * 其余按 [TailSilenceTier] 的段尾标点分档从设置里取值；返回 0 = 本段不做固定
+     * （处理器回退到按原长还原）。
+     */
+    private fun silenceRestoreTailMs(request: RequestPayload): Int {
+        if (request.config.source is LocalTtsSource) return 0
+        return TailSilenceTier.fixedMsFor(
+            text = request.text,
+            sentenceMs = context.cfg.tailFixedSentenceMs(),
+            clauseMs = context.cfg.tailFixedClauseMs(),
+            noPunctMs = context.cfg.tailFixedNoPunctMs(),
+        ).coerceAtLeast(0)
+    }
+
+    /**
      * 段级响度拉平（12-22 新增，12-23 改为双向全量）：对整段成品 PCM 就地乘一个**整段常数**增益，
      * 偏小放大、偏大压小，直接拉到目标响度。
      *
@@ -317,9 +334,11 @@ internal class DefaultResultProcessor(
     /**
      * 静音还原（12-26）：Sonic 是整段变速，会把句中停顿与首尾静音垫一起缩放。
      * 本处理器挂在**总线最末端**：句中「连续 ≥250ms 的停顿」按 speed 反算回原长，
-     * **段尾静音则固定成 600ms 墙钟**（12-26 晚用户定：「还是得固定时长，现在间隙太短了」）——
+     * **段尾静音则按段尾标点分档固定**（12-26 晚用户定：「还是得固定时长，现在间隙太短了」；
+     * 默认句末 600ms / 逗号类 320ms / 无标点 260ms，三档都能在设置页调）——
      * 前者的诉求是「语速别改停顿」（用户：「快了静音区也快，慢了一块慢」），
-     * 后者的诉求是「气口长度别随音色/引擎飘」。两处口径见 SilenceRateRestoreAudioProcessor 类注释。
+     * 后者的诉求是「气口长度别随音色/引擎飘、也别逗号处断太开」。
+     * 口径见 SilenceRateRestoreAudioProcessor 类注释与 [TailSilenceTier]。
      */
     private val silenceRestoreProcessor by lazy {
         com.github.jing332.common.audio.exo.SilenceRateRestoreAudioProcessor()
@@ -714,8 +733,13 @@ internal class DefaultResultProcessor(
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
                 // 只有真的改了语速才需要还原静音长度（纯音量/音高变化不动时长）
                 val needsSilenceRestore = effectiveSpeed != 1f
+                // 句尾固定静音（12-26 分档）：按段尾标点选档；本地音效/本地 TTS 跳过（固定素材不动）。
+                // 即使本笔没变速，也要挂处理器去截/补段尾垫（处理器在 speed==1 且 tailFixedMs>0 时会
+                // 走分类路径、只改段尾，句中停顿原样透传）。
+                val tailFixMs = silenceRestoreTailMs(request)
+                val needsTailFix = tailFixMs > 0
                 // 供段尾诊断日志判断「本笔到底挂没挂静音还原」，避免读到上一笔残留的计数
-                silenceRestoreAttached = needsSilenceRestore
+                silenceRestoreAttached = needsSilenceRestore || needsTailFix
                 // 注意：Sonic 的 rate 是"变速变调"参数（时长与音调一起变），不能拿来当重采样器——
                 // 采样率转换交给末尾的线性插值重采样器（时长音调不变），否则语速/音调错误
                 // 多声道音源先降混为单声道（向系统声明的是单声道），其余处理器只处理单声道
@@ -748,7 +772,7 @@ internal class DefaultResultProcessor(
                     // ↓ 静音还原：**必须在 Sonic 与响度采集之后**（要还原的是 Sonic 变速后的长度，
                     //   且不能扰动响度学习的电平统计）；放在重采样前，避免与采样率变换交叉。
                     //   类注释见 SilenceRateRestoreAudioProcessor。
-                    if (needsSilenceRestore) silenceRestoreProcessor else null,
+                    if (needsSilenceRestore || needsTailFix) silenceRestoreProcessor else null,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
                 ).filterNotNull()
@@ -770,8 +794,12 @@ internal class DefaultResultProcessor(
                         pitch = effectivePitch
                     }
                 }
-                // 静音还原倍率与 Sonic 同源：还原后长度 = Sonic 输出长度 × effectiveSpeed
-                if (needsSilenceRestore) silenceRestoreProcessor.apply { speed = effectiveSpeed }
+                // 静音还原倍率与 Sonic 同源：还原后长度 = Sonic 输出长度 × effectiveSpeed；
+                // 段尾固定时长按本段段尾标点分档给值（0 = 本笔不做固定）。
+                if (needsSilenceRestore || needsTailFix) silenceRestoreProcessor.apply {
+                    speed = effectiveSpeed
+                    this.tailFixedMs = tailFixMs
+                }
 
                 // ⚠️ flush() 必须在 setGain/setVolume **之前**（12-06 复核修正）。
                 // 两个处理器的 setGain/setVolume 会置 rampSamplesRemaining = RAMP_SAMPLES（1600），
@@ -892,14 +920,15 @@ internal class DefaultResultProcessor(
                     onRead = { pcm -> handle(pcm = pcm) })
                 handle(null)
                 // 静音还原诊断（12-26）：本笔有几段 ≥250ms 的句中停顿被还原成原长、共缩短多少秒；
-                // tail= 是段尾相对固定 600ms 的改动量（正 = 砍掉的多余尾垫，负 = 补长）。
-                // 挂了还原就都打一行，便于核对「句中停顿不跟语速、句尾固定」是否生效。
+                // tail= 是段尾相对该档固定值的改动量（正 = 砍掉的多余尾垫，负 = 补长）。
+                // 挂了还原就都打一行，便于核对「句中停顿不跟语速、句尾按标点固定」是否生效。
                 silenceRestoreProcessor.let { restore ->
                     if (silenceRestoreAttached) {
                         logger.debug {
-                            "静音还原: runs=${restore.restoredRuns} 还原=%.2fs tail=%+dms speed=%.3f".format(
+                            "静音还原: runs=${restore.restoredRuns} 还原=%.2fs tail=%+dms fix=%dms speed=%.3f".format(
                                 restore.restoredSeconds,
                                 restore.tailDeltaMs,
+                                restore.tailFixedMs,
                                 restore.speed,
                             )
                         }

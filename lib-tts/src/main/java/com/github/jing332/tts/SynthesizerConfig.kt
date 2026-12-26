@@ -26,6 +26,20 @@ data class SynthesizerConfig(
     // 段间停顿毫秒数，0=关闭；合成器在两段之间插入等时长静音PCM（直写通道，不受变速/静音跳过影响）
     var segmentPauseMs: ValueProvider<Int> = { 0 },
 
+    // ==================== 句尾固定静音（12-26 新增）====================
+    // 按段尾标点分三档（毫秒，0=该档不固定）：句末 / 逗号类 / 无标点。
+    // 由 SilenceRateRestoreAudioProcessor 把段尾静音截/补成固定墙钟时长。
+    // 默认值必须与 SystemTtsConfig 的默认值一致。
+
+    /** 句末（。！？…）固定句尾静音，默认 600ms */
+    var tailFixedSentenceMs: ValueProvider<Int> = { 600 },
+
+    /** 句中逗号类（，、；：—）固定句尾静音，默认 320ms */
+    var tailFixedClauseMs: ValueProvider<Int> = { 320 },
+
+    /** 无标点固定句尾静音，默认 260ms */
+    var tailFixedNoPunctMs: ValueProvider<Int> = { 260 },
+
     // 预取并发数：同一请求内并发「请求/解码」的句子数，1=串行（与旧单发预取路径完全一致）。
     // 上限 8：过高可能触发服务端限流（mrwang 参考版同口径，他默认4）。
     // 默认 3，与设置层 SystemTtsConfig.prefetchConcurrency 的默认值保持一致——
