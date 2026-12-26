@@ -91,6 +91,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import com.github.jing332.tts.util.ActiveClock
 import com.github.jing332.tts.util.withActiveTimeoutOrNull
 import splitties.init.appCtx
 import splitties.systemservices.notificationManager
@@ -967,6 +968,17 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             //     系统 TTS 客户端在 done 后已不会再收音频）；
             //   · 若永远不醒，join 等待本身在超时圈内，不会跟着挂死。
             val synthStuck = AtomicBoolean(false)
+            // 12-26（日志页假失败）：本笔是否已把音频真正交给客户端。
+            // 与 job 内的 isAudioOutputted 同源，但看门狗协程在 job 外，拿不到局部变量，
+            // 故用原子标记旁挂。用途：看门狗放行队列头时**区分**两种情况——
+            //   · 音频已交付（客户端早收到了）：只补 done()，绝不再补 -3，
+            //     否则客户端会把一段已经念出来的话记成失败并整段重提；
+            //   · 音频没交付（真的空手）：才需要 error+done 让客户端知道本笔作废。
+            val audioDelivered = AtomicBoolean(false)
+            // 12-26：本笔的活跃时钟起点。看门狗行里带上「活跃已用」，
+            // 下次再出「明明 1 秒成功却报 70000ms」时能直接分清是真卡 70s、
+            // 还是活跃时钟跳变（高水位/冻结扣减）算出来的假 70s。
+            val reqActiveStart = ActiveClock.now()
 
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
                 longToast(R.string.voice_name_bad_format)
@@ -1042,6 +1054,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
                                 override fun onSynthesizeAvailable(audio: ByteArray) {
                                     isAudioOutputted = true
+                                    audioDelivered.set(true)
                                     segBytes += audio.size
                                     writeToCallBack(callback, audio)
                                 }
@@ -1192,17 +1205,45 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 if (timedOut && synthJob?.isCompleted != true) {
                     // join 圈真的到点（不是被正常取消打断）且 job 仍未完成 ⇒ 这笔已经卡死
                     // （job 可能是 active，也可能正在 cancelling 却卡在收尾里）。
-                    // 两种都要重建合成器，并强制 error+done 放行队列头。
+                    // 两种都要重建合成器，并放行队列头。
                     synthStuck.set(true)
-                    logE(
-                        "收尾硬看门狗触发：合成任务 ${SYNTH_WATCHDOG_MS}ms（活跃时钟）未完成，" +
-                            "强制放行队列头（error+done）并对本笔回调收场。" +
-                            "正文=${text.take(40)}"
-                    )
+                    // 12-26（用户 15:49 截图「成功 1.1s 后紧接一条失败」）：
+                    // 这一行**不是本笔合成失败**，是队列头僵死时的自愈记账。
+                    // 旧写法一律 logE + error(-3)，于是日志页在一条「获取成功」下面
+                    // 又补一颗红「失败」丸、还会弹「⚠️ Error」通知——用户看到的是
+                    // 「同一句明明念出来了却报失败」，比原始卡顿本身更误导。
+                    // 现在按真实语义分三档记 WARN（不用 DEBUG/INFO：队列头真僵住是
+                    // 需要留证的事故，藏进 debug 下次排障就看不见了）：
+                    //   · 音频已交付 → 只放行，不记失败；
+                    //   · 已被新请求接管（破窗/重试）→ 旧笔不再补 -3；
+                    //   · 真的空手卡死 → error+done 让客户端知道本笔作废。
+                    val delivered = audioDelivered.get()
+                    val superseded = lastTtsCallback !== callback
+                    val activeUsed = ActiveClock.now() - reqActiveStart
+                    when {
+                        delivered -> logW(
+                            "队列头僵死自愈：本笔音频已交付（活跃已用 ${activeUsed}ms），" +
+                                "只补 done() 放行，不记失败。正文=${text.take(40)}"
+                        )
+                        superseded -> logW(
+                            "队列头僵死自愈：本笔未出音频且已被新请求接管" +
+                                "（活跃已用 ${activeUsed}ms），只放行不再补 -3。正文=${text.take(40)}"
+                        )
+                        else -> logW(
+                            "队列头僵死自愈：本笔 ${SYNTH_WATCHDOG_MS}ms（活跃时钟）未出音频，" +
+                                "强制放行队列头并作废本笔。活跃已用=${activeUsed}ms，" +
+                                "正文=${text.take(40)}"
+                        )
+                    }
                     runCatching {
-                        if (lastTtsCallback == callback) lastTtsCallback = null
-                        callback.error(TextToSpeech.ERROR_SYNTHESIS)
-                        callback.done()
+                        if (delivered) {
+                            // 音频早就流到客户端了，done() 幂等；error 会把它翻成失败。
+                            callback.done()
+                        } else if (!superseded) {
+                            if (lastTtsCallback == callback) lastTtsCallback = null
+                            callback.error(TextToSpeech.ERROR_SYNTHESIS)
+                            callback.done()
+                        }
                     }
                     // 遗弃僵死的合成任务：cancel 尽力而为（阻塞在不可中断调用上时
                     // 打不断，但队列放行不依赖它——见尾部 join 的看门狗圈）。
@@ -1215,7 +1256,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 12-26：join 套看门狗圈——job 挂死时 runBlocking 必须仍能返回。
             // 正常路径：job 完成 → join 立即返回（远小于 70s）→ watchdog 的 join
             // 也返回 → watchdog 自然结束。
-            // 僵死路径：watchdog 70s 到点 → 已 error+done 放行 → 这里 join 等
+            // 僵死路径：watchdog 70s 到点 → 已按「已交付/被接管/真卡死」三态放行 → 这里 join 等
             // SYNTH_WATCHDOG_MS 圈超时返回（join 是挂起点，可被超时圈打断）⇒
             // runBlocking 返回，队列头释放。
             runCatching {
