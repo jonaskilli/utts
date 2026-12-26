@@ -303,14 +303,13 @@ internal fun ColumnScope.SysttsSettingsScreen(
                             .fillMaxWidth()
                             .padding(top = 8.dp),
                         value = speedTargetDraft,
-                        onValueChange = { speedTargetDraft = (it * 10f).fastRoundToInt() / 10f },
+                        onValueChange = { speedTargetDraft = (it * 20f).fastRoundToInt() / 20f },
                         valueRange = 3f..8f,
-                        steps = 49,
-                        step = 0.1f,
-                        buttonSteps = 0.1f,
-                        buttonLongSteps = 0.5f,
+                        step = 0.05f,
+                        buttonSteps = 0.05f,
+                        buttonLongSteps = 0.1f,
                         text = "${stringResource(R.string.speed_target)}：" +
-                            "${"%.1f".format(speedTargetDraft)} 字/秒",
+                            "${"%.2f".format(speedTargetDraft)} 字/秒",
                     )
                     Text(
                         text = stringResource(R.string.speed_target_summary),
@@ -364,7 +363,7 @@ internal fun ColumnScope.SysttsSettingsScreen(
                 Text(
                     stringResource(
                         R.string.speed_balance_summary,
-                        "${"%.1f".format(SystemTtsConfig.speedTargetCharsPerSec.value)} 字/秒",
+                        "${"%.2f".format(SystemTtsConfig.speedTargetCharsPerSec.value)} 字/秒",
                         speedLearnedCount
                     )
                 )
