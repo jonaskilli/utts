@@ -339,8 +339,9 @@ object SystemTtsConfig {
      * 新目标 4.5 × 全局 1.1 = 4.95 跨度字/秒，叠了全局微调后听感与原设置基本一致。
      * 可调区间 3~8（代码里夹紧），超出后 Sonic 变速不变调的失真会明显。
      *
-     * ⚠️ [initialValue] 只决定新装/清数据后的默认值；已存设备 prefs 里的旧 5.3 由
-     * `SpeedTargetSpanMigration` 在首次升级时一次性改为 4.5（带独立标记只跑一次，之后手调不被覆盖）。
+     * ⚠️ [initialValue] 只决定新装/清数据后的默认值；已存设备 prefs 里旧活跃刻度下的
+     * 任意读数（默认 5.3 或用户手调过的其它值）由 `SpeedTargetSpanMigration` 在首次
+     * 升级时一次性改为 4.5（带独立标记只跑一次，之后手调不被覆盖）。
      */
     val speedTargetCharsPerSec = mutableDataSaverStateOf(
         dataSaverInterface = dataSaverPref,

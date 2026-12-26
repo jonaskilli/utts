@@ -8,6 +8,8 @@ import com.github.jing332.database.entities.systts.GroupWithSystemTts
 data class ParsedBackupArchive(
     val profile: BackupProfile?,
     val isLegacy: Boolean,
+    /** 备份来源版本号（manifest.appVersion）；旧版兼容备份没有 manifest，为 null。 */
+    val sourceVersion: String? = null,
     val preferences: PreferencesPayload?,
     val lists: List<GroupWithSystemTts>?,
     val speechRules: List<SpeechRule>?,

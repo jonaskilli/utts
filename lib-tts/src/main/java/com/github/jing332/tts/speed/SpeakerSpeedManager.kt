@@ -237,19 +237,12 @@ object SpeakerSpeedManager {
         /** 展示名 */
         val displayName: String,
         /**
-         * 原始测量三元组（12-07 深夜新增，供**停顿系数自学习**用）。
+         * 原始测量三元组（12-07 新增，schema 10 起为跨度口径留档）。
          *
-         * 每个元素 = (有效字数, 原始语音时长秒, 标点数)。与 [samples] 并列保存：
-         * - [samples] 是**扣完停顿后**的纯语速，用于拉平（快、直接可用）
-         * - 本字段是**未扣停顿**的原始量，用于反解该插件的真实停顿系数
-         *
-         * 为什么必须存原始量：停顿系数一旦写死成常量，插件换引擎/更新后就过时。
-         * 存下 (chars, voiced, marks) 后，可用最小二乘拟合
-         * `voiced ≈ chars/真语速 + marks×停顿系数` 解出系数，随朗读自动进化。
-         * 只存 [samples] 是反解不出来的——分母被扣过了，信息已丢失。
-         *
-         * 与 [samples] 等长、同步滚动（都受 [MAX_SAMPLE_BUFFER] 限制）。
-         * v5 之前的旧数据没有这个字段 ⇒ 走 schema 升级重学路径。
+         * 每个元素 = (有效字数, 首尾跨度秒, 标点数)。与 [samples] 并列保存、等长同步滚动
+         * （都受 [MAX_SAMPLE_BUFFER] 限制）。
+         * - [samples] 是入库用的跨度语速（字数 ÷ 首尾跨度秒），用于拉平；
+         * - 本字段仅作原始测量留档与排查看明细，**不参与任何计算**（旧「停顿系数自学习」已删除）。
          */
         val rawSamples: List<RawSample> = emptyList(),
         /**
@@ -586,7 +579,7 @@ object SpeakerSpeedManager {
             val newSamples = ArrayList<Float>(old?.samples ?: emptyList())
             newSamples.add(charsPerSec)
             while (newSamples.size > MAX_SAMPLE_BUFFER) newSamples.removeAt(0)
-            // 原始三元组与 samples 同步滚动（等长），供停顿系数自学习反解用。
+            // 原始三元组与 samples 同步滚动（等长），仅作留档。
             val newRaw = ArrayList<RawSample>(old?.rawSamples ?: emptyList())
             if (raw != null) newRaw.add(raw)
             while (newRaw.size > MAX_SAMPLE_BUFFER) newRaw.removeAt(0)
@@ -708,7 +701,7 @@ object SpeakerSpeedManager {
             val speakerKeyOfRecord = SpeakerKeys.voiceOfAny(rawKey)
             val pluginIdOfRecord = obj.optString("_插件", "")
                 .ifBlank { SpeakerKeys.pluginIdOfAny(rawKey) }
-            // 样本 = 活跃帧语速（字数 ÷ 活跃帧时长，**不扣**标点停顿；12-09 复核订正旧注释）。
+            // 样本 = 跨度语速（字数 ÷ 首尾跨度时长，含句中停顿；schema 10 起）。
             // 读取端保留对旧「语速」单值的容错（正常不会走到：版本不符时整个文件已作废）。
             val arr = obj.optJSONArray("样本")
             val samples = ArrayList<Float>()
@@ -723,9 +716,8 @@ object SpeakerSpeedManager {
                 if (one != null && one > 0f) samples.add(one)
             }
             if (samples.isEmpty()) return@forEach
-            // v5：原始三元组 [字数, 语音时长秒, 标点数]，供停顿系数自学习。
-            // 旧文件（v4 及更早）没有这个字段 ⇒ 解析为空列表，
-            // 此时自学习无数据可用，自动回退到先验常量（不影响拉平本身）。
+            // v5：原始三元组 [字数, 时长秒, 标点数]，仅作留档，不参与语速计算。
+            // 旧文件（v4 及更早）没有这个字段 ⇒ 解析为空列表，不影响拉平本身。
             val raw = ArrayList<RawSample>()
             obj.optJSONArray("原始样本")?.let { ra ->
                 for (i in 0 until ra.length()) {

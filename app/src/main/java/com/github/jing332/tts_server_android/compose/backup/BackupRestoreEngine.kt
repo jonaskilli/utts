@@ -103,6 +103,7 @@ internal class BackupRestoreEngine(
         return ParsedBackupArchive(
             profile = manifest.profile,
             isLegacy = false,
+            sourceVersion = manifest.appVersion,
             preferences = preferences,
             lists = lists,
             speechRules = speechRules,
@@ -181,7 +182,13 @@ internal class BackupRestoreEngine(
     }
 
     private fun apply(archive: ParsedBackupArchive) {
-        val preferenceSnapshot = archive.preferences?.let(::snapshotPreferences)
+        // 旧刻度（首尾跨度尺子之前，或旧版无 manifest 备份）的语速目标值在恢复时必须
+        // 归一化为新刻度 4.5，否则 5.3 会被新尺子直接套用（整体快约 18%），且迁移标记
+        // 已在启动时写过一次，不会再来纠正。
+        val preferences = archive.preferences?.let {
+            normalizeSpeedTargetForSpanRuler(it, archive.isLegacy, archive.sourceVersion)
+        }
+        val preferenceSnapshot = preferences?.let(::snapshotPreferences)
         try {
             // 全部档案统一合并语义（用户定稿：不清空，需要清空自己先清）：
             // 各域只增/更，不删除设备已有内容；插件冲突由 UI 决议
@@ -191,7 +198,7 @@ internal class BackupRestoreEngine(
                 archive.speechRules?.let(::mergeSpeechRules)
                 archive.plugins?.let { mergePlugins(it) }
             }
-            archive.preferences?.let(::applyPreferences)
+            preferences?.let(::applyPreferences)
             // 旧包中的 loudness_stats.json（响度学习数据）按 A 方案静默跳过不恢复：
             // 会自动重新学习，不值得冒旧文件覆盖本机现场的风险
         } catch (throwable: Throwable) {
@@ -410,6 +417,38 @@ internal class BackupRestoreEngine(
             document.name to context.getSharedPreferences(document.name, Context.MODE_PRIVATE).all
         }
 
+    /**
+     * 新装设备在首次启动就会写入「已迁移跨度刻度」标记，之后从备份恢复含旧 `systts`
+     * 的配置时迁移不会重跑，恢复出的旧目标读数会被新尺子直接使用。因此恢复入口按
+     * 备份版本判断：首尾跨度尺子之前的读数统一归一化为 4.5（与首次升级迁移一致）。
+     *
+     * 版本号 `1.26.MMddHHmm` 尾号为提交时间（GMT+8）；换尺子提交 da118219 为 12260916。
+     * 版本号解析不出来时保守返回 false，不擅自改用户数据。
+     */
+    private fun normalizeSpeedTargetForSpanRuler(
+        payload: PreferencesPayload,
+        isLegacy: Boolean,
+        sourceVersion: String?,
+    ): PreferencesPayload {
+        if (!isLegacy && !isPreSpanRulerVersion(sourceVersion)) return payload
+        val documents = payload.documents.map { document ->
+            if (document.name != "systts" || SPEED_TARGET_KEY !in document.values) {
+                document
+            } else {
+                document.copy(
+                    values = document.values + (SPEED_TARGET_KEY to PreferenceValue.FloatValue(SPAN_RULER_TARGET))
+                )
+            }
+        }
+        return payload.copy(documents = documents)
+    }
+
+    private fun isPreSpanRulerVersion(version: String?): Boolean {
+        val tail = version?.substringAfterLast('.')?.takeWhile(Char::isDigit)?.take(8) ?: return false
+        val stamp = tail.toLongOrNull() ?: return false
+        return stamp < SPAN_RULER_VERSION_STAMP
+    }
+
     private fun applyPreferences(payload: PreferencesPayload) {
         payload.documents.forEach { document ->
             val prefs = context.getSharedPreferences(document.name, Context.MODE_PRIVATE)
@@ -519,6 +558,10 @@ internal class BackupRestoreEngine(
     }
 
     private companion object {
+        const val SPEED_TARGET_KEY = "speedTargetCharsPerSec"
+        const val SPAN_RULER_TARGET = 4.5f
+        /** 版本尾号 MMddHHmm：换尺子提交 da118219 的提交时间 2026-12-26 09:16（GMT+8）。 */
+        const val SPAN_RULER_VERSION_STAMP = 12260916L
         val knownPreferenceNames = setOf(
             "app", "systts", "systts_forwarder", "speech_rule", "replace_rule", "plugin",
             "server", "direct_link_upload", "code_editor", "ds_proxy",

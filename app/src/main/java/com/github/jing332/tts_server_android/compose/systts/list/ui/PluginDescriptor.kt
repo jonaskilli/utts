@@ -54,7 +54,8 @@ class PluginDescriptor(
      * 卡片参数行「最终：语速x，音量y，音高z」= 配置项层 × 插件层 × 全局层。
      *
      * 与音频参数弹窗的终值行同一口径（[finalAudioParams]）。
-     * 注：12-26 起日志卡片的语速段改为显示纯拉平倍率（不含手调层），与本行的三层手调口径不同。
+     * 注：日志卡片的语速段同样显示三层手调乘积（全×插×配，见 `SystemTtsService`），
+     * 不含拉平增益；拉平倍率只出现在 debug 日志的 `speed apply` 行。
      * 全局层读的是现行「总调节」字段（speedUserScale/volumeUserScale/audioParamsPitch），
      * 不是已无消费方的 audioParamsSpeed/Volume —— 否则卡片会显示不生效的数。
      */
