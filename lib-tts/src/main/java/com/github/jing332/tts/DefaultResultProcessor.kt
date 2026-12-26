@@ -950,22 +950,19 @@ internal class DefaultResultProcessor(
                 loudnessSamplingProcessor.resetStats()
             }
 
-            // 记录语速（12-06）：字数 / 语音时长（秒）。
-            // 字数取本段请求文本的有效字数（去空白与标点），语音时长由前端采样器统计，
-            // 用**原始解码采样率**换算——采样器在最前端，此时尚未重采样。
-            // 12-07 标点补偿：pauseMarks = 会引发停顿的标点数，管理器按
-            // 「标点数 × 插件系数」从语音时长里扣掉停顿再算纯语速（标点实验定稿）。
+            // 记录语速：字数 / 首尾跨度时长（秒）。
+            // 字数取本段请求文本的有效字数（去空白与标点），跨度由前端采样器统计，
+            // 用**原始解码采样率**换算——采样器在最前端（Sonic 之前），此时尚未重采样。
+            // 12-26（schema 10）：分母换回**首尾跨度**（扣首尾静音垫、含句中真实停顿），
+            // 使分母口径与「含停顿的听感节奏」一致，不再用标点数估算停顿。
             if (needsSpeedAnalysis) {
                 val chars = SpeedText.countEffectiveChars(request.text)
                 val pauseMarks = SpeedText.countPauseMarks(request.text)
-                // 12-08：分母改用**活跃帧总时长**（不含句中气口与首尾静音垫），
-                // 理由见 SpeedSamplingAudioProcessor.activeSeconds 的注释——
-                // 跨度口径让气口多的音色语速被系统性低估，且逼得门槛定到 28 字。
-                val voicedSeconds = speedSamplingProcessor.activeSeconds(inputSampleRate)
+                val spanSeconds = speedSamplingProcessor.voicedSeconds(inputSampleRate)
                 SpeakerSpeedManager.recordMeasured(
                     config = config,
                     chars = chars,
-                    voicedSeconds = voicedSeconds,
+                    spanSeconds = spanSeconds,
                     pauseMarks = pauseMarks,
                     // 传 reqId：重试会递归回到 requestAndProcess 并重复走到这里，
                     // 不加这个参数会把同一段音频的测量重复计入加权平均（12-06 复核指出）

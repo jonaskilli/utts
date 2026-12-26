@@ -212,7 +212,7 @@ object TaggedTtsPreviewPlayer {
                         audioPlayer.play(bytes, sampleRate, composedSpeed, 1f, composedPitch)
                     }
                     // 播完入库（play 挂起，返回即播完）；直通路径量到 0 时跳过。
-                    val seenSeconds = audioPlayer.sampledActiveSeconds()
+                    val seenSeconds = audioPlayer.sampledSpanSeconds()
                     if (seenSeconds > 0f) {
                         val chars = SpeedText.countEffectiveChars(text)
                         if (chars > 0) {

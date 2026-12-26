@@ -277,9 +277,9 @@ fun AuditionDialog(
                             if (declaredPcm) bridgePcmFormat!!.sampleRate else config.audioFormat.sampleRate,
                             localSpeed, localVolume, localPitch
                         )
-                    // 播完（play 是挂起函数，返回即播完）读这次的有声时长入库。
+                    // 播完（play 是挂起函数，返回即播完）读这次的首尾跨度时长（含句中停顿）入库。
                     // reqId 留空：每次试听都是不同音频，重复计是应该的。
-                    val seenSeconds = audioPlayer.sampledActiveSeconds()
+                    val seenSeconds = audioPlayer.sampledSpanSeconds()
                     if (seenSeconds > 0f) {
                         val chars = SpeedText.countEffectiveChars(text)
                         if (chars > 0) {

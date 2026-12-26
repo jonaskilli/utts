@@ -93,11 +93,11 @@ class ExoAudioPlayer(val context: Context) {
     fun resetSpeedSampling() = speedSamplingProcessor.resetStats()
 
     /**
-     * 本次播放的「活跃帧总时长」（秒）。口径与正式朗读链一致：
-     * 只算有声帧、扣掉气口与首尾静音垫，不含标点停顿。
-     * [sampleRate] 传**原始采样率**（本链此时尚未重采样）。
+     * 本次播放的「首尾跨度时长」（秒）：扣首尾静音垫、**含句中真实停顿**，
+     * 与 12-26 起正式朗读链的语速入库分母口径一致（首尾跨度）。
+     * 采样器在 Sonic 之前，读到的是未经变速的原始跨度。
      */
-    fun sampledActiveSeconds(): Float = speedSamplingProcessor.activeSeconds()
+    fun sampledSpanSeconds(): Float = speedSamplingProcessor.voicedSeconds()
 
     fun setPcmGain(loudnessGain: Float, outputVolume: Float) {
         loudnessAudioProcessor.setGain(loudnessGain)

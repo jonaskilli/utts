@@ -21,8 +21,8 @@ class AudioPlayer(context: Context) {
     /** 试听测速：清空采样统计，须在 [play] 之前调用（12-22） */
     fun resetSpeedSampling() = exoAudioPlayer.resetSpeedSampling()
 
-    /** 试听测速：本次播放的活跃帧总时长（秒），须在 [play] 返回后调用（12-22） */
-    fun sampledActiveSeconds() = exoAudioPlayer.sampledActiveSeconds()
+    /** 试听测速：本次播放的首尾跨度时长（秒，含句中停顿），须在 [play] 返回后调用 */
+    fun sampledSpanSeconds() = exoAudioPlayer.sampledSpanSeconds()
 
     fun setPcmGain(loudnessGain: Float, outputVolume: Float) {
         pcmGainActive = kotlin.math.abs(loudnessGain - 1f) > 0.001f ||

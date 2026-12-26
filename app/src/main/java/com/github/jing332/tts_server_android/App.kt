@@ -161,6 +161,12 @@ class App : Application() {
             targetDbProvider = { SystemTtsConfig.loudnessTargetDb.value }
         )
 
+        // 12-26 语速换「首尾跨度」尺子：首次启动把旧活跃口径目标（如 5.3）一次性迁到 4.5。
+        // 必须在 SpeakerSpeedManager.init 之前执行，避免初始化后立刻读到旧刻度。
+        runCatching {
+            com.github.jing332.tts_server_android.service.systts.SpeedTargetSpanMigration.runOnce()
+        }
+
         // 初始化语速均衡管理器（12-06 新增：与响度同架构，拉平 + 总调节两层）
         // 注意参数语义与响度不同：语速是「拉平增益 × 用户总调节」两层相乘，
         // 所以既要给目标（拉到多少字/秒），也要给总调节（拉平后整体快慢）。
