@@ -2544,12 +2544,12 @@ internal fun LogScreen(
     //   日志区第一行，11-18 用户令「放顶部」）；
     //   此态下用户手动拖拽 → onScrollModeChange(NATURAL)（被动自然，复位浮钮接管）；
     // NATURAL=自由浏览：温和跟随与自动滚底都门控关闭，什么都不自动滚；
-    //   朗读行滚出视野且在朗读中 → 出现复位浮钮（点它=切回 FOLLOW_PLAYING）；
+    //   朗读行不在列表顶部（吸顶区正下方）且在朗读中 → 出现复位浮钮（点它=切回 FOLLOW_PLAYING）；
     // FOLLOW_LATEST=新日志到达自动滚底：拖拽期间不强拉、**松手不弹回**
     //   （11-17 放宽，参照最早「实时最新」勾选版——旧版「松手立马回底」被用户
     //   实报「一松手就到最新的位置了…应该再留一个宽松的效果」）；
     //   取消（吸顶「最新」胶囊再点）→ 回 FOLLOW_PLAYING。
-    // 入口：吸顶行最右「最新」胶囊（PinnedLogHeader）；复位浮钮见下方 NATURAL 分支。
+    // 入口：吸顶行最右「最新」胶囊（PinnedLogHeader）；复位浮钮见下方 AnimatedVisibility。
     autoScrollToBottom: Boolean = false,
     scrollMode: com.github.jing332.tts_server_android.compose.systts.ScrollMode =
         com.github.jing332.tts_server_android.compose.systts.ScrollMode.FOLLOW_PLAYING,
@@ -2892,25 +2892,33 @@ internal fun LogScreen(
             onScrollModeChange(ScrollMode.NATURAL)
         }
     }
-    // 朗读行是否可见（自然态复位浮钮的显示判据：不可见才出现）
-    val playingRowVisible by remember(playingMatch, scrollMode) {
+    // 朗读行是否在列表顶部（复位浮钮的显示判据：不在顶部才出现）。
+    // 12-26 用户定稿：「复位键只要当前播放日志不在顶部固定区域就要显示」——
+    // 顶部固定区域 = 吸顶区正下方的列表视口顶，即跟随朗读时朗读行贴住的位置。
+    // 不再用「是否在可见范围」：朗读行还在屏内但被滚到中部/下部时也要出现。
+    val playingRowAtTop by remember(playingMatch) {
         derivedStateOf {
             val m = playingMatch ?: return@derivedStateOf true
-            listState.layoutInfo.visibleItemsInfo.any { it.index == m.listItem }
+            val info = listState.layoutInfo
+            val item = info.visibleItemsInfo.firstOrNull { it.index == m.listItem }
+                ?: return@derivedStateOf false
+            // 1px 容差：贴顶时 offset 可能因舍入差 1px，不能判成「已离开顶部」；
+            // 用绝对值——朗读行被滚到视口上方（只剩半截露头）时 offset 为负，
+            // 不能因为「差值是负数 ≤ 1」就误判成还贴在顶部。
+            abs(item.offset - info.viewportStartOffset) <= 1
         }
     }
-    // 11-18 用户实报「上下滑动时复位键一闪一闪」：朗读行滚到视口边缘时
-    // 「在/不在视野」逐帧反复横跳，浮钮跟着进出动画闪烁。修法=迟滞：
-    //   行回来 → 立即灭（要灭得快，不能残留无用键）；
-    //   行出去 → 先等 600ms 确认真出去了再亮（边缘抖动全被吃掉）。
-    // 代价是滚出后亮键慢半拍，正好符合「看不到的时候它就会出现」的体感。
+    // 11-18 用户实报「上下滑动时复位键一闪一闪」：判据逐帧反复横跳时，
+    // 浮钮跟着进出动画闪烁。修法=迟滞（判据改成「在不在顶部」后同样需要）：
+    //   回到顶部 → 立即灭（要灭得快，不能残留无用键）；
+    //   离开顶部 → 先等 600ms 确认真离开了再亮（穿越顶部的抖动全被吃掉）。
     var showResetFab by remember { mutableStateOf(false) }
-    LaunchedEffect(playingRowVisible) {
-        if (playingRowVisible) {
+    LaunchedEffect(playingRowAtTop, playingMatch) {
+        if (playingRowAtTop || playingMatch == null) {
             showResetFab = false
         } else {
             delay(600)
-            if (!playingRowVisible) showResetFab = true
+            if (!playingRowAtTop) showResetFab = true
         }
     }
     // 与 autoScrollToBottom（用户勾选的持续跟随）是两回事，别合并。
@@ -3200,7 +3208,7 @@ internal fun LogScreen(
             if (scrollMode != ScrollMode.FOLLOW_PLAYING) return@LaunchedEffect
             val m = playingMatch ?: return@LaunchedEffect
             val target = m.listItem
-            if (target <= 0 || target >= currentGroups.items.size) return@LaunchedEffect
+            if (target < 0 || target >= currentGroups.items.size) return@LaunchedEffect
             // 用户手正压在列表上：这次不跟，别抢。
             if (listState.isScrollInProgress) return@LaunchedEffect
             val info = listState.layoutInfo
@@ -4549,13 +4557,12 @@ internal fun LogScreen(
         // **11-17 用户定稿「都放右侧，复位键放箭头键的上方」**：↓ 回右下角、
         // ⟲ 在其正上方（见上方 ⟲ 块）。右下角可达性问题（11-15 实机抱怨）
         // 由用户本人拍板推翻，遮挡问题让位于成列布局。
-        // ===== 11-16 晚三态：复位浮钮（用户澄清后修正出现条件）=====
-        // 出现条件不按模式名限定，只看**事实**：在朗读中 + **朗读行不在当前界面**。
-        // ——自然态（被动进入）与跟随最新态（朗读行被新日志顶出视野）都可能出现；
-        // 唯一不出现的是跟随朗读态本身（朗读行本就在界面内跟随，无复位需求）。
-        // 用户原话：「上下滑动到这个正在朗读这条日志，你在界面看不到的时候，
-        // 它就会出现复位键，复位键就是切换到这个跟随朗读状态」。
-        // 点击 = 切回 FOLLOW_PLAYING（温和跟随立刻把朗读行拉回锚点并持续跟随）。
+        // ===== 复位浮钮（12-26 用户定稿：只看朗读行在不在列表顶部固定区域）=====
+        // 出现条件不按模式名限定，只看事实：在朗读中 + **朗读行不在列表顶部**
+        // （吸顶区正下方的列表视口顶，即跟随朗读时它贴住的位置）。
+        // 自然态、跟随最新态、乃至跟随朗读态里朗读行因故偏离顶部，都会出现。
+        // 用户原话（12-26）：「复位键只要当前播放日志不在顶部固定区域就要显示」。
+        // 点击 = 切回 FOLLOW_PLAYING 并滚回朗读行顶部（见下方 onClick）。
         //
         // 【11-17 用户定稿】两颗都放**右下角**、⟲ 在 ↓ 正上方一格：
         // 「这个位置我决定都放右侧，然后复位键放箭头键的上方」。
@@ -4572,10 +4579,8 @@ internal fun LogScreen(
                 // ↓ 键（同为 8dp + 56dp 直出）对齐在 16dp。旧值 16dp 使 ⟲ 视觉右缘 24dp、
                 // 比 ↓ 左凸 8dp。底距 104dp 不变（12dp 纵间距：104-20-56-12-8 检算见 ↓）。
                 .padding(end = 8.dp, bottom = 104.dp),
-            // 【11-16 晚澄清】跟随最新态拖拽期间也隐藏（用户滑动时体感=自然态，⟲ 冒出来干扰）；
-            // 松手立刻回底，⟲ 没有出现窗口。仅自然态长期驻留。
-            visible = (scrollMode == ScrollMode.NATURAL || (scrollMode == ScrollMode.FOLLOW_LATEST && !userDragging)) &&
-                playingSnapshot != null && showResetFab,
+            // 12-26 用户定稿：不按滚动模式/拖拽态限定——只要朗读行不在顶部就显示。
+            visible = playingSnapshot != null && playingMatch != null && showResetFab,
             enter = fadeIn() + expandIn(expandFrom = Alignment.BottomCenter),
             exit = shrinkOut(shrinkTowards = Alignment.BottomCenter) + fadeOut(),
         ) {
@@ -4593,7 +4598,18 @@ internal fun LogScreen(
                     containerColor = softFillColor(),
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-                    onClick = { onScrollModeChange(ScrollMode.FOLLOW_PLAYING) },
+                    onClick = {
+                        // 切回跟随朗读；同时主动滚回朗读行顶部——不能只靠上方跟随 effect：
+                        // 已在 FOLLOW_PLAYING 时模式没变 effect 不重跑，多选态下 effect 也会早退。
+                        if (scrollMode != ScrollMode.FOLLOW_PLAYING) {
+                            onScrollModeChange(ScrollMode.FOLLOW_PLAYING)
+                        }
+                        playingMatch?.let { m ->
+                            scope.launch {
+                                runCatching { listState.animateScrollToItem(m.listItem) }
+                            }
+                        }
+                    },
                 ) {
                     // 11-17 用户令「复原键中间那个也不是跟箭头一个颜色」：Refresh 图标
                     // tint 跟 ↓ 箭头同为主题绿（primary）——两键同列同职能（都是滚动
