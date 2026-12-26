@@ -31,9 +31,12 @@ import java.util.concurrent.atomic.AtomicLong
  * 半截音频比没有更糟（12-08 老教训），这里不赌。
  *
  * ## 目录
- * 与 U阅 共享根 `Download/chajian/uyue-utts/synth-cache` 同目录（U阅 的清缓存与
- * 按时间自动清理都认这里），文件后缀 `.raw` 以区别于旧 `.pcm`。
- * 公共目录不可写时回落 App 私有 cacheDir。
+ * **12-26 起落 App 私有 cacheDir**（`cacheDir/utterance_cache`，/data f2fs 直挂）。
+ * 原共享根 `Download/chajian/uyue-utts/synth-cache` 在 /sdcard 上走 FUSE，
+ * 删一个 4~9ms，几千个 .raw 就是几十秒——U阅「清空音频缓存」被它拖住
+ * （用户实报 12-26 10:50 清空等了很久）。私有目录删几千个约 0.1s；
+ * 代价是文件管理器看不到 .raw，但 `utterance cache write/hit` 日志行仍可取证。
+ * 跨 App 清空改走握手：U阅 写 `.clear_synth_cache`，SystemTtsService 收到后调 [clearAll]。
  */
 object UtteranceAudioCache {
     private const val TAG = "UtteranceAudioCache"
@@ -45,14 +48,15 @@ object UtteranceAudioCache {
     private const val MAX_TOTAL_BYTES = 256L * 1024 * 1024
     private const val LOW_WATERMARK_BYTES = 192L * 1024 * 1024
 
-    /** 与 U阅 `AppConfig.UTSS_SYNTH_CACHE_DIR` 必须一致（跨 App 约定，改一处要改两处）。 */
-    private const val SHARED_ROOT = "/storage/emulated/0/Download/chajian/uyue-utts/synth-cache"
-
     @Volatile
     private var dir: File? = null
 
     @Volatile
     private var enabled = false
+
+    /** 整池清空中（见 [clearAll]）：命中一律判 miss，不把正在被删的旧字节取回去 */
+    @Volatile
+    private var clearing = false
 
     private val hits = AtomicLong()
     private val misses = AtomicLong()
@@ -61,10 +65,7 @@ object UtteranceAudioCache {
     fun init(context: Context) {
         if (dir != null) return
         runCatching {
-            val shared = File(SHARED_ROOT)
-            if (!shared.exists()) shared.mkdirs()
-            val d = if (shared.isDirectory && shared.canWrite()) shared
-            else File(context.cacheDir, "utterance_cache").also { if (!it.exists()) it.mkdirs() }
+            val d = File(context.cacheDir, "utterance_cache").also { if (!it.exists()) it.mkdirs() }
             dir = d
             enabled = d.isDirectory && d.canWrite()
             Log.d(TAG, "init: ${d.absolutePath}, enabled=$enabled")
@@ -101,9 +102,13 @@ object UtteranceAudioCache {
         return buildString(digest.size * 2) { digest.forEach { append("%02x".format(it.toInt() and 0xFF)) } }
     }
 
-    /** 取一笔的原始字节；未命中/未启用返回 null。 */
+    /** 取一笔的原始字节；未命中/未启用/整池清空中返回 null。 */
     fun get(key: String): ByteArray? {
         if (!enabled) return null
+        if (clearing) {
+            misses.incrementAndGet()
+            return null
+        }
         val f = fileOf(key) ?: return null
         if (!f.isFile || f.length() <= 0L) {
             misses.incrementAndGet()
@@ -121,7 +126,7 @@ object UtteranceAudioCache {
     /** 写入一笔的原始字节。失败只记日志，绝不影响合成主流程。 */
     fun put(key: String, bytes: ByteArray) {
         if (!enabled || bytes.isEmpty() || bytes.size > MAX_ENTRY_BYTES) return
-        // 公共目录可能被 U阅 的「清音频缓存」整目录删掉——写前补建
+        // 目录可能正被 clearAll 删重建——写前补建（私有目录，U阅 删不到）
         dir?.let { if (!it.exists()) it.mkdirs() }
         val f = fileOf(key) ?: return
         runCatching {
@@ -139,6 +144,24 @@ object UtteranceAudioCache {
 
     fun stats(): String =
         "hits=${hits.get()}, misses=${misses.get()}, writes=${writes.get()}, dir=${dir?.absolutePath}"
+
+    /**
+     * 整池清空（U阅「清空音频缓存」握手触发，见 SystemTtsService 的信号监听）。
+     * 私有目录 f2fs 直挂，几千个文件 0.1s 级；清空期间 [get] 一律 miss。
+     */
+    fun clearAll() {
+        val d = dir ?: return
+        clearing = true
+        try {
+            runCatching {
+                if (d.exists()) d.deleteRecursively()
+                d.mkdirs()
+            }.onFailure { Log.w(TAG, "clearAll failed: $it") }
+            Log.d(TAG, "utterance cache clearAll done")
+        } finally {
+            clearing = false
+        }
+    }
 
     private fun fileOf(key: String): File? = dir?.let { File(it, "$key.raw") }
 

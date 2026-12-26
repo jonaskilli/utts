@@ -15,6 +15,7 @@ import android.graphics.Color
 import android.media.AudioFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.FileObserver
 import android.os.PowerManager
 import android.os.Process
 import android.speech.tts.SynthesisRequest
@@ -58,6 +59,7 @@ import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.SynthesisError
 import com.github.jing332.tts.error.TextProcessorError
 import com.github.jing332.tts.synthesizer.RequestPayload
+import com.github.jing332.tts.synthesizer.UtteranceAudioCache
 import com.github.jing332.tts.synthesizer.SystemParams
 import com.github.jing332.tts.synthesizer.event.ErrorEvent
 import com.github.jing332.tts.synthesizer.event.Event
@@ -203,6 +205,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
          */
         const val PARAM_CACHE_FILE_NAME = "cache_file_name"
 
+        /** 12-26：U阅「清空音频缓存」握手文件名（U阅 clearTtsCache 写时间戳，本服务消费） */
+        const val CLEAR_SIGNAL_FILE = ".clear_synth_cache"
+
+        /** 12-26：遗留共享 synth-cache 旧落点（12-23~12-26 的 .raw/.pcm；升级扫尾用，不再写入） */
+        const val LEGACY_SYNTH_CACHE_DIR =
+            "/storage/emulated/0/Download/chajian/uyue-utts/synth-cache"
+
         /**
          * 12-09（点卡起读）：分笔旁挂表目录。
          * 与日志同根（`Download/chajian/uyue-utts/`），两端都可见、都可写。
@@ -258,6 +267,64 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // 唤醒锁
     private var mWakeLock: PowerManager.WakeLock? = null
 
+    // ===== 12-26：U阅「清空音频缓存」握手监听 =====
+    //
+    // U阅 clearTtsCache() 在当前引擎数据目录写 `.clear_synth_cache`（毫秒时间戳）。
+    // 本服务收到即：
+    //   ① UtteranceAudioCache.clearAll()——分笔 .raw 已迁 App 私有 cacheDir（f2fs），
+    //      UTTS 自己删自己，几千个毫秒级，不再由 U阅 跨 App 删 /sdcard FUSE 目录；
+    //   ② 删 segmap 中 mtime 早于信号时间戳的旧旁挂表（音频已清，旧表无保留价值；
+    //      未清到的新表与正在播的段保留）；
+    //   ③ 一次性扫尾遗留共享 synth-cache 目录（12-23~12-26 的旧落点，现在两端都不再写）。
+    // 同一时间戳内存去重防重放；服务重建清空内存去重，不主动补做旧清空。
+    private var lastClearSignalHandled = 0L
+
+    private val clearSignalObserver: FileObserver by lazy {
+        val dir = File(SpeechRuleIds.DATA_DIR)
+        object : FileObserver(dir, CLOSE_WRITE or MOVED_TO) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path == CLEAR_SIGNAL_FILE) handleClearSignal()
+            }
+        }
+    }
+
+    private fun handleClearSignal() {
+        val signal = runCatching {
+            File(SpeechRuleIds.DATA_DIR, CLEAR_SIGNAL_FILE).readText().trim().toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+        if (signal <= 0L || signal <= lastClearSignalHandled) return
+        lastClearSignalHandled = signal
+        logger.info { "收到清空音频缓存信号: ts=$signal" }
+        mScope.launch(Dispatchers.IO) {
+            // ① 分笔 .raw 整池清（私有目录，毫秒级）
+            runCatching { UtteranceAudioCache.clearAll() }
+                .onFailure { logger.warn(it) { "utterance cache clearAll 失败" } }
+            // ② segmap：删 mtime 早于信号时间的旧表
+            runCatching {
+                val dir = File(SEGMAP_DIR)
+                val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }
+                    ?: return@runCatching
+                var deleted = 0
+                files.forEach { f ->
+                    if (f.lastModified() < signal &&
+                        runCatching { f.delete() }.getOrDefault(false)
+                    ) deleted++
+                }
+                logger.info { "segmap 清理: 共 ${files.size} 个，删除 $deleted 个（早于信号时间）" }
+            }.onFailure { logger.warn(it) { "segmap 清理失败" } }
+            // ③ 遗留共享 synth-cache 整目录扫尾
+            runCatching {
+                val legacy = File(LEGACY_SYNTH_CACHE_DIR)
+                if (legacy.isDirectory) {
+                    val n = legacy.listFiles()?.size ?: 0
+                    if (legacy.deleteRecursively()) {
+                        logger.info { "遗留共享 synth-cache 已扫尾删除（原 $n 项）" }
+                    }
+                }
+            }.onFailure { logger.warn(it) { "遗留 synth-cache 扫尾失败" } }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         updateNotification(getString(R.string.systts_service), "")
@@ -277,6 +344,13 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 addAction(ACTION_UPDATE_REPLACER)
             }
         )
+
+        // 12-26：清空信号监听（盯目录——写入方可 tmp+rename，盯文件会在 rename 后失效；
+        // 与 ReadProgressReader 同因同解）。失败静默：清空仍有 U阅 侧握手+重试。
+        runCatching {
+            File(SpeechRuleIds.DATA_DIR).mkdirs()
+            clearSignalObserver.startWatching()
+        }.onFailure { logger.warn(it) { "清空信号监听启动失败" } }
 
         if (SysTtsConfig.isWakeLockEnabled)
             mWakeLock = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(
@@ -416,6 +490,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         }
         unregisterReceiver(mNotificationReceiver)
         AppConst.localBroadcast.unregisterReceiver(mLocalReceiver)
+        runCatching { clearSignalObserver.stopWatching() }
 
         mWakeLock?.release()
         mWifiLock.release()
