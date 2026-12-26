@@ -57,7 +57,6 @@ import com.github.jing332.tts.SynthesizerConfig
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.SynthesisError
 import com.github.jing332.tts.error.TextProcessorError
-import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.synthesizer.RequestPayload
 import com.github.jing332.tts.synthesizer.SystemParams
 import com.github.jing332.tts.synthesizer.event.ErrorEvent
@@ -1447,7 +1446,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun RequestPayload.configInfo(): String {
         val tag = config.tag
 
-        // 音量/音高为三层叠加(插件×配置×全局)后的手调参数；语速只显示拉平模块自身的倍率（见下方注释）。
+        // 语速/音量/音高均为三层叠加(插件×配置×全局)后的手调参数（不含拉平，见下方注释）。
         // 仅显示≠1的项，全部为1时不占位；如 语速2.0，音量0.8
         // 用户 09-14 三次定稿：身份段与参数段一律全角逗号（「身份段直连」口径作废——真机上
         // 【柴叔】男老年01「白老先生-原神」-原神 糊成一串读不出边界；中点亦已否）；
@@ -1456,20 +1455,45 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 12-06 之后 config.audioParams 只剩配置项层，直接拿它显示等于只反映一层，
         // 用户调了插件层/全局层时日志看不到变化（实报「发音人后面的语速音量音高没了」）。
         // 插件层取 resolveTtsPlayback 回填的 source.plugin.audioParams（无插件/本地 TTS 退化为 1.0）。
-        // 12-26 修（用户令「不要管全局音频参数，那是我在拉平后的微调，你只要让拉平做好就行」）：
-        // 语速段只显示**拉平模块自身的倍率**（目标语速 / 当前基准语速），不含全局总调节、插件层、配置项层。
-        // 旧写法显示三层手调乘积，跟拉平干没干活完全脱钩；若显示叠了手调的总倍率，又会混入用户微调。
-        // 纯拉平倍率直接反映拉平效果；还没学到可用基准（拉平未介入，倍率=1）时不显示语速段。
-        // 音量/音高仍沿用原三层参数口径，全局与插件微调照旧在拉平之后叠加，互不影响。
+        // 12-26 定稿（用户令：拉平别写、只写后调，但要能看出是哪个调过的层）：
+        // 语速段显示三层手调乘积（配置项×插件×全局），并在括号里标出来源层：
+        // - 只列 ≠1 的层，顺序固定 全 → 插 → 配；
+        // - 只有一层 ≠1 时括号只写层名（值已在总数里，不重复），如 语速1.1（全）；
+        // - 两层及以上时每层带值，如 语速1.15（全1.1×插1.05）；
+        // - 乘积被夹到 0.5~2.0 时在括号内注明「已夹到x」；
+        // - 三层全是 1（总倍率=1）时整个语速段不显示。
+        // 拉平增益不进本段（真实拉平倍率见 debug 日志 `speed apply` 行）。
+        // 音量/音高仍沿用原三层参数口径，与语速一致。
         val p = finalAudioParams(
             config.audioParams,
             (config.source as? PluginTtsSource)?.plugin?.audioParams,
         )
-        val flattenGain = SpeakerSpeedManager.flattenGainFor(config)
-        val paramsInfo = buildList {
-            if (flattenGain != null && kotlin.math.abs(flattenGain - 1f) > 0.005f) {
-                add("语速${flattenGain.toParamText()}")
+        val speedLayers = buildList {
+            // 单层 0f 表示"跟随"，乘算中等价于 1f（与 AudioParamsLayers.layerValue 同口径）
+            val g = SysTtsConfig.speedUserScale.let { if (it == 0f) 1f else it }
+            val pl = ((config.source as? PluginTtsSource)?.plugin?.audioParams?.speed ?: 1f)
+                .let { if (it == 0f) 1f else it }
+            val cf = config.audioParams.speed.let { if (it == 0f) 1f else it }
+            if (kotlin.math.abs(g - 1f) > 0.005f) add("全" to g)
+            if (kotlin.math.abs(pl - 1f) > 0.005f) add("插" to pl)
+            if (kotlin.math.abs(cf - 1f) > 0.005f) add("配" to cf)
+        }
+        val speedInfo = if (kotlin.math.abs(p.speed - 1f) > 0.005f) {
+            val note = when {
+                speedLayers.isEmpty() -> ""
+                speedLayers.size == 1 -> "（${speedLayers[0].first}）"
+                else -> {
+                    val raw = speedLayers.fold(1f) { acc, pair -> acc * pair.second }
+                    val clamped = if (kotlin.math.abs(raw - p.speed) > 0.005f)
+                        "，已夹到${p.speed.toParamText()}" else ""
+                    "（" + speedLayers.joinToString("×") { "${it.first}${it.second.toParamText()}" } +
+                        clamped + "）"
+                }
             }
+            "语速${p.speed.toParamText()}$note"
+        } else null
+        val paramsInfo = buildList {
+            if (speedInfo != null) add(speedInfo)
             if (kotlin.math.abs(p.volume - 1f) > 0.005f) add("音量${p.volume.toParamText()}")
             if (kotlin.math.abs(p.pitch - 1f) > 0.005f) add("音高${p.pitch.toParamText()}")
         }.joinToString("，")
