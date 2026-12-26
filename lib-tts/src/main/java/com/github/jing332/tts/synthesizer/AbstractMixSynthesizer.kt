@@ -52,6 +52,13 @@ import java.io.InputStream
 
 abstract class AbstractMixSynthesizer() : Synthesizer {
     companion object {
+        /**
+         * 12-26：bgm play/stop 收尾的活跃时钟上限。
+         * withMain 是主线程挂起点，主线程卡死时会无限等（进而拖死 mutex 放锁）。
+         * 3s：正常 play/stop 毫秒级；到点即跳过 bgm 操作，保收尾链放行。
+         */
+        const val BGM_TAIL_TIMEOUT_MS = 3_000L
+
         // 32→128：缓冲按块计，128块×2048B≈256KB，24kHz下约5.5秒音频，
         // 高倍速听书（1-3x）时盖插件网络等待，消除段间接缝；停止时通道直接丢弃，不影响停止响应
         const val PROCUDE_CAPACITY: Int = 128
@@ -1618,13 +1625,22 @@ abstract class AbstractMixSynthesizer() : Synthesizer {
             return@withLock Err(it)
         }
 
-        withMain { bgmPlayer.play() }
+        // ===== 12-26：bgm 收尾限时（队列头死锁根治的辅助闸三）=====
+        // withMain = withContext(Dispatchers.Main)：主线程若被卡（ANR/死锁/冻结后的
+        // 异常队列），这里会无限挂起——本协程在 mutex.withLock 圈内，锁不放，
+        // 下一笔全部干等。12-26 真机的挂点其实在 executeSynthesis 的 produce 子协程
+        //（由外层看门狗兜），但这条 withMain 同样是「无保护的收尾挂起面」，
+        // 按活跃时钟给 3s 上限，超了就跳过 bgm 操作放行收尾（bgm 不响一小下，
+        // 换整条链不死，值得）。
+        withActiveTimeoutOrNull(BGM_TAIL_TIMEOUT_MS) { withMain { bgmPlayer.play() } }
         try {
             executeSynthesis(params, callback, forceConfigId, paraIndex, paraTotal, batchSegments)
         } finally {
             logger.debug { "synthesize done" }
+            // NonCancellable 保证 cancel 后也执行 stop；再套活跃时钟 3s 上限，
+            // 防主线程卡死把收尾拖死（那把 mutex 就永远放不出来了）。
             withContext(NonCancellable) {
-                withMain { bgmPlayer.stop() }
+                withActiveTimeoutOrNull(BGM_TAIL_TIMEOUT_MS) { withMain { bgmPlayer.stop() } }
             }
         }
     }

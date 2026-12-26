@@ -213,6 +213,21 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             "/storage/emulated/0/Download/chajian/uyue-utts/synth-cache"
 
         /**
+         * 12-26：onSynthesizeText 收尾硬看门狗时限（ActiveClock 基准，进程冻结不计时）。
+         *
+         * 现场（12-26 真机）：05:19:55 一笔合成进 executeSynthesis 后熄屏，进程被系统冻结
+         * 45 分钟；06:04:45 解冻瞬间引擎层取消链跑了一半（channel closed / getAudio 被取消 /
+         * TTS失败原文 都打出来了），但 synthesize 的 finally（NonCancellable + withMain bgm stop）
+         * 与 onSynthesizeText 的收尾（lastTtsCallback 注销 + done()）**永不执行** ⇒
+         * runBlocking 永不返回 ⇒ 系统 TTS 的单线程请求队列头被永久占住，
+         * 之后 5 个多小时所有提交（播放 + 预加载）只排队不执行，U阅 全部「首回调超时 65s」。
+         *
+         * 取值：UTTS 侧一段最长 60s（段 deadline），U阅 65s 保险丝；watchdog 取 70s ——
+         * 比两侧的既有上限都宽，正常路径永远碰不到它；只有收尾真正僵死时才强制收场。
+         */
+        private const val SYNTH_WATCHDOG_MS = 70_000L
+
+        /**
          * 12-09（点卡起读）：分笔旁挂表目录。
          * 与日志同根（`Download/chajian/uyue-utts/`），两端都可见、都可写。
          * 文件名 = `<缓存文件名>.json`（缓存文件名由 U阅 Bundle 带来）。
@@ -376,48 +391,84 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // 实例字段，服务重建即新实例、字段重新初始化，天然一致。
     private var mReady = CompletableDeferred<Unit>()
 
+    // 12-26：**每次都新建实例，不再用 MixSynthesizer.global**。
+    // global 是进程级 lazy 单例：内部 AbstractMixSynthesizer 的 mutex 一旦在收尾
+    // 僵死中被永久占住（12-26 真机队列头死锁根因），global 就被「毒死」——
+    // 重建引用它等于把毒锁带进新实例。改走独立构造，毒锁自愈路径才能
+    // 真正换掉一把新锁。单例的省 Construction 开销（1~4s init）只在首次，
+    // 每次重建代价可接受（只发生在看门狗触发后）。
+    private fun createSynthesizer(): MixSynthesizer {
+        val logger = KotlinLogging.logger("TtsManager")
+        return MixSynthesizer(
+            SynthesizerContext(
+                androidContext = appCtx,
+                logger = logger,
+                cfg = SynthesizerConfig(requestTimeout = { 300000 })
+            )
+        )
+    }
+
+    /**
+     * 12-26：构造 + apply + init 一条龙（毒锁自愈与 initManager 共用）。
+     *
+     * 为什么必须同步（suspend 直调而非 launch）：自愈路径在 runBlocking 返回前执行，
+     * 若走 mScope.launch 异步重建，下一笔请求可能在重建完成前进来——
+     * awaitReady 只在 mTtsManager==null 时触发 initManager，而重建已把它置 null，
+     * 时序上下一笔可能在「init 尚未跑完」就 await mReady（已 completed）⇒ 空引用。
+     * 同步跑完再返回，runBlocking 结束时新合成器必然就绪。
+     *
+     * 失败兜底：init 抛异常仍放行（与 initManager 同策略）——mTtsManager 保持
+     * 新实例引用，让合成走正常失败路径（error 回调+静音占位）。
+     */
+    private suspend fun rebuildSynthesizer() {
+        try {
+            mTtsManager = createSynthesizer().apply {
+                context.androidContext = appCtx
+                context.event = this@SystemTtsService
+                context.cfg = SynthesizerConfig(
+                    // 修正点：去掉 .value，直接转换为 Long
+                    requestTimeout = { SysTtsConfig.requestTimeout.toLong() },
+                    maxRetryTimes = { SysTtsConfig.maxRetryCount },
+                    retryAppendText = { SysTtsConfig.retryAppendText },
+                    toggleTry = { SysTtsConfig.standbyTriggeredRetryIndex },
+                    streamPlayEnabled = { SysTtsConfig.isStreamPlayModeEnabled },
+                    silenceSkipEnabled = { SysTtsConfig.isSkipSilentAudio },
+                    bgmShuffleEnabled = { SysTtsConfig.isBgmShuffleEnabled },
+                    restartOnMaxRetryMode = { SysTtsConfig.restartOnMaxRetryMode },
+                    // 12-06 重构：三层手调作废后，audioParams provider 已无消费方
+                    // （TtsRepository → resolveTtsPlayback 恒返回默认 AudioParams()）。
+                    // 不再读旧全局三项，避免"设置看起来还在生效"的错觉。
+                    audioParams = { AudioParams() },
+                    loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
+                    segmentPauseMs = { SysTtsConfig.segmentPauseMs },
+                    prefetchConcurrency = { SysTtsConfig.prefetchConcurrency },
+                    // 12-21 尾音检测：默认开启；默认值必须与 SystemTtsConfig 一致
+                    tailCheckEnabled = { SysTtsConfig.isTailCheckEnabled },
+                    tailCheckMaxRetry = { SysTtsConfig.tailCheckMaxRetry },
+                    tailCheckAudibleDb = { SysTtsConfig.tailCheckAudibleDb },
+                    tailCheckHardCutDb = { SysTtsConfig.tailCheckHardCutDb },
+                    tailCheckMinDurationMs = { SysTtsConfig.tailCheckMinDurationMs }
+                )
+                textProcessor = mTextProcessor
+            }
+            mTtsManager!!.init()
+        } catch (e: Exception) {
+            logger.error(e) { "rebuildSynthesizer: 初始化抛异常，仍放行（mTtsManager 已换新实例）" }
+        }
+    }
+
     fun initManager() {
         logger.debug { "initialize or load configruation" }
         mScope.launch {
             // 12-04 复核补（第二刀）：try 必须包住**整个 body**，不能只包 init() 一行。
-            // 原来只包 init()，而上面那段 `MixSynthesizer.global.apply{...}` 构造块一旦抛
-            // （SynthesizerConfig 里的 lambda 捕获、AudioParams 初始化、textProcessor 赋值
-            // 都可能抛），异常会直接逃逸出 launch ⇒ mReady 永不 complete ⇒ 老病复发：
-            // 之后每笔合成在 awaitReady() 处等满 350s（听感=每段卡 5 分钟）。
+            // 原来只包 init()，而构造块一旦抛（SynthesizerConfig 里的 lambda 捕获、
+            // AudioParams 初始化、textProcessor 赋值都可能抛），异常会直接逃逸出 launch
+            // ⇒ mReady 永不 complete ⇒ 老病复发：之后每笔合成在 awaitReady() 处等满
+            // 350s（听感=每段卡 5 分钟）。
             try {
                 // 🚀 核心初始化同步完成（建好合成器并 init），避免首次播放被 awaitReady 阻塞，
                 // 恢复 hunyuan 分支级别的即点即播速度。
-                mTtsManager = mTtsManager ?: MixSynthesizer.global.apply {
-                    context.androidContext = appCtx
-                    context.event = this@SystemTtsService
-                    context.cfg = SynthesizerConfig(
-                        // 修正点：去掉 .value，直接转换为 Long
-                        requestTimeout = { SysTtsConfig.requestTimeout.toLong() },
-                        maxRetryTimes = { SysTtsConfig.maxRetryCount },
-                        retryAppendText = { SysTtsConfig.retryAppendText },
-                        toggleTry = { SysTtsConfig.standbyTriggeredRetryIndex },
-                        streamPlayEnabled = { SysTtsConfig.isStreamPlayModeEnabled },
-                        silenceSkipEnabled = { SysTtsConfig.isSkipSilentAudio },
-                        bgmShuffleEnabled = { SysTtsConfig.isBgmShuffleEnabled },
-                        restartOnMaxRetryMode = { SysTtsConfig.restartOnMaxRetryMode },
-                        // 12-06 重构：三层手调作废后，audioParams provider 已无消费方
-                        // （TtsRepository → resolveTtsPlayback 恒返回默认 AudioParams()）。
-                        // 不再读旧全局三项，避免"设置看起来还在生效"的错觉。
-                        audioParams = { AudioParams() },
-                        loudnessTargetDb = { SysTtsConfig.loudnessTargetDb },
-                        segmentPauseMs = { SysTtsConfig.segmentPauseMs },
-                        prefetchConcurrency = { SysTtsConfig.prefetchConcurrency },
-                        // 12-21 尾音检测：默认开启；默认值必须与 SystemTtsConfig 一致
-                        tailCheckEnabled = { SysTtsConfig.isTailCheckEnabled },
-                        tailCheckMaxRetry = { SysTtsConfig.tailCheckMaxRetry },
-                        tailCheckAudibleDb = { SysTtsConfig.tailCheckAudibleDb },
-                        tailCheckHardCutDb = { SysTtsConfig.tailCheckHardCutDb },
-                        tailCheckMinDurationMs = { SysTtsConfig.tailCheckMinDurationMs }
-                    )
-                    textProcessor = mTextProcessor
-                }
-
-                mTtsManager!!.init()
+                if (mTtsManager == null) rebuildSynthesizer()
             } catch (e: Exception) {
                 // init() 内部多数失败路径是 return@withLock（正常返回），但
                 // streamProcessor.init() 等仍可能抛；构造块也可能抛。**必须兜住**。
@@ -585,6 +636,9 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     }
 
     private lateinit var mCurrentText: String
+    // 12-26：加 @Volatile——看门狗协程（runBlocking 的子协程，可能跑在别的工作线程）
+    // 与合成协程（mScope=Dispatchers.IO）读写的是同一个字段，保可见性。
+    @Volatile
     private var synthesizerJob: Job? = null
     // 11-13：在途请求的实例 id（取消时用它把「已取消」标回对应请求行）。
     // 由 normalEvent 在请求行落盘时登记，合成结束时清空。
@@ -785,6 +839,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             emitSilence(callback)
             return
         }
+        // 12-26：**在破窗之前**捕获上一笔的任务引用——下面的 onStop() 会把
+        // synthesizerJob 字段 cancel 并置 null，之后再查字段永远是 null。
+        // 入口毒锁自愈用它判断：上一笔是否「弃笔后仍持锁」（见 runBlocking 开头）。
+        val prevSynthJob = synthesizerJob
         // ===== 12-22：不可朗读文本闸（纯符号段 / 只剩标签 / 只剩宿主占位符）=====
         //
         // 现场（真机 12-22 08:04–09:30，18 笔）：阅读端把纯符号段送进来，正文是
@@ -856,6 +914,74 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         val reqBatchSegments = currentBatchSegments
 
         runBlocking {
+            // ===== 12-26：入口毒锁自愈（belt-and-suspenders）=====
+            // 能进到这里 ⇒ 上一笔的 runBlocking 已经返回（系统 TTS 单线程队列头已放行）。
+            // prevSynthJob（破窗前捕获）仍 isActive 只有两种解释：
+            //   ① 上一笔被看门狗强制收场，job 卡在不可中断调用里 cancel 不动，
+            //      还握着旧合成器的 mutex（毒锁）——不处理的话本笔会在
+            //      mutex.withLock 干等到 350s 超时；
+            //   ② 上一笔收尾竞态：job 已被 cancel 且很快会自己走完 ⇒ 先给 2s 宽限
+            //      让它自然退出（正常跳段/切章绝不误重建）；宽限后仍活着 = ①。
+            // 处理：遗弃旧 job 与旧实例，**同步**重建新合成器（rebuildSynthesizer
+            // 内部完成构造+apply+init，本笔拿到手的就是干净实例）。
+            if (prevSynthJob?.isActive == true) {
+                withActiveTimeoutOrNull(2_000L) { prevSynthJob.join() }
+            }
+            if (prevSynthJob?.isActive == true) {
+                logE("入口毒锁自愈：上一笔合成任务弃笔后仍持锁，遗弃并重建合成器")
+                prevSynthJob.cancel()
+                mTtsManager = null
+                withContext(Dispatchers.IO) { rebuildSynthesizer() }
+            }
+            // ===== 12-26：收尾硬看门狗（治队列头死锁，12-26 真机 5 小时全哑的根治）=====
+            //
+            // 结构性风险：runBlocking 占住系统 TTS 的**单线程请求队列头**，只有
+            // synthesizerJob 完全走完（finally 里 lastTtsCallback 注销 + done()）它才返回。
+            // 这条收尾链上有多处「不再受外层 350s 保护圈管」的段：
+            //   · synthesize 的 finally：NonCancellable + withMain（bgm stop）——主线程死了
+            //     也照样挂起，350s 保护圈早在 executeSynthesis 返回时就出了圈；
+            //   · finally 的 done()：跨进程回调。
+            // 任何一处僵死 ⇒ 队列头永久占住 ⇒ 之后所有提交（播放+预加载）只排队不执行，
+            // 且 UTTS 自己零日志（请求根本没被派发），12-26 真机一挂 5 个多小时。
+            //
+            // 看门狗语义：独立协程按**活跃时钟**等 70s（进程冻结不计时，不会在解冻瞬间
+            // 误杀正常长段）；到点说明 synthesizerJob 已不可救——不再等它，
+            // 直接对**本笔回调**强制 error+done 放行队列头，并遗弃 job。
+            // 主协程尾部的 join 同样套 SYNTH_WATCHDOG_MS 活跃时钟圈：最坏情况
+            // 70s（触发）+70s（join 圈）后 runBlocking 必返回，队列头必然释放；
+            // 之后毒锁自愈同步重建合成器，下一笔拿到干净实例。
+            // synthStuckDetected 与本笔的 finally 相互独立：
+            //   · 本笔 job 若后来自己醒了，finally 照常跑（done 重复调用是幂等的，
+            //     系统 TTS 客户端在 done 后已不会再收音频）；
+            //   · 若永远不醒，join 等待本身在超时圈内，不会跟着挂死。
+            val thisCallback = callback
+            var synthStuckDetected = false
+            val watchdog = launch {
+                withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) {
+                    synthesizerJob?.join()
+                    true
+                }
+                // 到这里有两种可能：正常 join 成功（isCompleted=true），或 70s 到点。
+                if (synthesizerJob?.isCompleted != true) {
+                    synthStuckDetected = true
+                    logE(
+                        "收尾硬看门狗触发：合成任务 ${SYNTH_WATCHDOG_MS}ms（活跃时钟）未完成，" +
+                            "强制放行队列头（error+done）并对本笔回调收场。" +
+                            "正文=${text.take(40)}"
+                    )
+                    runCatching {
+                        lastTtsCallback = null
+                        thisCallback.error(TextToSpeech.ERROR_SYNTHESIS)
+                        thisCallback.done()
+                    }
+                    // 遗弃僵死的合成任务：cancel 尽力而为（阻塞在不可中断调用上时
+                    // 打不断，但队列放行不依赖它——见尾部 join 的看门狗圈）。
+                    // 不 cancel 本 watchdog 协程：让 runBlocking 走正常路径到尾部，
+                    // 毒锁自愈（synthStuckDetected 分支）才有机会执行。
+                    synthesizerJob?.cancel()
+                }
+            }
+
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
                 longToast(R.string.voice_name_bad_format)
                 callback.error(TextToSpeech.ERROR_INVALID_REQUEST)
@@ -1069,7 +1195,24 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 }
             }
 
-            synthesizerJob?.join()
+            // 12-26：join 套看门狗圈——job 挂死时 runBlocking 必须仍能返回。
+            // 正常路径：job 完成 → join 立即返回（远小于 70s）→ 看门狗协程的 join
+            // 也返回 → watchdog 自然结束。
+            // 僵死路径：watchdog 70s 到点 → 已 error+done 放行 → 这里 join 等
+            // SYNTH_WATCHDOG_MS 圈超时返回（join 是挂起点，可被超时圈打断）⇒
+            // runBlocking 返回，队列头释放。
+            runCatching {
+                withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) { synthesizerJob?.join() }
+            }
+            // 毒锁自愈：收尾僵死的合成器带着一把永不释放的 mutex，留着只会让
+            // 下一笔在 awaitReady/synthesize 里干等 350s。同步重建新实例
+            //（rebuildSynthesizer 内部完成构造+apply+init，runBlocking 返回时
+            // 新合成器必然就绪；旧实例整体丢弃，代价 1~4s，换整条链不再死）。
+            if (synthStuckDetected) {
+                logE("毒锁自愈：丢弃僵死合成器实例，同步重建（下一笔不再等旧锁）")
+                mTtsManager = null
+                withContext(Dispatchers.IO) { rebuildSynthesizer() }
+            }
         }
 
 
