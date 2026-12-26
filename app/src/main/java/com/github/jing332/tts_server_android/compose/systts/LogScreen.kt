@@ -4348,12 +4348,15 @@ internal fun LogScreen(
                     //    ≤0 时 TAIL_BREATH_DP（现 0dp）。
                     //   · 上限 FOLLOW_TAIL_RATIO 兜底（=1−锚点，保锚线必可落位）。
                     // 装机若觉得空太多/太少，只调 FOLLOW_TAIL_RATIO / FOLLOW_ANCHOR_RATIO。
-                    val tailHeight = if (playingMatch != null && viewportHeightPx > 0 &&
+                    // 12-26：先落成局部值——playingMatch 现在是 delegated property
+                    //（State 委托），`if (x != null)` 之后不再有智能转换（CI 实锤）。
+                    val playingMatchNow = playingMatch
+                    val tailHeight = if (playingMatchNow != null && viewportHeightPx > 0 &&
                         scrollMode == ScrollMode.FOLLOW_PLAYING
                     ) {
                         val vp = with(LocalDensity.current) { viewportHeightPx.toDp() }
                         // 朗读行之后还有多少列表项（末项本身也要算：末项下面才是空白区）
-                        val itemsAfterPlaying = currentGroups.items.size - playingMatch.listItem
+                        val itemsAfterPlaying = currentGroups.items.size - playingMatchNow.listItem
                         // 平均行高：用朗读行**测得过的**布局 size（不可见时退视口 10% 估算）
                         // ⚠️ 12-12（枚举核对指出，已自验）：这里不能用「当前可见的 size」。
                         // 12-12 晚底栏改固定后，视口不再被底栏改写这条诱因已消失；但朗读行仍会
