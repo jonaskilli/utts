@@ -183,7 +183,7 @@ internal class BackupRestoreEngine(
 
     private fun apply(archive: ParsedBackupArchive) {
         // 旧刻度（首尾跨度尺子之前，或旧版无 manifest 备份）的语速目标值在恢复时必须
-        // 归一化为新刻度 4.7，否则 5.3 会被新尺子直接套用（整体快约 18%），且迁移标记
+        // 归一化为新刻度 4.8，否则 5.3 会被新尺子直接套用（整体快约 18%），且迁移标记
         // 已在启动时写过一次，不会再来纠正。
         val preferences = archive.preferences?.let {
             normalizeSpeedTargetForSpanRuler(it, archive.isLegacy, archive.sourceVersion)
@@ -420,7 +420,7 @@ internal class BackupRestoreEngine(
     /**
      * 新装设备在首次启动就会写入「已迁移跨度刻度」标记，之后从备份恢复含旧 `systts`
      * 的配置时迁移不会重跑，恢复出的旧目标读数会被新尺子直接使用。因此恢复入口按
-     * 备份版本判断：首尾跨度尺子之前的读数统一归一化为 4.7（与首次升级迁移一致）。
+     * 备份版本判断：首尾跨度尺子之前的读数统一归一化为 4.8（与首次升级迁移一致）。
      *
      * 版本号 `1.26.MMddHHmm` 尾号为提交时间（GMT+8）；换尺子提交 da118219 为 12260916。
      * 版本号解析不出来时保守返回 false，不擅自改用户数据。
@@ -559,7 +559,7 @@ internal class BackupRestoreEngine(
 
     private companion object {
         const val SPEED_TARGET_KEY = "speedTargetCharsPerSec"
-        const val SPAN_RULER_TARGET = 4.7f
+        const val SPAN_RULER_TARGET = 4.8f
         /** 版本尾号 MMddHHmm：换尺子提交 da118219 的提交时间 2026-12-26 09:16（GMT+8）。 */
         const val SPAN_RULER_VERSION_STAMP = 12260916L
         val knownPreferenceNames = setOf(
