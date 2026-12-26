@@ -15,6 +15,9 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -103,6 +106,12 @@ object SpeakerLoudnessManager {
     /** 全学结束后，每多少段抽 1 段继续学（持续自适应，应对响度漂移） */
     private const val SPARSE_LEARN_INTERVAL = 8
 
+    /** 近期请求去重窗口大小（并发预取多笔交错，单槽不够） */
+    private const val RECENT_REQ_CAPACITY = 16
+
+    /** 学习样本落盘合并窗口：这段时间内的多次记录合并成一次写盘，避免每段都全量写 sdcard */
+    private const val PERSIST_DEBOUNCE_MS = 3_000L
+
     /** 统计记录数软上限：超出时按「学习次数少 + 久未更新」淘汰，给新发音人腾位置 */
     private const val MAX_STATS = 2000
 
@@ -150,10 +159,25 @@ object SpeakerLoudnessManager {
     private val sparseCounters = mutableMapOf<String, Int>()
 
     /**
-     * 上次判过的请求：(发音人key, reqId, 结论)。
-     * 用于「同一笔请求的多次重试只判一次」，见 [needsAnalysis] 注释。
+     * 近期已判过的请求 LRU（容量 [RECENT_REQ_CAPACITY]）：多笔并发下重试不重复推进稀疏计数器。
+     * 与语速侧同款实现，替代原来的单槽 lastAnalysisReq（A→B→A 交错会失配）。
      */
-    private var lastAnalysisReq: Triple<String, String, Boolean>? = null
+    private val recentReqs = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > RECENT_REQ_CAPACITY
+        }
+    }
+
+    /** 是否已有一个防抖落盘任务在排队 */
+    private var persistPending = false
+    /** 落盘任务代次：reset 或新排队时递增，旧任务晚到时不误清当前状态 */
+    private var persistGeneration = 0L
+    private var persistFuture: ScheduledFuture<*>? = null
+    private val persistExecutor by lazy {
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "loudness-persist").apply { isDaemon = true }
+        }
+    }
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
@@ -345,11 +369,9 @@ object SpeakerLoudnessManager {
         if (config == null || !enabledProvider()) return false
         val key = speakerKey(config)
         return synchronized(lock) {
-            // 同一笔请求（含其全部重试）只判一次
+            // 同一笔请求（含其全部重试）只判一次：查有界 LRU，不是单槽
             if (reqId.isNotEmpty()) {
-                lastAnalysisReq?.let { (lastKey, lastReq, lastResult) ->
-                    if (lastReq == reqId && lastKey == key) return@synchronized lastResult
-                }
+                recentReqs[reqKey(key, reqId)]?.let { return@synchronized it }
             }
             val stat = stats()[key]
             val result = if (stat == null || stat.count < FULL_LEARN_SAMPLES) {
@@ -366,16 +388,24 @@ object SpeakerLoudnessManager {
                     false
                 }
             }
-            if (reqId.isNotEmpty()) lastAnalysisReq = Triple(key, reqId, result)
+            if (reqId.isNotEmpty()) recentReqs[reqKey(key, reqId)] = result
             result
         }
     }
+
+    /** 去重键：发音人 + 请求 id（不同发音人的同一 reqId 不应互相命中） */
+    private fun reqKey(speakerKey: String, reqId: String): String = "$speakerKey#$reqId"
 
     fun reset() {
         synchronized(lock) {
             cachedStats = linkedMapOf()
             sparseCounters.clear()
-            lastAnalysisReq = null
+            recentReqs.clear()
+            // 递增代次：即使已排队的任务晚到，也不会误清随后新排队任务的 pending 状态。
+            persistGeneration++
+            persistFuture?.cancel(false)
+            persistPending = false
+            persistFuture = null
             fileLoaded = true
             deleteFileLocked()
         }
@@ -550,8 +580,31 @@ object SpeakerLoudnessManager {
                 pluginId = pluginId.takeIf { it.isNotBlank() } ?: old?.pluginId ?: "",
             )
             cachedStats = trimLocked(map)
-            persistLocked()
+            schedulePersistLocked()
         }
+    }
+
+    /**
+     * 合并落盘：记录只改内存并排一个延迟写盘任务，[PERSIST_DEBOUNCE_MS] 内的多次记录
+     * 合并为一次写盘（最多每 [PERSIST_DEBOUNCE_MS] 写一次文件，不会因持续有记录而无限推迟）。
+     *
+     * 记录来自合成线程且持锁，原来每次记录都在锁内全量格式化并写 sdcard（FUSE），
+     * 并发预合成时反复抢锁；延迟期间进程被杀最多丢最后 1~3 秒的样本，
+     * 对加权平均（权重上限 8）无影响。
+     */
+    private fun schedulePersistLocked() {
+        if (persistPending) return
+        persistPending = true
+        val generation = ++persistGeneration
+        persistFuture = persistExecutor.schedule({
+            synchronized(lock) {
+                if (generation == persistGeneration) {
+                    persistPending = false
+                    persistFuture = null
+                }
+                persistLocked()
+            }
+        }, PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
     }
 
     /**

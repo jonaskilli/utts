@@ -58,9 +58,10 @@ object SegmentLoudnessCompensator {
     private const val MIN_RMS = 0.001f
 
     /**
-     * 段内 active 样本少于此数时退回「全段 RMS」口径。
+     * 段内 active 样本少于此数时不补偿（返回 `too-short`）。
      * 数值 = [SpeakerLoudnessManager.MIN_ANALYSIS_SAMPLES] / 6（同样取 4000/6=666），
      * 与在线学习侧的「usableActive」判据对齐。
+     * 12-26：不再退回「全段 RMS」兜底——极短句首尾静音垫占比大，会把静音垫长短算成音量。
      */
     private const val MIN_ACTIVE_SAMPLES = 666L
 
@@ -78,7 +79,8 @@ object SegmentLoudnessCompensator {
 
     /** 一次补偿的结果，供日志与排查用（字段都是「处理前实测值」+「实际施加量」）。 */
     data class Stats(
-        /** 处理前的 voice-gated active RMS（dBFS），跳过的段也给出。 */
+        /** 处理前的 voice-gated active RMS（dBFS），跳过的段也给出；
+         * 因有效语音样本不足而跳过时给出全段 RMS，仅用于日志诊断、不参与增益计算。 */
         val measuredDb: Float,
         /** 处理前峰值（线性 0~1）。 */
         val peak: Float,
@@ -88,7 +90,7 @@ object SegmentLoudnessCompensator {
         val appliedDb: Float,
         /**
          * 非 null = 跳过的原因：
-         * `bad-config`（目标不是有限值）/ `too-short` / `silent` / `low-voiced`。
+         * `bad-config`（目标不是有限值）/ `too-short`（段太短或有效语音样本不足）/ `silent` / `low-voiced`。
          */
         val skipped: String?,
     ) {
@@ -137,16 +139,15 @@ object SegmentLoudnessCompensator {
             }
         }
 
-        // 口径：active 样本够用就用 active RMS，否则退回全段 RMS。
-        // ⚠️ 只与**在线学习采样器**（LoudnessSamplingAudioProcessor：固定 VOICE_GATE 绝对门限）同口径；
-        // SpeakerLoudnessManager.readPcm16 用的是**相对峰值门限**（20ms 帧 RMS 的 P90×0.35），
-        // 两者数值在安静段上会不同——这是有意为之：出口这里已经过固定增益，用绝对门限才不会
-        // 随「这一段整体多大」漂移。
-        val useActive = activeCount >= MIN_ACTIVE_SAMPLES
-        val rms = sqrt(
-            if (useActive) activeSum / activeCount else fullSum / totalSamples
-        ).toFloat()
         val voicedRatio = if (totalSamples > 0) activeCount.toFloat() / totalSamples else 0f
+        // 有效语音样本不足时不补偿：旧实现会退回「全段 RMS」兜底，而极短句首尾静音垫占比大，
+        // 那样等于把静音垫的长短当成音量去拉平。宁可这一段不动，也不把静音算成音量。
+        // 口径仍与在线学习采样器（LoudnessSamplingAudioProcessor 固定 VOICE_GATE 绝对门限）一致。
+        if (activeCount < MIN_ACTIVE_SAMPLES) {
+            // 日志的「实测」沿用全段 RMS（仅用于诊断，不参与任何增益计算）。
+            return Stats(dbOf(sqrt(fullSum / totalSamples).toFloat()), peak, voicedRatio, 0f, "too-short")
+        }
+        val rms = sqrt(activeSum / activeCount).toFloat()
         if (rms <= MIN_RMS) {
             return Stats(dbOf(rms), peak, voicedRatio, 0f, "silent")
         }
