@@ -96,6 +96,7 @@ import splitties.init.appCtx
 import splitties.systemservices.notificationManager
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.jvm.Throws
 import kotlin.system.exitProcess
 
@@ -633,6 +634,8 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // cancel 一个已结束的 job 是 no-op，不必再判断；判了反而会漏取消。
         synthesizerJob?.cancel()
         synthesizerJob = null
+        synthWatchdog?.cancel()
+        synthWatchdog = null
         updateNotification(getString(R.string.systts_state_idle), "")
     }
 
@@ -641,6 +644,10 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     // 与合成协程（mScope=Dispatchers.IO）读写的是同一个字段，保可见性。
     @Volatile
     private var synthesizerJob: Job? = null
+    // 12-26 二次修正：本笔收尾看门狗的句柄，onStop 要能取消它，
+    // 避免上一笔的看门狗误伤下一笔。
+    @Volatile
+    private var synthWatchdog: Job? = null
     // 11-13：在途请求的实例 id（取消时用它把「已取消」标回对应请求行）。
     // 由 normalEvent 在请求行落盘时登记，合成结束时清空。
     //
@@ -945,43 +952,21 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             // 任何一处僵死 ⇒ 队列头永久占住 ⇒ 之后所有提交（播放+预加载）只排队不执行，
             // 且 UTTS 自己零日志（请求根本没被派发），12-26 真机一挂 5 个多小时。
             //
-            // 看门狗语义：独立协程按**活跃时钟**等 70s（进程冻结不计时，不会在解冻瞬间
-            // 误杀正常长段）；到点说明 synthesizerJob 已不可救——不再等它，
+            // 看门狗语义（12-26 二次修正）：独立协程按**活跃时钟**等 70s（进程冻结不计时，
+            // 不会在解冻瞬间误杀正常长段）；**只有 withActiveTimeoutOrNull 真的返回 null
+            // 才算超时**。正常取消（跳段/切章/onStop）会让 join 提前返回 true，
+            // 不能把「job 未完成」当作超时依据——那会把每次正常取消误判成僵死、
+            // 补发 -3 并重建合成器（12-26 真机 20 条假看门狗即此）。
+            // 到点且 job 仍未完成才说明 synthesizerJob 已不可救——不再等它，
             // 直接对**本笔回调**强制 error+done 放行队列头，并遗弃 job。
             // 主协程尾部的 join 同样套 SYNTH_WATCHDOG_MS 活跃时钟圈：最坏情况
             // 70s（触发）+70s（join 圈）后 runBlocking 必返回，队列头必然释放；
             // 之后毒锁自愈同步重建合成器，下一笔拿到干净实例。
-            // synthStuckDetected 与本笔的 finally 相互独立：
+            // synthStuck 与本笔的 finally 相互独立：
             //   · 本笔 job 若后来自己醒了，finally 照常跑（done 重复调用是幂等的，
             //     系统 TTS 客户端在 done 后已不会再收音频）；
             //   · 若永远不醒，join 等待本身在超时圈内，不会跟着挂死。
-            val thisCallback = callback
-            var synthStuckDetected = false
-            val watchdog = launch {
-                withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) {
-                    synthesizerJob?.join()
-                    true
-                }
-                // 到这里有两种可能：正常 join 成功（isCompleted=true），或 70s 到点。
-                if (synthesizerJob?.isCompleted != true) {
-                    synthStuckDetected = true
-                    logE(
-                        "收尾硬看门狗触发：合成任务 ${SYNTH_WATCHDOG_MS}ms（活跃时钟）未完成，" +
-                            "强制放行队列头（error+done）并对本笔回调收场。" +
-                            "正文=${text.take(40)}"
-                    )
-                    runCatching {
-                        lastTtsCallback = null
-                        thisCallback.error(TextToSpeech.ERROR_SYNTHESIS)
-                        thisCallback.done()
-                    }
-                    // 遗弃僵死的合成任务：cancel 尽力而为（阻塞在不可中断调用上时
-                    // 打不断，但队列放行不依赖它——见尾部 join 的看门狗圈）。
-                    // 不 cancel 本 watchdog 协程：让 runBlocking 走正常路径到尾部，
-                    // 毒锁自愈（synthStuckDetected 分支）才有机会执行。
-                    synthesizerJob?.cancel()
-                }
-            }
+            val synthStuck = AtomicBoolean(false)
 
             var cfgId: Long? = getConfigIdFromVoiceName(request.voiceName ?: "").onFailure {
                 longToast(R.string.voice_name_bad_format)
@@ -1196,20 +1181,55 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                 }
             }
 
+            // 12-26 二次修正：看门狗在本笔 job 已创建后再启动，捕获同一个 job 引用；
+            // onStop 取消它，避免上一笔的看门狗误伤下一笔。
+            val synthJob = synthesizerJob
+            synthWatchdog = launch {
+                val timedOut = withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) {
+                    synthJob?.join()
+                    true
+                } == null
+                if (timedOut && synthJob?.isCompleted != true) {
+                    // join 圈真的到点（不是被正常取消打断）且 job 仍未完成 ⇒ 这笔已经卡死
+                    // （job 可能是 active，也可能正在 cancelling 却卡在收尾里）。
+                    // 两种都要重建合成器，并强制 error+done 放行队列头。
+                    synthStuck.set(true)
+                    logE(
+                        "收尾硬看门狗触发：合成任务 ${SYNTH_WATCHDOG_MS}ms（活跃时钟）未完成，" +
+                            "强制放行队列头（error+done）并对本笔回调收场。" +
+                            "正文=${text.take(40)}"
+                    )
+                    runCatching {
+                        if (lastTtsCallback == callback) lastTtsCallback = null
+                        callback.error(TextToSpeech.ERROR_SYNTHESIS)
+                        callback.done()
+                    }
+                    // 遗弃僵死的合成任务：cancel 尽力而为（阻塞在不可中断调用上时
+                    // 打不断，但队列放行不依赖它——见尾部 join 的看门狗圈）。
+                    // 不 cancel 本 watchdog 协程：让 runBlocking 走正常路径到尾部，
+                    // 毒锁自愈（synthStuck 分支）才有机会执行。
+                    synthJob?.cancel()
+                }
+            }
+
             // 12-26：join 套看门狗圈——job 挂死时 runBlocking 必须仍能返回。
-            // 正常路径：job 完成 → join 立即返回（远小于 70s）→ 看门狗协程的 join
+            // 正常路径：job 完成 → join 立即返回（远小于 70s）→ watchdog 的 join
             // 也返回 → watchdog 自然结束。
             // 僵死路径：watchdog 70s 到点 → 已 error+done 放行 → 这里 join 等
             // SYNTH_WATCHDOG_MS 圈超时返回（join 是挂起点，可被超时圈打断）⇒
             // runBlocking 返回，队列头释放。
             runCatching {
-                withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) { synthesizerJob?.join() }
+                val joinTimedOut = withActiveTimeoutOrNull(SYNTH_WATCHDOG_MS) {
+                    synthJob?.join()
+                    true
+                } == null
+                if (joinTimedOut && synthJob?.isCompleted != true) synthStuck.set(true)
             }
             // 毒锁自愈：收尾僵死的合成器带着一把永不释放的 mutex，留着只会让
             // 下一笔在 awaitReady/synthesize 里干等 350s。同步重建新实例
             //（rebuildSynthesizer 内部完成构造+apply+init，runBlocking 返回时
             // 新合成器必然就绪；旧实例整体丢弃，代价 1~4s，换整条链不再死）。
-            if (synthStuckDetected) {
+            if (synthStuck.get()) {
                 logE("毒锁自愈：丢弃僵死合成器实例，同步重建（下一笔不再等旧锁）")
                 mTtsManager = null
                 withContext(Dispatchers.IO) { rebuildSynthesizer() }
