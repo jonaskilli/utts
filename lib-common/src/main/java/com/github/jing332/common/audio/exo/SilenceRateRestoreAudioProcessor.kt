@@ -74,6 +74,8 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
     private var bytesPerFrame = 960
 
     private var peakRms = 0f
+    /** 本笔是否出现过任何一帧「发声」（复核 12-26：整段都没过门限时绝不能清零） */
+    private var anyVoiced = false
 
     /** 不足一帧的尾巴（跨 queueInput 调用保留，EOS 时原样放出） */
     private val carry = ByteArrayOutputStream()
@@ -125,6 +127,7 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
         var off = 0
         for (f in 0 until fullFrames) {
             if (isVoicedFrame(merged, off, frameBytes)) {
+                anyVoiced = true
                 flushRun(out)
                 out.write(merged, off, frameBytes)
             } else {
@@ -159,7 +162,17 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
         // 两者时序上就是「静音在前、残帧在后」——残帧只有在段尾是发声时才存在，
         // 而那时静音段早已被发声帧冲掉，不会出现顺序错乱。
         val out = ByteArrayOutputStream()
-        flushRun(out)
+        if (!anyVoiced) {
+            // 12-26 复核修：本笔一帧发声都没识别到（总音量压得很低、插件很轻、或整段就是静音）。
+            // 这时若走 flushRun 会把整段当「静音」按 speed 重排成长度并填 0 —— 一听就是整段没声。
+            // 原样放出：一字节不动，长度也保持 Sonic 给的。
+            val raw = run.toByteArray()
+            run.reset()
+            runFrames = 0
+            if (raw.isNotEmpty()) out.write(raw, 0, raw.size)
+        } else {
+            flushRun(out)
+        }
         val rest = carry.toByteArray()
         carry.reset()
         if (rest.isNotEmpty()) out.write(rest, 0, rest.size)
@@ -175,6 +188,7 @@ class SilenceRateRestoreAudioProcessor : BaseAudioProcessor() {
 
     private fun resetState() {
         peakRms = 0f
+        anyVoiced = false
         carry.reset()
         run.reset()
         runFrames = 0
