@@ -255,22 +255,20 @@ object SpeakerSpeedManager {
     private const val SCHEMA_VERSION = 9
 
     /**
-     * 同插件基准需要的最少已学音色数。
+     * 冷启动借用同插件先验所需的最少已学音色数。
      *
-     * 12-07 从 2 降到 1（用户令「语速尽快改变」）：千问内部极差 0.02、微软 0.12、
-     * 火山 0.07——插件内一个音色的读数就能代表全插件，第 2 个音色第 1 段即正确速度。
-     *
-     * ⚠️ **12-07 独立复核推翻原来的说法**：原文写「内部差异大的插件（讯飞极差 2.5、
-     * 音恋 2.5）由 [coherentPluginCps] 的极差判据自动挡住」——**那是假信息**。
-     * 只有 1 个样本时 `max - min` 恒为 0，极差判据**永远不成立**，照样返回单值当插件基准。
-     * 实算：悦读内 佩兰 4.78 / 沐阳 6.91，极差 2.1 > 0.6，**当前在用的插件本身就不一致**；
-     * 只学过佩兰时切到沐阳，第 1 段会拿到 1.2 倍增益（正确应为 0.83），快约 20%，
-     * 第 2 段样本进来后一步跳回，听感是「突跳」而不是「慢慢纠正」。
-     *
-     * 12-23：取消「只有 1 个兄弟时按 0.5 半强度使用」的折减（用户令：影响拉平的除非必要都不要保留），
-     * 有兄弟读数就按全强度拉平。
+     * 12-26 定稿（用户原话）：「第一句我希望先按插件均值拉，比如豆包语速很快，那我不能
+     * 每次用它的声音第一句都快吧……可以第一句先按均值拉，后来都按这个声音实际去进化。」
+     * - 只借给**自己一条样本都没有**的新音色：第一句用同插件已学音色语速均值先拉，
+     *   避免豆包这类整体偏快的插件新角色第一句裸奔过快；
+     * - 插件内音色本来就有快有慢，因此**不设插件内极差门槛**（原 0.6 极差门槛导致豆包极差 5.09
+     *   永远借不到均值），均值只作起点，不在乎个体偏离均值多少；
+     * - 取 ≥2 个已学音色求均值：只有 1 个兄弟时它未必代表插件整体（12-07 曾把门槛降到 1，
+     *   配合极差 0 恒成立反而造成「单音色代表全插件、1 个样本极差恒 0」的问题）。
+     * - 一旦该发音人有了**哪怕 1 条自己的样本**，立即 100% 用自己的样本中位数，
+     *   插件均值不再插手、绝不覆盖个人读数（「后来都按这个声音实际去进化」）。
      */
-    private const val WARMUP_MIN_SIBLINGS = 1
+    private const val WARMUP_MIN_SIBLINGS = 2
 
     /**
      * 标点停顿补偿系数（秒/标点）——**插件级属性，各插件不同，不可统一**。
@@ -365,9 +363,6 @@ object SpeakerSpeedManager {
      */
     private const val PAUSE_LEARN_MIN = 0.02f
     private const val PAUSE_LEARN_MAX = 0.60f
-
-    /** 同插件音色纯语速极差低于该值（字/秒）→ 判定「插件内一致」，启用插件基准双层制 */
-    private const val PLUGIN_COHERENT_RANGE = 0.6f
 
     private const val FILE_SCHEMA_KEY = "_格式版本"
 
@@ -520,14 +515,12 @@ object SpeakerSpeedManager {
      * - 拉平增益见 [flattenGain]：实测语速直接拉到目标值。
      * - 用户总调节直接相乘，**不夹**（用户显式要的，夹了不跟手）。
      *
-     * 取值双层（12-07 会话定稿）：
-     * 1. **插件基准**：该插件已学音色 ≥2 个、且纯语速极差 < [PLUGIN_COHERENT_RANGE] 时，
-     *    以插件均值作为该插件所有音色的基准（同插件发音人语速天然接近——千问内极差 0.02、
-     *    火山 0.07、微软 0.12，逐个音色各自学等于同一件事测 N 遍）。
-     *    例外插件（讯飞内极差 2.5、音恋 2.5）自动不满足极差条件，退回逐人。
-     * 2. **逐人基准**：不满足插件基准条件时，按该发音人自己的样本中位数（原 v3 行为）。
-     *
-     * 未学过且拿不到插件基准（冷启动）时，退回同插件均值先验 → 用户总调节。
+     * 取值规则（12-26 用户定稿：第一句按插件均值拉，有了个人数据后按个人实际进化）：
+     * 1. **个人已学（哪怕只学到 1 个样本）**：永远用该发音人自己的样本中位数，直接拉到目标；
+     * 2. **个人未学（冷启动第一句）**：用同插件已学 ≥[WARMUP_MIN_SIBLINGS] 个音色语速的**算术均值**
+     *    作先验拉平（不设插件内极差门槛，豆包这类整体快但个体差异大的插件同样适用）；
+     * 3. **连插件先验也没有**（该插件一个音色都没学过，或不足 [WARMUP_MIN_SIBLINGS] 个）：不瞎猜，
+     *    返回用户总调节（倍率 user），本段合成完即开始记录自己的样本。
      */
     fun speedFor(config: TtsConfiguration?, userOverride: Float? = null): SpeedInfo {
         // 用户总调节（全局层）优先取 override —— 试听链要能听见「滑杆草稿」而不必先点应用
@@ -544,39 +537,30 @@ object SpeakerSpeedManager {
         val key = speakerKey(config)
         val pluginId = SpeakerKeys.pluginIdOf(config)
         val stat = stats()[key]
-        val pluginCps = coherentPluginCps(pluginId)
-        val effectiveCps = pluginCps ?: stat?.charsPerSec?.takeIf { it > 0f }
+        val personalCps = stat?.charsPerSec?.takeIf { it > 0f }
+        val effectiveCps = personalCps ?: pluginMeanCps(pluginId)
         if (effectiveCps == null || effectiveCps <= 0f) {
             // 该发音人没学过、同插件也没有可用的兄弟读数：不猜，按原始语速播。
             return SpeedInfo(key, user, false)
         }
-        // 12-23：不再按样本数门槛/分档，也不做「插件内只有 1 个样本时半强度」的折减：
-        // 只要有读数就按 [flattenGain] 拉满，靠中位数与后续稀疏学习自己收敛。
+        // 不折减、直接按 [flattenGain] 拉满：第一句借插件均值拉满，有了自己的读数后按个人中位拉满。
         val flatten = flattenGain(effectiveCps)
         return SpeedInfo(key, flatten * user, stat != null)
     }
 
     /**
-     * 该发音人的有效基准纯语速：插件基准优先，逐人次之，都没有返回 null。
-     * 插件基准的判定见 [coherentPluginCps]（≥[WARMUP_MIN_SIBLINGS] 个音色）。
+     * 该发音人的有效基准语速：个人中位数优先，自己没样本才借同插件均值，都没有返回 null。
+     * 供 [flattenGainFor] 与 [measuredCharsPerSec] 复用，保证与 [speedFor] 完全同口径。
      */
     private fun effectiveCpsFor(pluginId: String, stat: SpeedStat?): Float? {
-        val pluginCps = coherentPluginCps(pluginId)
-        if (pluginCps != null) return pluginCps
-        return stat?.charsPerSec?.takeIf { it > 0f }
+        return stat?.charsPerSec?.takeIf { it > 0f } ?: pluginMeanCps(pluginId)
     }
 
     /**
-     * 插件级基准纯语速（字/秒）：同插件已学 ≥[WARMUP_MIN_SIBLINGS] 个音色、
-     * 且它们的中位数极差 < [PLUGIN_COHERENT_RANGE]（插件内一致）时返回均值，否则 null。
-     *
-     * 依据（12-07 会话实测）：千问 2 音色 6.57/6.55（极差 0.02）、火山 0.07、微软 0.12
-     * ——这些插件逐个音色学是浪费；讯飞 2.52、音恋 2.54 ——这两家必须逐人。
-     *
-     * ⚠️ 极差判据**至少要有 2 个样本才有判别力**（1 个样本 max-min 恒为 0）。
-     * 12-23 起不再对「只有 1 个兄弟」的插件基准折半使用。
+     * 同插件已学音色语速的**算术均值**（字/秒），仅作冷启动先验。
+     * 已学音色数 < [WARMUP_MIN_SIBLINGS] 时返回 null；不看音色间极差（个体差异交给个人实测纠正）。
      */
-    private fun coherentPluginCps(pluginId: String): Float? {
+    private fun pluginMeanCps(pluginId: String): Float? {
         if (pluginId.isBlank()) return null
         val medians = ArrayList<Float>()
         for (v in stats().values) {
@@ -585,8 +569,6 @@ object SpeakerSpeedManager {
             if (m > 0f) medians.add(m)
         }
         if (medians.size < WARMUP_MIN_SIBLINGS) return null
-        val range = medians.max() - medians.min()
-        if (range > PLUGIN_COHERENT_RANGE) return null
         return medians.sum() / medians.size
     }
 
@@ -659,7 +641,7 @@ object SpeakerSpeedManager {
                 }
             }
         }
-        if (voicedSeconds < MIN_MEASURE_SECONDS) return
+        if (chars <= 0 || voicedSeconds <= 0f) return
 
         // ===== 短段累积（12-07 深夜，用户指出「主角对话学不够」）=====
         //
@@ -683,6 +665,11 @@ object SpeakerSpeedManager {
         // 5 段 × 6 字 = 30 字，等价于一个「30 字的样本」，噪声水平与单段长句相当
         // （时长测量误差 δ 是绝对量，累加时长同样累加，比值误差不随段数变差）。
         // 这样：①对话角色能真正学到；②不降低单段门槛，旁白长句的学习行为完全不变。
+        //
+        // 12-26 修顺序倒置：原先在进累加器**之前**就 `voicedSeconds < 1.5s return`，
+        // 把短对话里活跃时长不足 1.5s 的单句（实测 12-26 真机占 <18 字短句的 28.7%）直接扔掉，
+        // 永远进不了累加池。现在短句一律先累加，凑够 [MIN_MEASURE_CHARS] 且总活跃时长达到
+        // [MIN_MEASURE_SECONDS] 才结算一个样本（1.5s 是「一次测量的最短样本时长」，不是「单句入场券」）。
         if (chars < MIN_MEASURE_CHARS) {
             val acc = synchronized(lock) {
                 val a = accumulators.getOrPut(key) { ShortSegmentAccumulator() }
@@ -690,7 +677,7 @@ object SpeakerSpeedManager {
                 a.voicedSeconds += voicedSeconds
                 a.pauseMarks += pauseMarks
                 a.segments += 1
-                if (a.chars >= MIN_MEASURE_CHARS) {
+                if (a.chars >= MIN_MEASURE_CHARS && a.voicedSeconds >= MIN_MEASURE_SECONDS) {
                     accumulators.remove(key)
                     Triple(a.chars, a.voicedSeconds, a.pauseMarks)
                 } else null
@@ -711,6 +698,7 @@ object SpeakerSpeedManager {
             return recordSample(key, config, acc.first, acc.second, acc.third)
         }
         // 长段（≥门槛）：单段直接算一个样本。
+        if (voicedSeconds < MIN_MEASURE_SECONDS) return
         return recordSample(key, config, chars, voicedSeconds, pauseMarks)
     }
 
@@ -944,7 +932,7 @@ object SpeakerSpeedManager {
         return flattenGain(cps)
     }
 
-    /** 某个发音人已学语速（字/秒，插件基准优先），供设置页/调试展示 */
+    /** 某个发音人当前采用的语速（字/秒，个人中位优先，未学则取同插件先验均值），供设置页/调试展示 */
     fun measuredCharsPerSec(config: TtsConfiguration?): Float? {
         if (config == null) return null
         val key = speakerKey(config)
@@ -1103,7 +1091,7 @@ object SpeakerSpeedManager {
                 return@forEach
             }
             // 12-22 迁移：旧格式 `plugin|<插件ID>|<音色标识>` → 主键只留音色标识，
-            // 插件 ID 降级成 [SpeedStat.pluginId] 字段（供同插件基准分组，见 [coherentPluginCps]）。
+            // 插件 ID 降级成 [SpeedStat.pluginId] 字段（供冷启动同插件均值先验分组，见 [pluginMeanCps]）。
             // 不升 SCHEMA_VERSION：升版会整表作废重学。
             val speakerKeyOfRecord = SpeakerKeys.voiceOfAny(rawKey)
             val pluginIdOfRecord = obj.optString("_插件", "")
@@ -1235,13 +1223,26 @@ object SpeakerSpeedManager {
                     put("最后更新", timeFormat.format(Date(stat.updatedAt)))
                     // 内部 key＝音色标识（12-22 起不含插件 ID），用于重启后重建 speakerKey 映射
                     put("_内部key", key)
-                    // 插件 ID 只作参考/分组（同插件基准见 coherentPluginCps），空值不写
+                    // 插件 ID 只作参考/冷启动分组（同插件均值先验见 pluginMeanCps），空值不写
                     if (stat.pluginId.isNotBlank()) put("_插件", stat.pluginId)
                     put("_更新时间戳", stat.updatedAt)
                 })
             }
-            file.writeText(root.toString(2))
+            writeAtomic(file, root.toString(2))
         }.onFailure { logger.warn(it) { "speed persist to file failed" } }
+    }
+
+    /**
+     * 原子写盘：先写同目录 `.tmp` 临时文件再改名覆盖目标文件。
+     * 防止直接覆盖写到一半进程被杀留下半截 JSON，下次启动解析失败把整份学习记录清空重学。
+     */
+    private fun writeAtomic(target: File, text: String) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            target.delete()
+            if (!tmp.renameTo(target)) tmp.delete()
+        }
     }
 
     private fun deleteFileLocked() {

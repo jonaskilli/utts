@@ -57,6 +57,7 @@ import com.github.jing332.tts.SynthesizerConfig
 import com.github.jing332.tts.error.StreamProcessorError
 import com.github.jing332.tts.error.SynthesisError
 import com.github.jing332.tts.error.TextProcessorError
+import com.github.jing332.tts.speed.SpeakerSpeedManager
 import com.github.jing332.tts.synthesizer.RequestPayload
 import com.github.jing332.tts.synthesizer.SystemParams
 import com.github.jing332.tts.synthesizer.event.ErrorEvent
@@ -1446,7 +1447,7 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
     private fun RequestPayload.configInfo(): String {
         val tag = config.tag
 
-        // 三层叠加(插件×配置×全局)后的最终音频参数，
+        // 音量/音高为三层叠加(插件×配置×全局)后的手调参数；语速只显示拉平模块自身的倍率（见下方注释）。
         // 仅显示≠1的项，全部为1时不占位；如 语速2.0，音量0.8
         // 用户 09-14 三次定稿：身份段与参数段一律全角逗号（「身份段直连」口径作废——真机上
         // 【柴叔】男老年01「白老先生-原神」-原神 糊成一串读不出边界；中点亦已否）；
@@ -1455,12 +1456,20 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
         // 12-06 之后 config.audioParams 只剩配置项层，直接拿它显示等于只反映一层，
         // 用户调了插件层/全局层时日志看不到变化（实报「发音人后面的语速音量音高没了」）。
         // 插件层取 resolveTtsPlayback 回填的 source.plugin.audioParams（无插件/本地 TTS 退化为 1.0）。
+        // 12-26 修（用户令「不要管全局音频参数，那是我在拉平后的微调，你只要让拉平做好就行」）：
+        // 语速段只显示**拉平模块自身的倍率**（目标语速 / 当前基准语速），不含全局总调节、插件层、配置项层。
+        // 旧写法显示三层手调乘积，跟拉平干没干活完全脱钩；若显示叠了手调的总倍率，又会混入用户微调。
+        // 纯拉平倍率直接反映拉平效果；还没学到可用基准（拉平未介入，倍率=1）时不显示语速段。
+        // 音量/音高仍沿用原三层参数口径，全局与插件微调照旧在拉平之后叠加，互不影响。
         val p = finalAudioParams(
             config.audioParams,
             (config.source as? PluginTtsSource)?.plugin?.audioParams,
         )
+        val flattenGain = SpeakerSpeedManager.flattenGainFor(config)
         val paramsInfo = buildList {
-            if (kotlin.math.abs(p.speed - 1f) > 0.005f) add("语速${p.speed.toParamText()}")
+            if (flattenGain != null && kotlin.math.abs(flattenGain - 1f) > 0.005f) {
+                add("语速${flattenGain.toParamText()}")
+            }
             if (kotlin.math.abs(p.volume - 1f) > 0.005f) add("音量${p.volume.toParamText()}")
             if (kotlin.math.abs(p.pitch - 1f) > 0.005f) add("音高${p.pitch.toParamText()}")
         }.joinToString("，")

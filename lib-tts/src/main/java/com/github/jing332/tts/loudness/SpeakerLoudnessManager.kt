@@ -815,8 +815,22 @@ object SpeakerLoudnessManager {
                     if (stat.pluginId.isNotBlank()) put("_插件", stat.pluginId)
                 })
             }
-            file.writeText(root.toString(2))
+            writeAtomic(file, root.toString(2))
         }.onFailure { logger.warn(it) { "loudness persist to file failed" } }
+    }
+
+    /**
+     * 原子写盘：先写同目录 `.tmp` 临时文件再改名覆盖目标文件（12-26 新增）。
+     * 防止直接覆盖写到一半进程被杀留下半截 JSON，下次启动解析失败把整份响度学习记录清空重学。
+     * 只改写入方式，不改任何响度学习/增益计算逻辑。
+     */
+    private fun writeAtomic(target: File, text: String) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            target.delete()
+            if (!tmp.renameTo(target)) tmp.delete()
+        }
     }
 
     private fun deleteFileLocked() {
