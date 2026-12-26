@@ -35,10 +35,13 @@ import java.util.Locale
  *
  * ## 测量口径
  *
- * 语速 = 有效字数 / 首尾跨度时长（字/秒，12-26 schema 10 起）。要点：
+ * 语速 = 有效字数 / 首尾跨度时长（字/秒，12-26 schema 10 起；schema 11 起跨度内再剔除
+ * 句中连续 >1s 的异常长静音）。要点：
  * - **分母扣首尾静音垫、保留句中真实停顿**：由采样器用相对峰值门限
  *   （20ms 帧 RMS，P90 参考峰值 −30dB，3 帧平滑与 ≤120ms 补洞）取第一个到最后一个语音帧跨度。
  *   门限必须用相对峰值（不能用固定绝对门限，否则响度差异会被误算成语速差异）。
+ * - **句中异常长静音不参与**：卡顿/插件塞的长空白会把读数压低、把拉平倍率顶高，
+ *   schema 11 起整段剔出分母（见 `SpeedSamplingAudioProcessor.spanInfo`）。
  * - **字数按有效字符计**：去掉空白与标点，只数真正发音的字。
  * - **短段先攒再学**：有效字数 < [MIN_MEASURE_CHARS] 的段进短段累加器，攒够字数且跨度时长 ≥1.5s 才结算。
  *
@@ -153,10 +156,13 @@ object SpeakerSpeedManager {
      * - **9** = 分母改成**活跃帧总时长**（12-08 be8f80c7，门槛 28→18）。
      * - **10** = 分母换回**首尾跨度时长**（12-26，含句中真实停顿、扣首尾静音垫，目标 4.7）。
      *   旧记录是活跃口径（比跨度口径高 15~20%），混用会整体压慢，必须作废重学语速。
+     * - **11** = 跨度分母里**剔除句中连续 >1s 的异常长静音**（12-26 二次修订）。
+     *   卡顿/插件长空白会被算进跨度、把 cps 压低、把拉平倍率顶高（真机柔小雅被推到 1.39），
+     *   分母定义一变就必须作废重学，否则新旧样本混在同一列表里。
      *
      * ⚠️ 规律：**凡是改了「分子或分母的定义」，就必须升版本**；只改常量系数而未改口径则不必。
      */
-    private const val SCHEMA_VERSION = 10
+    private const val SCHEMA_VERSION = 11
 
     /**
      * 冷启动借用同插件先验所需的最少已学音色数。
@@ -231,7 +237,7 @@ object SpeakerSpeedManager {
          * 最近的原始语速样本（字/秒，最多 [MAX_SAMPLE_BUFFER] 条，取中位数作个人基准）。
          *
          * 口径随 SCHEMA_VERSION 走：schema 9 存的是字数÷活跃帧秒，schema 10 起存字数÷首尾跨度秒
-         * （含句中停顿）。升 schema 会整表作废重学，不同尺度的读数不会混进同一列表。
+         * （含句中停顿），schema 11 起该跨度已剔除句中 >1s 的长静音。升 schema 会整表作废重学，不同尺度的读数不会混进同一列表。
          */
         val samples: List<Float>,
         /** 最后更新时间戳 */
@@ -239,9 +245,9 @@ object SpeakerSpeedManager {
         /** 展示名 */
         val displayName: String,
         /**
-         * 原始测量三元组（12-07 新增，schema 10 起为跨度口径留档）。
+         * 原始测量四元组（12-07 新增；schema 10 起为跨度口径留档，schema 11 起带剔除量）。
          *
-         * 每个元素 = (有效字数, 首尾跨度秒, 标点数)。与 [samples] 并列保存、等长同步滚动
+         * 每个元素 = (有效字数, 跨度秒, 标点数, 剔除的长静音秒数)。与 [samples] 并列保存、等长同步滚动
          * （都受 [MAX_SAMPLE_BUFFER] 限制）。
          * - [samples] 是入库用的跨度语速（字数 ÷ 首尾跨度秒），用于拉平；
          * - 本字段仅作原始测量留档与排查看明细，**不参与任何计算**（旧「停顿系数自学习」已删除）。
@@ -258,13 +264,16 @@ object SpeakerSpeedManager {
     }
 
     /**
-     * 一条原始测量留档：字数、时长秒数、标点数。schema 10 起时长为首尾跨度秒（含句中停顿）。
+     * 一条原始测量留档：字数、时长秒数、标点数、剔除的句中长静音秒数。
+     * schema 10 起时长为首尾跨度秒（含句中停顿）；schema 11 起该秒数已剔除 >1s 的长静音。
      * 随记录持久化保存在 JSON 的 `原始样本` 字段，仅作留档排查用，不参与语速计算。
      */
     data class RawSample(
         val chars: Int,
         val voicedSeconds: Float,
         val pauseMarks: Int,
+        /** 被剔除的句中长静音秒数（schema 11 起；旧文件读成 0） */
+        val longGapSeconds: Float = 0f,
     )
 
     fun init(
@@ -393,9 +402,10 @@ object SpeakerSpeedManager {
      * 记录一次测量结果。
      *
      * @param chars 本段有效字数（已去空白与标点）
-     * @param spanSeconds 本段首尾跨度时长（秒，已扣首尾静音垫、**含句中真实停顿**，
-     *        来自采样器 `SpeedSamplingAudioProcessor.voicedSeconds`）
+     * @param spanSeconds 本段首尾跨度时长（秒，已扣首尾静音垫、**含句中真实停顿**、
+     *        **剔除句中 >1s 的异常长静音**，来自采样器 `SpeedSamplingAudioProcessor.spanInfo`）
      * @param pauseMarks 本段标点数（只随原始样本留档与打诊断日志，不参与入库语速）
+     * @param longGapSeconds 本段被剔除的句中长静音秒数（只留档与打诊断日志，不参与语速计算）
      * @param reqId 重试去重键
      */
     fun recordMeasured(
@@ -403,6 +413,7 @@ object SpeakerSpeedManager {
         chars: Int,
         spanSeconds: Float,
         pauseMarks: Int = 0,
+        longGapSeconds: Float = 0f,
         reqId: String = "",
     ) {
         if (config == null || !enabledProvider()) return
@@ -455,10 +466,11 @@ object SpeakerSpeedManager {
                 a.chars += chars
                 a.spanSeconds += spanSeconds
                 a.pauseMarks += pauseMarks
+                a.longGapSeconds += longGapSeconds
                 a.segments += 1
                 if (a.chars >= MIN_MEASURE_CHARS && a.spanSeconds >= MIN_MEASURE_SECONDS) {
                     accumulators.remove(key)
-                    Triple(a.chars, a.spanSeconds, a.pauseMarks)
+                    FlushedSample(a.chars, a.spanSeconds, a.pauseMarks, a.longGapSeconds)
                 } else null
             }
             if (acc == null) {
@@ -470,15 +482,20 @@ object SpeakerSpeedManager {
                 return
             }
             // 攒够了：用累加后的总量算一个样本（口径与单段完全一致）
+            // ⚠️ 不要把整行交给 format()：发音人名里可能出现 `%`，format 会抛 IllegalFormatException。
             logger.debug {
-                "speed acc flush: speaker=${displayNameOf(config)} chars=${acc.first} span=%.2fs marks=${acc.third}"
-                    .format(acc.second)
+                val gap = if (acc.longGapSeconds > 0f) {
+                    " gap=" + "%.2fs".format(Locale.US, acc.longGapSeconds)
+                } else ""
+                "speed acc flush: speaker=${displayNameOf(config)} chars=${acc.chars} " +
+                    "span=" + "%.2fs".format(Locale.US, acc.spanSeconds) +
+                    " marks=${acc.pauseMarks}" + gap
             }
-            return recordSample(key, config, acc.first, acc.second, acc.third)
+            return recordSample(key, config, acc.chars, acc.spanSeconds, acc.pauseMarks, acc.longGapSeconds)
         }
         // 长段（≥门槛）：单段直接算一个样本。
         if (spanSeconds < MIN_MEASURE_SECONDS) return
-        return recordSample(key, config, chars, spanSeconds, pauseMarks)
+        return recordSample(key, config, chars, spanSeconds, pauseMarks, longGapSeconds)
     }
 
     /**
@@ -493,9 +510,10 @@ object SpeakerSpeedManager {
         chars: Int,
         spanSeconds: Float,
         pauseMarks: Int,
+        longGapSeconds: Float,
     ) {
-        // 12-26 跨度口径（schema 10）：分母 = 首尾跨度时长（扣首尾静音垫、含句中真实停顿），
-        // 不再用标点数×系数估算扣停顿，也不再用活跃帧时长。
+        // 12-26 跨度口径（schema 10；schema 11 再剔除句中 >1s 长静音）：分母 = 首尾跨度时长
+        // （扣首尾静音垫、含句中真实停顿），不再用标点数×系数估算扣停顿，也不再用活跃帧时长。
         val cps = chars / spanSeconds.coerceAtLeast(0.5f)
         // 物理合理区间外的测量直接丢弃（多为音频异常/静音识别失败）
         if (cps < 1.0f || cps > 20f) {
@@ -504,16 +522,24 @@ object SpeakerSpeedManager {
         }
         // 诊断行：cps= 入库的跨度语速；span= 首尾跨度分母（秒）。
         // 换尺子后字段名标成 span=，与 12-22~12-26 活跃口径的 active= 日志区分开，避免排障看错尺子。
+        // 12-26 schema 11：本段若有被剔掉的句中长静音，行尾追加 gap=（秒），便于核对剔除是否生效。
+        // ⚠️ 不要把整行交给 format()：发音人名里可能出现 `%`，format 会抛 IllegalFormatException。
         logger.debug {
-            "speed learn: speaker=${displayNameOf(config)} cps=%.2f chars=%d span=%.2fs"
-                .format(cps, chars, spanSeconds)
+            val gap = if (longGapSeconds > 0f) " gap=" + "%.2fs".format(Locale.US, longGapSeconds) else ""
+            "speed learn: speaker=${displayNameOf(config)} cps=" + "%.2f".format(Locale.US, cps) +
+                " chars=$chars span=" + "%.2fs".format(Locale.US, spanSeconds) + gap
         }
-        // 同时存原始三元组留档（字数、跨度秒、标点数），供排查看明细。
+        // 同时存原始四元组留档（字数、跨度秒、标点数、剔除的长静音秒数），供排查看明细。
         recordLocked(
             key = key,
             charsPerSec = cps,
             displayName = displayNameOf(config),
-            raw = RawSample(chars = chars, voicedSeconds = spanSeconds, pauseMarks = pauseMarks),
+            raw = RawSample(
+                chars = chars,
+                voicedSeconds = spanSeconds,
+                pauseMarks = pauseMarks,
+                longGapSeconds = longGapSeconds,
+            ),
             pluginId = SpeakerKeys.pluginIdOf(config),
         )
     }
@@ -529,8 +555,18 @@ object SpeakerSpeedManager {
         var chars: Int = 0
         var spanSeconds: Float = 0f
         var pauseMarks: Int = 0
+        /** 累加期内被剔除的句中长静音秒数（只留档，不参与语速计算） */
+        var longGapSeconds: Float = 0f
         var segments: Int = 0
     }
+
+    /** 短段累加器结算出来的一个样本（口径与单段长句完全一致）。 */
+    private data class FlushedSample(
+        val chars: Int,
+        val spanSeconds: Float,
+        val pauseMarks: Int,
+        val longGapSeconds: Float,
+    )
 
     fun reset() {
         synchronized(lock) {
@@ -703,7 +739,7 @@ object SpeakerSpeedManager {
             val speakerKeyOfRecord = SpeakerKeys.voiceOfAny(rawKey)
             val pluginIdOfRecord = obj.optString("_插件", "")
                 .ifBlank { SpeakerKeys.pluginIdOfAny(rawKey) }
-            // 样本 = 跨度语速（字数 ÷ 首尾跨度时长，含句中停顿；schema 10 起）。
+            // 样本 = 跨度语速（字数 ÷ 首尾跨度时长，含句中停顿、剔除 >1s 长静音；schema 11 起）。
             // 读取端保留对旧「语速」单值的容错（正常不会走到：版本不符时整个文件已作废）。
             val arr = obj.optJSONArray("样本")
             val samples = ArrayList<Float>()
@@ -718,7 +754,8 @@ object SpeakerSpeedManager {
                 if (one != null && one > 0f) samples.add(one)
             }
             if (samples.isEmpty()) return@forEach
-            // v5：原始三元组 [字数, 时长秒, 标点数]，仅作留档，不参与语速计算。
+            // v5：原始三元组 [字数, 时长秒, 标点数]；schema 11 起第 4 项 = 剔除的长静音秒数。
+            // 仅作留档，不参与语速计算。
             // 旧文件（v4 及更早）没有这个字段 ⇒ 解析为空列表，不影响拉平本身。
             val raw = ArrayList<RawSample>()
             obj.optJSONArray("原始样本")?.let { ra ->
@@ -727,7 +764,8 @@ object SpeakerSpeedManager {
                     val ch = trio.optInt(0, 0)
                     val vo = trio.optDouble(1, 0.0).toFloat()
                     val mk = trio.optInt(2, 0)
-                    if (ch > 0 && vo > 0f) raw.add(RawSample(ch, vo, mk))
+                    val gap = trio.optDouble(3, 0.0).toFloat()
+                    if (ch > 0 && vo > 0f) raw.add(RawSample(ch, vo, mk, gap))
                 }
             }
             val fresh = SpeedStat(
@@ -803,9 +841,10 @@ object SpeakerSpeedManager {
                     put("学习次数", stat.count)
                     put("语速", "%.2f 字/秒".format(Locale.US, stat.charsPerSec))
                     put("样本", org.json.JSONArray().apply { stat.samples.forEach { put(it.toDouble()) } })
-                    // 12-26 起（schema 10）入库 = 字数 ÷ 首尾跨度时长（含句中真实停顿）。
-                    put("口径", "跨度语速(含句中停顿：字数÷首尾跨度时长)")
-                    // 原始三元组留档：[字数, 首尾跨度秒, 标点数]（仅排查参考，不参与入库语速）。
+                    // 12-26 起（schema 10）入库 = 字数 ÷ 首尾跨度时长（含句中真实停顿）；
+                    // schema 11 再剔除句中连续 >1s 的异常长静音。
+                    put("口径", "跨度语速(含句中停顿、剔除>1s长静音：字数÷跨度时长)")
+                    // 原始四元组留档：[字数, 跨度秒, 标点数, 剔除的长静音秒数]（仅排查参考，不参与入库语速）。
                     // 用扁平数组而非对象数组，文件更紧凑、用户直接看也易读。
                     //
                     // ⚠️ 必须显式指定 Locale.US（12-07 复核指出）：
@@ -821,6 +860,7 @@ object SpeakerSpeedManager {
                                 put(r.chars)
                                 put(String.format(Locale.US, "%.3f", r.voicedSeconds).toDouble())
                                 put(r.pauseMarks)
+                                put(String.format(Locale.US, "%.3f", r.longGapSeconds).toDouble())
                             })
                         }
                     })

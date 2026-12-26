@@ -314,6 +314,18 @@ internal class DefaultResultProcessor(
     }
 
     private val sonicAudioProcessor by lazy { com.github.jing332.common.audio.exo.SonicAudioProcessor() }
+    /**
+     * 静音还原（12-26）：Sonic 是整段变速，会把句中停顿与首尾静音垫一起缩放。
+     * 本处理器挂在**总线最末端**，把「连续 ≥250ms 的静音段」按 speed 反算回原长，
+     * 让语速只改变发声本身、不改变停顿的实际长度（用户 12-26：「快了静音区也快，慢了一块慢」）。
+     */
+    private val silenceRestoreProcessor by lazy {
+        com.github.jing332.common.audio.exo.SilenceRateRestoreAudioProcessor()
+    }
+    /** 本笔管线是否挂了静音还原（只用于段尾诊断日志，不参与处理） */
+    @Volatile
+    private var silenceRestoreAttached = false
+
     private val skipAudioProcessor by lazy { silenceSkippingAudioProcessor() }
     private val loudnessAudioProcessor by lazy { LoudnessAudioProcessor() }
 
@@ -698,6 +710,10 @@ internal class DefaultResultProcessor(
             fun ensurePipeline(attachSampler: Boolean = false, attachSpeedSampler: Boolean = false) {
                 if (processor != null) return
                 val needsSonic = effectiveSpeed != 1f || effectiveVolume != 1f || effectivePitch != 1f
+                // 只有真的改了语速才需要还原静音长度（纯音量/音高变化不动时长）
+                val needsSilenceRestore = effectiveSpeed != 1f
+                // 供段尾诊断日志判断「本笔到底挂没挂静音还原」，避免读到上一笔残留的计数
+                silenceRestoreAttached = needsSilenceRestore
                 // 注意：Sonic 的 rate 是"变速变调"参数（时长与音调一起变），不能拿来当重采样器——
                 // 采样率转换交给末尾的线性插值重采样器（时长音调不变），否则语速/音调错误
                 // 多声道音源先降混为单声道（向系统声明的是单声道），其余处理器只处理单声道
@@ -727,6 +743,10 @@ internal class DefaultResultProcessor(
                     // ↓ 用户总音量：**必须在响度增益之后**——放前面会被均衡吸收吃掉。
                     // 位置详见 OutputVolumeAudioProcessor 类注释。
                     if (needsOutputVolume) outputVolumeAudioProcessor else null,
+                    // ↓ 静音还原：**必须在 Sonic 与响度采集之后**（要还原的是 Sonic 变速后的长度，
+                    //   且不能扰动响度学习的电平统计）；放在重采样前，避免与采样率变换交叉。
+                    //   类注释见 SilenceRateRestoreAudioProcessor。
+                    if (needsSilenceRestore) silenceRestoreProcessor else null,
                     if (inputSampleRate != targetSampleRate)
                         SampleRateResampleProcessor(inputSampleRate, targetSampleRate) else null,
                 ).filterNotNull()
@@ -748,6 +768,8 @@ internal class DefaultResultProcessor(
                         pitch = effectivePitch
                     }
                 }
+                // 静音还原倍率与 Sonic 同源：还原后长度 = Sonic 输出长度 × effectiveSpeed
+                if (needsSilenceRestore) silenceRestoreProcessor.apply { speed = effectiveSpeed }
 
                 // ⚠️ flush() 必须在 setGain/setVolume **之前**（12-06 复核修正）。
                 // 两个处理器的 setGain/setVolume 会置 rampSamplesRemaining = RAMP_SAMPLES（1600），
@@ -867,6 +889,18 @@ internal class DefaultResultProcessor(
                     },
                     onRead = { pcm -> handle(pcm = pcm) })
                 handle(null)
+                // 静音还原诊断（12-26）：本笔有几段 ≥250ms 的停顿被还原成原长、共缩短多少秒。
+                // 只在真的还原过时打一行，便于核对「静音不再跟着语速变」是否生效。
+                silenceRestoreProcessor.let { restore ->
+                    if (silenceRestoreAttached && restore.restoredRuns > 0) {
+                        logger.debug {
+                            "静音还原: runs=${restore.restoredRuns} 还原=%.2fs speed=%.3f".format(
+                                restore.restoredSeconds,
+                                restore.speed,
+                            )
+                        }
+                    }
+                }
             } catch (e: ExoPlaybackException) {
                 logger.error(e) { "streaming error" }
                 return if (e.type == ExoPlaybackException.TYPE_SOURCE)
@@ -958,12 +992,15 @@ internal class DefaultResultProcessor(
             if (needsSpeedAnalysis) {
                 val chars = SpeedText.countEffectiveChars(request.text)
                 val pauseMarks = SpeedText.countPauseMarks(request.text)
-                val spanSeconds = speedSamplingProcessor.voicedSeconds(inputSampleRate)
+                // 12-26（schema 11）：跨度里再剔掉句中异常长静音（卡顿/插件长空白），
+                // 否则长静音会把 cps 压低、把拉平倍率顶高（柔小雅曾被推到 1.39）。
+                val span = speedSamplingProcessor.spanInfo(inputSampleRate)
                 SpeakerSpeedManager.recordMeasured(
                     config = config,
                     chars = chars,
-                    spanSeconds = spanSeconds,
+                    spanSeconds = span.spanSeconds,
                     pauseMarks = pauseMarks,
+                    longGapSeconds = span.longGapSeconds,
                     // 传 reqId：重试会递归回到 requestAndProcess 并重复走到这里，
                     // 不加这个参数会把同一段音频的测量重复计入加权平均（12-06 复核指出）
                     reqId = request.reqId,

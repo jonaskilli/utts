@@ -27,6 +27,14 @@ import kotlin.math.sqrt
  * - [activeSeconds]：**活跃帧总时长**——只累加补洞后的超门限帧数，不含句中停顿。
  *   12-08 ~ 12-26 曾用作入库分母；跨度入库后当前无在线调用方，保留供对照调试。
  *
+ * ## 12-26 二次修订（schema 11）：句中长静音不算进跨度
+ * 跨度口径原本把句中停顿全部算进分母，遇到「卡顿 / 长停顿 / 插件塞进来的长静音」这类
+ * 异常静音就会把读数压低：真机一例 45 字 / 18.88s（其中约 9s 是静音）算出 2.38 字/秒，
+ * 中位数被拖到 3.46，拉平倍率变成 1.39——这个音色被硬生生加速 39%，听感明显「赶」。
+ * 现在**首末语音之间、连续超过 [LONG_GAP_MS] 的静音段整段剔出分母**：
+ * 正常换气/逗号停顿（几十~几百 ms）照旧计入，只有异常长静音被忽略。
+ * 剔除量随 [SpanInfo.longGapSeconds] 返回，供诊断行与原始样本留档。
+ *
  * 实测不变性（12-26 真机 764 段）：门限 -20/-25/-30dB 跨度差异中位 0.3%；
  * 音量衰减 6~18dB 跨度漂移中位 0.63%。仅 1~6 字极短句的轻音尾在大幅衰减时会被门限切掉，
  * 而 <18 字短句一律走累加池，不单独入库。
@@ -140,10 +148,27 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
      *
      * 当前正式入库分母（12-26 起）：正式朗读链传本链原始解码采样率调用。
      */
-    fun voicedSeconds(sampleRate: Int): Float {
-        if (sampleRate <= 0) return 0f
+    fun voicedSeconds(sampleRate: Int): Float = spanInfo(sampleRate).spanSeconds
+
+    /**
+     * 跨度统计结果。
+     *
+     * @param spanSeconds 入库用的跨度分母（秒）：首末语音帧跨度减去被剔除的句中长静音
+     * @param longGapSeconds 被剔除的句中长静音总秒数（诊断/留档用；0 = 本段没有异常长静音）
+     */
+    data class SpanInfo(val spanSeconds: Float, val longGapSeconds: Float)
+
+    /**
+     * 跨度的完整统计（12-26 schema 11）：首末语音帧跨度，**剔除句中连续超过
+     * [LONG_GAP_MS] 的异常长静音**（卡顿、插件塞的长静音），正常换气/逗号停顿保留。
+     *
+     * 为什么剔除整段而不是截到门限：长静音与「这个发音人说话多快」无关，留着它只会让
+     * 该音色的 cps 系统性偏低、拉平倍率偏高（就是柔小雅被加速 39% 的原因）。
+     */
+    fun spanInfo(sampleRate: Int): SpanInfo {
+        if (sampleRate <= 0) return SpanInfo(0f, 0f)
         val (frames, referencePeak) = smoothedFrames()
-        if (frames.isEmpty() || referencePeak < FLOOR_RMS) return 0f
+        if (frames.isEmpty() || referencePeak < FLOOR_RMS) return SpanInfo(0f, 0f)
         val gate = maxOf(referencePeak * GATE_RATIO, FLOOR_RMS)
         val filled = fillShortGaps(BooleanArray(frames.size) { frames[it] >= gate })
         var first = -1
@@ -154,14 +179,33 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
                 last = i
             }
         }
-        if (first < 0) return 0f
+        if (first < 0) return SpanInfo(0f, 0f)
         val frameSeconds = samplesPerFrame.toFloat() / sampleRate.toFloat()
-        return (last - first + 1) * frameSeconds
+        // 逐段扫首末之间的静音run，超门限的整段剔除
+        var excludedFrames = 0
+        var i = first
+        while (i <= last) {
+            if (filled[i]) {
+                i++
+                continue
+            }
+            var j = i
+            while (j <= last && !filled[j]) j++
+            val runFrames = j - i
+            if (runFrames * FRAME_MS > LONG_GAP_MS) excludedFrames += runFrames
+            i = j
+        }
+        val keptFrames = (last - first + 1) - excludedFrames
+        return SpanInfo(keptFrames * frameSeconds, excludedFrames * frameSeconds)
     }
 
     /** 同 [voicedSeconds]，用 [onConfigure] 记录的采样率（试听链解码后采样率只有 ExoPlayer 知道）。 */
     fun voicedSeconds(): Float =
         if (configuredSampleRate > 0) voicedSeconds(configuredSampleRate) else 0f
+
+    /** 同 [spanInfo]，用 [onConfigure] 记录的采样率。 */
+    fun spanInfo(): SpanInfo =
+        if (configuredSampleRate > 0) spanInfo(configuredSampleRate) else SpanInfo(0f, 0f)
 
     /**
      * **活跃帧总时长**（秒）——只累加「超门限且补洞后」的帧数，不含句中停顿与首尾静音垫。
@@ -266,6 +310,13 @@ class SpeedSamplingAudioProcessor : BaseAudioProcessor() {
 
         /** 补洞窗口折算帧数 */
         private const val GAP_FILL_FRAMES = GAP_FILL_MS / FRAME_MS
+
+        /**
+         * 句中长静音门限（毫秒）：首末语音之间连续静音超过它，整段剔出跨度分母（schema 11）。
+         * 1000ms 明显高于正常换气（<200ms）与逗号/句号停顿（200~600ms），
+         * 只有卡顿、超长停顿、插件塞进来的空白才会超过。
+         */
+        private const val LONG_GAP_MS = 1000
 
         /** 绝对地板：整段几乎无声时不算「有语音」，避免放大底噪 */
         private const val FLOOR_RMS = 0.003f
