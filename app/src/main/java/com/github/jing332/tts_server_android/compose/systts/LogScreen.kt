@@ -75,6 +75,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.runtime.withFrameNanos
@@ -130,6 +131,7 @@ import com.github.jing332.tts_server_android.compose.theme.softFillColor
 import com.github.jing332.tts_server_android.compose.theme.softStructureColor
 import com.github.jing332.tts_server_android.compose.theme.logLevelColor
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.sin
@@ -2574,7 +2576,12 @@ internal fun LogScreen(
     // 11-14「一键复位」：正在朗读段的播放快照（书名/章名/正文前缀/本章总段数）。
     // 非空且 playing=true 时：①头部进度行显示 ②复位浮钮启用 ③匹配卡加描边。
     // null = 没在朗读（U阅 停止/文件过期），全部相关 UI 隐藏，浮钮退回 ⇊ 跳底部。
-    playingSnapshot: com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot? = null,
+    // 12-26：改收 **State**，不收支表快照。原因是快照是 200ms 级心跳/段切换驱动的，
+    // 收成普通参数时每次变化都会让本组件（含整条日志流）重组一次；而真正需要它的只有
+    // 「正在朗读」匹配与复位浮钮，两者都只在 effect / 结果 State 上消费。
+    // null = 本页不关心朗读态（转发器日志页），行为与改前一致。
+    playingSnapshotState: androidx.compose.runtime.State<
+        com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?>? = null,
     // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示整撤。
     //
     // 撤除理由（用户装机实测后的判断）：它压在日志正文上，且与吸顶进度行信息重复
@@ -2709,164 +2716,45 @@ internal fun LogScreen(
     //
     // 匹配不到 = 没找到（未开播/卡被筛掉/正文改写），相关 UI 全隐藏。
     //
-    // ⚠️ 匹配在 remember(list, playingSnapshot) 里做：日志每秒追加，重算成本
-    // O(n)，n≈几百行可接受；不能用 derivedStateOf（playingSnapshot 非快照态对象）。
     // 12-15 诊断（用户实报「朗读声音正常，但高亮固定缺某一段」）：记住上次打日志的段号，
     // 同一段只打一条，避免每帧刷屏。只写日志，不改任何行为；定位到原因后连同本条一起删。
+    // ⚠️ 12-26（用户实报「高亮比声音慢半秒」）：
+    // 旧实现 `remember(builtGroups, renderList, playingSnapshot)` 把匹配放在**组合期**，
+    // 而 playingSnapshot 又是 LogScreen 的顶层参数——快照一变就整页重组；朗读中日志每
+    // 250ms 一次发布、归组也换，于是这段 O(全表) 的扫描（含 boldBodyOf/章名归一化）
+    // 跟着主线程每 250ms 重跑一遍，快照驱动的重组只能排在它后面。
+    // 现在：① 快照以 State 传进来，只在 effect 里读（不再让整页跟着重组）；
+    //       ② 匹配在 Dispatchers.Default 算，只把结果写回下面的 match State。
     val playingDiagLastSeg = remember { intArrayOf(-1) }
-    val playingMatch = remember(builtGroups, renderList, playingSnapshot) {
-        val snap = playingSnapshot
-        if (snap == null || !snap.playing) {
-            null
-        } else {
-            // ⚠️ 必须用 renderList（重排后的那份）：listItemFor 返回的是
-            // 按 build 内部重排下标算出来的列表项位置，拿原始 list 的下标去配会错位。
-            //
-            // 候选行 = 带正文的「请求音频」主行（与旧判据同源，避免把子行/规则裸行
-            // 误当朗读段）。同段多笔 = 同一个 paraIndex 的多条主行，整组保留。
-            val segKey = snap.segText.trim().take(12)
-            // ===== 12-16：只认**真正上屏**的行当候选 =====
-            //
-            // 现场（可作废的旧日志里核到）：124 章 53、56、57（卡面显示号）对应
-            // paraIndex 52、55、56，都是「一笔被取消 + 随后重合成成功」：
-            //   05:58:36.312 INFO（取消）→ 05:58:39.763 SUCCESS 〖已取消〗
-            //   05:58:41.171 INFO（重发）→ 05:58:47.605 SUCCESS 获取成功
-            // 取消卡被 LogGroups 按「取消不显示」整组丢弃，但 renderList（entries）
-            // 里仍留着它的请求行；entryToList 对它是 -1（不上屏）。
-            // 旧匹配扫描不看这个映射，把取消行也算进候选 ⇒ 候选列表里混进
-            // 用户看不到的卡，锚点（含吸顶「正在朗读」与行内标记）会落到那张隐藏行，
-            // 于是整段都不亮。这里先过滤掉不上屏的行；笔级选择见下方 paraSeq 匹配。
-            fun isDroppedRow(i: Int): Boolean =
-                builtGroups.entries.isNotEmpty() &&
-                    i in builtGroups.entryToList.indices &&
-                    builtGroups.entryToList[i] < 0
-            fun matchesSeg(i: Int): Boolean {
-                if (isDroppedRow(i)) return false
-                val e = renderList[i]
-                // ===== 23:4x（用户令「预合成卡又回来了，你可以改了」）：允许同章预加载卡当锚 =====
-                //
-                // ## 为什么现在能放开（11-21 那条 `!e.isPreload` 排除已过时）
-                // 当初排除预加载卡的理由是「跨章备货卡同段号/同章名会在备货时提前点亮、
-                // 抢滚动锚点」。
-                // 11-30 03:0x 复核订正：dispatch 自 11-23 19:5x 起已**不再整卡丢弃跨章卡**
-                //（见 SystemTtsService 的 preloadFilterDisabled 分支：只算 crossChapter，
-                // 不 return），所以「日志里剩下的 isPreload 全是同章货」这个前提**不再成立**。
-                // 放开的安全性改由**判据本身**保证：下面 matchesSeg 除 paraIndex 相等外还要求
-                // `chapterTitle == snap.chapterTitle`，跨章备货卡的章名不同 ⇒ 不会被当成锚。
-                //
-                // ## 为什么必须放开：命中缓存时压根没有播放卡
-                // 18:5x 定案「命中缓存不出卡」+ 22:5x 起同章货卡保留，于是：
-                //   · 播放笔现场合成 → 有播放卡 → 锚它；
-                //   · 播放笔命中缓存（很常见）→ **没有播放卡**，只有备货时那张同段卡
-                //     ⇒ 旧判据把唯一可锚的卡也排除掉，「正在朗读」高亮/跟随/复位键全部消失
-                //     （用户实报「日志栏有时候不显示，复位键也不出现」）。
-                // 放开后：命中缓存时锚到「备的就是这一段」的那张卡——段号、章名都精确相同，
-                // 不是猜的。
-                //
-                // ## 安全性（为什么不会点错）
-                // · 段号必须**相等**（不是范围）：预加载备的是后面的段，段号不等 ⇒ 不会提前点亮；
-                // · 章名必须相等 ⇒ 跨章卡（已不落页，这里再兜一层）也不可能命中；
-                // · 下面 ① 的「只认本轮」判据（遇到 paraIndex > segIndex 就停）继续生效，
-                //   重听同一章时不会同时点亮两轮。
-                return e.paraIndex == snap.segIndex &&
-                    // 12-15：章名归一化兜底（空白差异，见 sameChapterTitle 注释）
-                    sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
-                    boldBodyOf(e).isNotEmpty()
-            }
-            val entryIdxList = if (snap.segIndex >= 0) {
-                // ① 主判据：段号 + 章名（章名兜住「同一本书重听/跨章同号」的串位）。
-                //
-                // ⚠️ 只认**本轮**出现的那些笔：同一章重听一次，同一 paraIndex 就会在
-                // 日志里出现两轮（旧轮在前）。若把所有命中都标上，正在朗读会同时点亮
-                // 两处、还跟错滚动锚点。
-                //
-                // 判据＝从最后一个命中行往前扫，遇到 `paraIndex > segIndex` 就停：
-                // 同轮内已读到第 N 段时，它前面不可能有比 N 更大的段号，
-                // 一旦出现就是跨回了上一轮（上一轮当时读得更远）。
-                //
-                // 为什么不用「末位向前连续」：同段两笔之间**夹着「获取成功」子行**
-                //（paraIndex 为空 ⇒ -1），连续判据会在第一笔处断掉，正是要修的 bug。
-                // 中间那些 -1 的行（成功子行/规则裸行）不算边界，照常穿过去。
-                val last = (renderList.lastIndex downTo 0).firstOrNull { matchesSeg(it) }
-                if (last == null) emptyList()
-                else {
-                    val collected = ArrayList<Int>(4)
-                    var i = last
-                    while (i >= 0) {
-                        if (matchesSeg(i)) collected.add(i)
-                        else if (renderList[i].paraIndex > snap.segIndex) break
-                        i--
-                    }
-                    collected.asReversed() // 回到日志的先后顺序
-                }
-            } else emptyList()
-            // ② 兜底：段号对不上时退回正文前缀（旧日志行无段号）。行为与改前一致：
-            // 只取最后一条命中的主行，单笔高亮。
-            val entryIdxList2 = entryIdxList.ifEmpty {
-                if (segKey.isBlank()) emptyList()
-                else {
-                    val last = (renderList.lastIndex downTo 0).firstOrNull { i ->
-                        if (isDroppedRow(i)) return@firstOrNull false
-                        val e = renderList[i]
-                        // 23:4x：兜底路径同样放开 isPreload（理由见主判据处注释）——
-                        // 跨章货卡已不落页，留下的同章卡章名与播放章相同，不会串位。
-                        sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
-                            boldBodyOf(e).startsWith(segKey)
-                    }
-                    if (last == null) emptyList() else listOf(last)
-                }
-            }
-            // ===== 12-09（点卡起读）：笔级点亮 =====
-            // U阅 在 readProgress.json 里随段号写了 subIndex（段内第几笔，0-based）。
-            // -1 = 文件里没有该字段（旧版 U阅）→ 保留整段点亮的老口径；
-            // 单笔段 / 无笔序 → 同样退回整段（等价于单卡，不比改前差）。
-            // 12-09 起按下标取 subIndex 那张卡；12-16 改为按日志行自带笔序 paraSeq 精确
-            // 匹配（原因见下）。同段多轮卡时取最新一轮（列表里最后出现的那张）。
-            // ===== 12-16（修「同段多笔亮点偏到第一笔 / 定位不准」）=====
-            // 旧做法是 `takeLast(penCount)[subIndex]` 按下标从候选里取卡。两处会偏：
-            //  ① 重读同一段时同段有两轮卡（旧轮 + 新轮），排序键是 遍→书→章→段→笔序→时间，
-            //     两轮会按笔交错成 p1旧,p1新,p2旧,p2新…，`takeLast(penCount)` 取到的
-            //     根本不是一轮的卡，subIndex=0 就落到别的笔上（表现＝亮在第一笔/邻笔）；
-            //  ② penCount 缺失（旧缓存无旁挂表）时 subIndex 默认 0，只按它点亮第一张。
-            // 现在直接认**日志行自己带的笔序** paraSeq（TextProcessor 分句时打的 n1/n2/…，
-            // 与 U阅 subIndex 同一支笔的编号，0-based subIndex +1 = paraSeq）。同一笔若
-            // 有多轮卡，取列表里最后出现的那张（最新一轮）点亮；没有 paraSeq（单笔段/旧日志）
-            // 就整段点亮。不再依赖下标与 penCount 的算术关系。
-            val litIdxList = run {
-                if (snap.subIndex < 0) return@run entryIdxList2
-                val targetPen = snap.subIndex + 1
-                val hasPenSeq = entryIdxList2.any { renderList[it].paraSeq > 0 }
-                if (!hasPenSeq) return@run entryIdxList2
-                val pick = entryIdxList2.lastOrNull { renderList[it].paraSeq == targetPen }
-                if (pick != null) listOf(pick) else entryIdxList2
-            }
-            // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
-            val anchorIdx = litIdxList.firstOrNull()
-            // ===== 12-16 诊断（用户第三次报障的取证件，定位后整段删）=====
-            // **命中与否都记一条**，同段只打一次。
-            // ⚠️ 必须走 slf4j→logback（落 debug.log）。12-15 那版用的 android.util.Log.w
-            // 只进 logcat、不进五件日志文件，用户在日志里永远看不到，白等一轮。
-            if (playingDiagLastSeg[0] != snap.segIndex) {
-                playingDiagLastSeg[0] = snap.segIndex
-                runCatching {
-                    val anchorPara = anchorIdx?.let { renderList.getOrNull(it)?.paraIndex }
-                    org.slf4j.LoggerFactory.getLogger("PlayingMatch").warn(
-                        "seg={} ch='{}' hit={} anchorPara={} lit={} cand={} pen={} sub={} list={}",
-                        snap.segIndex, snap.chapterTitle.take(12), anchorIdx != null, anchorPara,
-                        litIdxList.size, entryIdxList2.size, snap.penCount, snap.subIndex,
-                        renderList.size,
+    var playingMatch by remember { mutableStateOf<BuiltPlayingMatch?>(null) }
+    val playingSnapshotHolder = playingSnapshotState
+    val groupsHolder = rememberUpdatedState(builtGroups)
+    val renderListHolder = rememberUpdatedState(renderList)
+    LaunchedEffect(playingSnapshotHolder) {
+        if (playingSnapshotHolder == null) {
+            playingMatch = null
+            return@LaunchedEffect
+        }
+        snapshotFlow { playingSnapshotHolder.value }
+            .distinctUntilChanged()
+            .collect { snap ->
+                playingMatch = if (snap == null || !snap.playing) null
+                else withContext(Dispatchers.Default) {
+                    computePlayingMatch(
+                        snap, groupsHolder.value, renderListHolder.value, playingDiagLastSeg,
                     )
                 }
             }
-            if (anchorIdx != null) {
-                BuiltPlayingMatch(
-                    entryIndex = anchorIdx,
-                    listItem = builtGroups.listItemFor(anchorIdx),
-                    entryIndexes = litIdxList.toSet(),
-                )
-            } else null
+    }
+    // 列表/归组换了一批（朗读中每 250ms 一次）：锚点下标要跟着换算，否则高亮会停在旧位置。
+    LaunchedEffect(builtGroups, renderList) {
+        val snap = playingSnapshotHolder?.value ?: return@LaunchedEffect
+        if (!snap.playing) return@LaunchedEffect
+        playingMatch = withContext(Dispatchers.Default) {
+            computePlayingMatch(snap, builtGroups, renderList, playingDiagLastSeg)
         }
     }
+
 
     // 一键复位后的短暂高亮目标（浮钮点击时置入，2 秒后由协程清除）
     var resumeHighlightEntry by remember { mutableStateOf<LogEntry?>(null) }
@@ -4580,7 +4468,8 @@ internal fun LogScreen(
                 // 比 ↓ 左凸 8dp。底距 104dp 不变（12dp 纵间距：104-20-56-12-8 检算见 ↓）。
                 .padding(end = 8.dp, bottom = 104.dp),
             // 12-26 用户定稿：不按滚动模式/拖拽态限定——只要朗读行不在顶部就显示。
-            visible = playingSnapshot != null && playingMatch != null && showResetFab,
+            // 匹配非空即代表「在朗读且有可锚的行」，不再另读快照（见参数注释）。
+            visible = playingMatch != null && showResetFab,
             enter = fadeIn() + expandIn(expandFrom = Alignment.BottomCenter),
             exit = shrinkOut(shrinkTowards = Alignment.BottomCenter) + fadeOut(),
         ) {
@@ -5223,6 +5112,161 @@ internal data class LogPill(val kind: LogPillKind, val text: String)
  * 「旁白念完就跳段了」（11-16 用户实报）。[entryIndex] 仍保留为该组第一笔，
  * 滚动跟随与复位锚点用它，行为与改前逐字节一致。
  */
+
+/**
+ * 12-26：从组合期抽出来的「正在朗读」匹配（纯函数，可在任意线程跑）。
+ *
+ * 返回 null = 本段没有可锚的行（未开播/卡被筛掉/正文改写），相关 UI 全隐藏。
+ */
+private fun computePlayingMatch(
+    snap: com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot,
+    builtGroups: LogGroups,
+    renderList: List<LogEntry>,
+    playingDiagLastSeg: IntArray,
+): BuiltPlayingMatch? {
+    val segKey = snap.segText.trim().take(12)
+    // ===== 12-16：只认**真正上屏**的行当候选 =====
+    //
+    // 现场（可作废的旧日志里核到）：124 章 53、56、57（卡面显示号）对应
+    // paraIndex 52、55、56，都是「一笔被取消 + 随后重合成成功」：
+    //   05:58:36.312 INFO（取消）→ 05:58:39.763 SUCCESS 〖已取消〗
+    //   05:58:41.171 INFO（重发）→ 05:58:47.605 SUCCESS 获取成功
+    // 取消卡被 LogGroups 按「取消不显示」整组丢弃，但 renderList（entries）
+    // 里仍留着它的请求行；entryToList 对它是 -1（不上屏）。
+    // 旧匹配扫描不看这个映射，把取消行也算进候选 ⇒ 候选列表里混进
+    // 用户看不到的卡，锚点（含吸顶「正在朗读」与行内标记）会落到那张隐藏行，
+    // 于是整段都不亮。这里先过滤掉不上屏的行；笔级选择见下方 paraSeq 匹配。
+    fun isDroppedRow(i: Int): Boolean =
+        builtGroups.entries.isNotEmpty() &&
+            i in builtGroups.entryToList.indices &&
+            builtGroups.entryToList[i] < 0
+    fun matchesSeg(i: Int): Boolean {
+        if (isDroppedRow(i)) return false
+        val e = renderList[i]
+        // ===== 23:4x（用户令「预合成卡又回来了，你可以改了」）：允许同章预加载卡当锚 =====
+        //
+        // ## 为什么现在能放开（11-21 那条 `!e.isPreload` 排除已过时）
+        // 当初排除预加载卡的理由是「跨章备货卡同段号/同章名会在备货时提前点亮、
+        // 抢滚动锚点」。
+        // 11-30 03:0x 复核订正：dispatch 自 11-23 19:5x 起已**不再整卡丢弃跨章卡**
+        //（见 SystemTtsService 的 preloadFilterDisabled 分支：只算 crossChapter，
+        // 不 return），所以「日志里剩下的 isPreload 全是同章货」这个前提**不再成立**。
+        // 放开的安全性改由**判据本身**保证：下面 matchesSeg 除 paraIndex 相等外还要求
+        // `chapterTitle == snap.chapterTitle`，跨章备货卡的章名不同 ⇒ 不会被当成锚。
+        //
+        // ## 为什么必须放开：命中缓存时压根没有播放卡
+        // 18:5x 定案「命中缓存不出卡」+ 22:5x 起同章货卡保留，于是：
+        //   · 播放笔现场合成 → 有播放卡 → 锚它；
+        //   · 播放笔命中缓存（很常见）→ **没有播放卡**，只有备货时那张同段卡
+        //     ⇒ 旧判据把唯一可锚的卡也排除掉，「正在朗读」高亮/跟随/复位键全部消失
+        //     （用户实报「日志栏有时候不显示，复位键也不出现」）。
+        // 放开后：命中缓存时锚到「备的就是这一段」的那张卡——段号、章名都精确相同，
+        // 不是猜的。
+        //
+        // ## 安全性（为什么不会点错）
+        // · 段号必须**相等**（不是范围）：预加载备的是后面的段，段号不等 ⇒ 不会提前点亮；
+        // · 章名必须相等 ⇒ 跨章卡（已不落页，这里再兜一层）也不可能命中；
+        // · 下面 ① 的「只认本轮」判据（遇到 paraIndex > segIndex 就停）继续生效，
+        //   重听同一章时不会同时点亮两轮。
+        return e.paraIndex == snap.segIndex &&
+            // 12-15：章名归一化兜底（空白差异，见 sameChapterTitle 注释）
+            sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
+            boldBodyOf(e).isNotEmpty()
+    }
+    val entryIdxList = if (snap.segIndex >= 0) {
+        // ① 主判据：段号 + 章名（章名兜住「同一本书重听/跨章同号」的串位）。
+        //
+        // ⚠️ 只认**本轮**出现的那些笔：同一章重听一次，同一 paraIndex 就会在
+        // 日志里出现两轮（旧轮在前）。若把所有命中都标上，正在朗读会同时点亮
+        // 两处、还跟错滚动锚点。
+        //
+        // 判据＝从最后一个命中行往前扫，遇到 `paraIndex > segIndex` 就停：
+        // 同轮内已读到第 N 段时，它前面不可能有比 N 更大的段号，
+        // 一旦出现就是跨回了上一轮（上一轮当时读得更远）。
+        //
+        // 为什么不用「末位向前连续」：同段两笔之间**夹着「获取成功」子行**
+        //（paraIndex 为空 ⇒ -1），连续判据会在第一笔处断掉，正是要修的 bug。
+        // 中间那些 -1 的行（成功子行/规则裸行）不算边界，照常穿过去。
+        val last = (renderList.lastIndex downTo 0).firstOrNull { matchesSeg(it) }
+        if (last == null) emptyList()
+        else {
+            val collected = ArrayList<Int>(4)
+            var i = last
+            while (i >= 0) {
+                if (matchesSeg(i)) collected.add(i)
+                else if (renderList[i].paraIndex > snap.segIndex) break
+                i--
+            }
+            collected.asReversed() // 回到日志的先后顺序
+        }
+    } else emptyList()
+    // ② 兜底：段号对不上时退回正文前缀（旧日志行无段号）。行为与改前一致：
+    // 只取最后一条命中的主行，单笔高亮。
+    val entryIdxList2 = entryIdxList.ifEmpty {
+        if (segKey.isBlank()) emptyList()
+        else {
+            val last = (renderList.lastIndex downTo 0).firstOrNull { i ->
+                if (isDroppedRow(i)) return@firstOrNull false
+                val e = renderList[i]
+                // 23:4x：兜底路径同样放开 isPreload（理由见主判据处注释）——
+                // 跨章货卡已不落页，留下的同章卡章名与播放章相同，不会串位。
+                sameChapterTitle(e.chapterTitle, snap.chapterTitle) &&
+                    boldBodyOf(e).startsWith(segKey)
+            }
+            if (last == null) emptyList() else listOf(last)
+        }
+    }
+    // ===== 12-09（点卡起读）：笔级点亮 =====
+    // U阅 在 readProgress.json 里随段号写了 subIndex（段内第几笔，0-based）。
+    // -1 = 文件里没有该字段（旧版 U阅）→ 保留整段点亮的老口径；
+    // 单笔段 / 无笔序 → 同样退回整段（等价于单卡，不比改前差）。
+    // 12-09 起按下标取 subIndex 那张卡；12-16 改为按日志行自带笔序 paraSeq 精确
+    // 匹配（原因见下）。同段多轮卡时取最新一轮（列表里最后出现的那张）。
+    // ===== 12-16（修「同段多笔亮点偏到第一笔 / 定位不准」）=====
+    // 旧做法是 `takeLast(penCount)[subIndex]` 按下标从候选里取卡。两处会偏：
+    //  ① 重读同一段时同段有两轮卡（旧轮 + 新轮），排序键是 遍→书→章→段→笔序→时间，
+    //     两轮会按笔交错成 p1旧,p1新,p2旧,p2新…，`takeLast(penCount)` 取到的
+    //     根本不是一轮的卡，subIndex=0 就落到别的笔上（表现＝亮在第一笔/邻笔）；
+    //  ② penCount 缺失（旧缓存无旁挂表）时 subIndex 默认 0，只按它点亮第一张。
+    // 现在直接认**日志行自己带的笔序** paraSeq（TextProcessor 分句时打的 n1/n2/…，
+    // 与 U阅 subIndex 同一支笔的编号，0-based subIndex +1 = paraSeq）。同一笔若
+    // 有多轮卡，取列表里最后出现的那张（最新一轮）点亮；没有 paraSeq（单笔段/旧日志）
+    // 就整段点亮。不再依赖下标与 penCount 的算术关系。
+    val litIdxList = run {
+        if (snap.subIndex < 0) return@run entryIdxList2
+        val targetPen = snap.subIndex + 1
+        val hasPenSeq = entryIdxList2.any { renderList[it].paraSeq > 0 }
+        if (!hasPenSeq) return@run entryIdxList2
+        val pick = entryIdxList2.lastOrNull { renderList[it].paraSeq == targetPen }
+        if (pick != null) listOf(pick) else entryIdxList2
+    }
+    // 跟随/定位锚点取点亮集合第一张，滚动行为与改前一致
+    val anchorIdx = litIdxList.firstOrNull()
+    // ===== 12-16 诊断（用户第三次报障的取证件，定位后整段删）=====
+    // **命中与否都记一条**，同段只打一次。
+    // ⚠️ 必须走 slf4j→logback（落 debug.log）。12-15 那版用的 android.util.Log.w
+    // 只进 logcat、不进五件日志文件，用户在日志里永远看不到，白等一轮。
+    if (playingDiagLastSeg[0] != snap.segIndex) {
+        playingDiagLastSeg[0] = snap.segIndex
+        runCatching {
+            val anchorPara = anchorIdx?.let { renderList.getOrNull(it)?.paraIndex }
+            org.slf4j.LoggerFactory.getLogger("PlayingMatch").warn(
+                "seg={} ch='{}' hit={} anchorPara={} lit={} cand={} pen={} sub={} list={}",
+                snap.segIndex, snap.chapterTitle.take(12), anchorIdx != null, anchorPara,
+                litIdxList.size, entryIdxList2.size, snap.penCount, snap.subIndex,
+                renderList.size,
+            )
+        }
+    }
+    return if (anchorIdx != null) {
+        BuiltPlayingMatch(
+            entryIndex = anchorIdx,
+            listItem = builtGroups.listItemFor(anchorIdx),
+            entryIndexes = litIdxList.toSet(),
+        )
+    } else null
+}
+
 internal data class BuiltPlayingMatch(
     val entryIndex: Int,
     val listItem: Int,

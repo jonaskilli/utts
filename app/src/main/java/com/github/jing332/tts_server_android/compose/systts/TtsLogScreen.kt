@@ -644,7 +644,10 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 早期写在 produceState 里（默认跑在主线程）→ 主线程被 stat 卡死，
     // MtWatchdog 记到「主线程卡死 626684ms」，整台朗读链跟着停摆（见 stall.log）。
     //
-    val playingSnap by produceState<com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?>(
+    // 12-26：这个 State 本体还要交给 LogScreen（那边只在 effect 里读，见其参数注释），
+    // 所以留一份引用；下面 `by` 只是给本页自己用的便捷读取。
+    val playingSnapState =
+        produceState<com.github.jing332.tts_server_android.service.systts.help.ReadProgressReader.Snapshot?>(
         initialValue = null,
         producer = {
             while (true) {
@@ -664,6 +667,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
             }
         }
     )
+    val playingSnap by playingSnapState
     // 正在朗读的书章（只读）：「筛着 A 书却在读 B」跳转提示条用（吸顶书章 20:2x
     // 终裁永远跟视线，不再消费本字段）。
     // 来源=播放快照（playing=true 且 15s 内有心跳）。
@@ -785,13 +789,9 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
     // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示整撤
     //（`bottomCacheParts` 与 LogScreen 的四个 bottom* 参数一并删除）。
     // 读数仍在吸顶进度行，不另算一份。
-    val synthesizedChapter = playingSnap?.synthChapterTitle.orEmpty()
-    val synthesizedAhead = playingSnap?.let { snap ->
-        if (snap.synthChapterIndex == snap.chapterIndex &&
-            snap.synthSegIndex >= snap.segIndex
-        ) snap.synthSegIndex - snap.segIndex else -1
-    } ?: -1
-    val synthesizedSegIdx = playingSnap?.synthSegIndex ?: -1
+    // 12-26：这里原有三个 synthesized* 局部值（吸顶进度行改用快照字段后已无消费者），
+    // 留着会**在组合期读 playingSnap** ⇒ 心跳/段切换时整个 TtsLogScreen 跟着重组。
+    // 死值已删；吸顶进度行改用 progressSnap（PinnedLogHeader 参数）取数。
 
     // 归组结果（10-06 全链卡）：与 LogScreen 共用同一实例——搜索跳转要把条目下标
     // 换算成列表项下标（一张卡=一个列表项），必须用同一份归组才不会错位
@@ -1418,7 +1418,7 @@ internal fun TtsLogScreen(vm: TtsLogViewModel = viewModel()) {
                 .padding(top = paddingValues.calculateTopPadding())
                 .padding(bottom = paddingValues.calculateBottomPadding()),
             // 11-14「正在朗读」：快照（卡片描边/复位浮钮/段号丸）；进度行在 PinnedLogHeader
-            playingSnapshot = playingSnap,
+            playingSnapshotState = playingSnapState,
             // 11-22 02:2x 用户令「还是别要这个底部的悬浮窗了」：底部固定缓存提示已撤，
             // bottom* 四个参数同步删除（读数仍见吸顶进度行）。
             list = displayLogs,
