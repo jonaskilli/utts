@@ -474,7 +474,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
             try {
                 // 🚀 核心初始化同步完成（建好合成器并 init），避免首次播放被 awaitReady 阻塞，
                 // 恢复 hunyuan 分支级别的即点即播速度。
-                if (mTtsManager == null) rebuildSynthesizer()
+                //
+                // 12-26 回归修复：ACTION_UPDATE_CONFIG（换旁白/改配置）每次都走这里，
+                // 已存在实例必须重跑 init() 重读库里的启用配置；只判 null 重建会让
+                // 配置广播变成空操作——列表里换了旁白仍一直用旧配置朗读。
+                val current = mTtsManager
+                if (current == null) rebuildSynthesizer() else current.init()
             } catch (e: Exception) {
                 // init() 内部多数失败路径是 return@withLock（正常返回），但
                 // streamProcessor.init() 等仍可能抛；构造块也可能抛。**必须兜住**。
