@@ -1054,9 +1054,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
 
                                 override fun onSynthesizeAvailable(audio: ByteArray) {
                                     isAudioOutputted = true
-                                    audioDelivered.set(true)
                                     segBytes += audio.size
                                     writeToCallBack(callback, audio)
+                                    // 12-26 复核修：先写进回调再算「已交付」。
+                                    // 原先把 set(true) 放在写之前，若第一包就 ClientDetachedException
+                                    // （客户端已撤单）或写入抛异常，仍会被记成已交付，看门狗日志会说反。
+                                    audioDelivered.set(true)
                                 }
 
                                 // 12-09（点卡起读）：一笔到此结束 → 记它的结束字节位，
@@ -1238,6 +1241,12 @@ class SystemTtsService : TextToSpeechService(), IEventDispatcher {
                     runCatching {
                         if (delivered) {
                             // 音频早就流到客户端了，done() 幂等；error 会把它翻成失败。
+                            // 12-26 复核修（阻塞）：这里也要先注销 lastTtsCallback。
+                            // 旧 job 永远到不了 finally，若指针留着，下一笔请求入口的
+                            // 破窗（onSynthesizeText 里 lastTtsCallback?.error/done）会对一笔
+                            // 早已交付完的旧回调再发一次 -3，客户端据此判上一段失败并整段重提——
+                            // 正是本次要消除的「念出来了却报失败」。
+                            if (lastTtsCallback == callback) lastTtsCallback = null
                             callback.done()
                         } else if (!superseded) {
                             if (lastTtsCallback == callback) lastTtsCallback = null
