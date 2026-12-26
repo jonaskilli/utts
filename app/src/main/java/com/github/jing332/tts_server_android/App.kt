@@ -161,7 +161,7 @@ class App : Application() {
             targetDbProvider = { SystemTtsConfig.loudnessTargetDb.value }
         )
 
-        // 12-26 语速换「首尾跨度」尺子：首次启动把旧活跃口径目标（如 5.3）一次性迁到 4.5。
+        // 12-26 语速换「首尾跨度」尺子：首次启动把旧活跃口径目标（如 5.3）一次性迁到 4.7。
         // 必须在 SpeakerSpeedManager.init 之前执行，避免初始化后立刻读到旧刻度。
         runCatching {
             com.github.jing332.tts_server_android.service.systts.SpeedTargetSpanMigration.runOnce()
